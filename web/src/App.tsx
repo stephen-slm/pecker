@@ -1,7 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
+import Prism from "prismjs"
+import "prismjs/components/prism-bash"
+import "prismjs/components/prism-c"
+import "prismjs/components/prism-cpp"
+import "prismjs/components/prism-css"
+import "prismjs/components/prism-go"
+import "prismjs/components/prism-java"
+import "prismjs/components/prism-javascript"
+import "prismjs/components/prism-json"
+import "prismjs/components/prism-jsx"
+import "prismjs/components/prism-markdown"
+import "prismjs/components/prism-python"
+import "prismjs/components/prism-ruby"
+import "prismjs/components/prism-rust"
+import "prismjs/components/prism-sql"
+import "prismjs/components/prism-toml"
+import "prismjs/components/prism-typescript"
+import "prismjs/components/prism-tsx"
+import "prismjs/components/prism-yaml"
 import {
-  AlertTriangle, Check, CheckCircle2, ChevronRight, FileCode2, FileDiff,
+  AlertTriangle, Check, CheckCircle2, ChevronRight, FileCode2, FileDiff, Folder,
   GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
   Moon, RefreshCw, Send, Sun, Trash2, X, XCircle,
 } from "lucide-react"
@@ -15,11 +34,16 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
+import { loadPreferences, savePreferences } from "@/preferences"
 
 const INTENTS = ["must_fix", "should_fix", "question", "suggestion", "nit"] as const
 const CATEGORIES = ["correctness", "security", "reliability", "performance", "maintainability", "tests", "documentation", "style", "other"] as const
 const THEME_COLORS = { nord: "#2e3440", light: "#f7f8fa" } as const
 const STATUS_CODES: Record<FileStatus, string> = { added: "A", modified: "M", deleted: "D", renamed: "R", copied: "C", type_changed: "T", unmerged: "U", unknown: "?" }
+const SYNTAX_BY_EXTENSION: Record<string, string> = {
+  bash: "bash", c: "c", cc: "cpp", cpp: "cpp", css: "css", go: "go", h: "c", hpp: "cpp", html: "markup", java: "java", js: "javascript", json: "json", jsx: "jsx", md: "markdown", py: "python", rb: "ruby", rs: "rust", sh: "bash", sql: "sql", toml: "toml", ts: "typescript", tsx: "tsx", yaml: "yaml", yml: "yaml",
+}
+const syntaxCache = new Map<string, string>()
 
 type Theme = keyof typeof THEME_COLORS
 type Intent = (typeof INTENTS)[number]
@@ -29,7 +53,11 @@ type DiffLineKind = "context" | "addition" | "deletion" | "no_newline_marker"
 type Anchor = { path: string; side: "old" | "new"; start_line: number; end_line: number; hunk_header: string; commit_oid: string | null }
 type Finding = { key: string; intent: Intent; category: Category; title: string; observation: string; requested_change: string; anchor: Anchor | null }
 type FindingDraft = Pick<Finding, "intent" | "category"> & { feedback: string }
-type LineSelection = { hunkIndex: number; startIndex: number; endIndex: number }
+type DiffData = { file: ChangedFile; patch: DiffPatch; commitColorIndexes?: (number | null)[][] }
+type DiffGroup = { commit: Commit | null; colorIndex: number; diffs: DiffData[] }
+type FileTreeDirectory = { name: string; path: string; directories: Map<string, FileTreeDirectory>; files: ChangedFile[] }
+type DiffView = "unified" | "split"
+type LineSelection = { path: string; commitOid: string | null; hunkIndex: number; startIndex: number; endIndex: number; preferredSide?: "old" | "new" }
 type Commit = { oid: string; gitbutler_change_id: string | null; parent_oids: string[]; author_name: string; author_email: string; authored_at: string; subject: string }
 type Snapshot = {
   repository: { worktree: string; object_format: "sha1" | "sha256" }
@@ -53,9 +81,43 @@ const titleCase = (value: string) => value.split("_").map((word) => word.charAt(
 const shortOid = (oid: string) => oid.slice(0, 8)
 const errorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : typeof error === "string" && error.trim() ? error : fallback
 const anchorLabel = (anchor: Anchor) => `${anchor.path}:${anchor.start_line === anchor.end_line ? anchor.start_line : `${anchor.start_line}–${anchor.end_line}`}`
+const fileSectionId = (path: string, commitOid: string | null) => `file-${commitOid ?? "range"}-${encodeURIComponent(path)}`
+const syntaxForPath = (path: string) => {
+  const name = path.split("/").at(-1)?.toLowerCase() ?? ""
+  if (["dockerfile", "makefile"].includes(name)) return "bash"
+  return SYNTAX_BY_EXTENSION[name.split(".").at(-1) ?? ""] ?? null
+}
+const highlightCode = (path: string, code: string) => {
+  const language = syntaxForPath(path)
+  if (!language || !Prism.languages[language]) return null
+  const cacheKey = `${language}\0${code}`
+  const cached = syntaxCache.get(cacheKey); if (cached) return cached
+  const highlighted = Prism.highlight(code || " ", Prism.languages[language], language)
+  if (syntaxCache.size > 50_000) syntaxCache.clear()
+  syntaxCache.set(cacheKey, highlighted)
+  return highlighted
+}
 const deriveTitle = (observation: string) => {
   const first = observation.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "Review finding"
   return first.length <= 96 ? first : `${first.slice(0, 95).trimEnd()}…`
+}
+const attributionKey = (line: DiffLine) => line.kind === "addition" || line.kind === "deletion" ? `${line.kind}\0${line.content}` : null
+const attributeAggregateDiffs = (aggregate: DiffData[], commitGroups: DiffGroup[]) => {
+  const colorsByPath = new Map<string, Map<string, number>>()
+  for (const group of commitGroups) {
+    for (const data of group.diffs) {
+      let colors = colorsByPath.get(data.file.path)
+      if (!colors) { colors = new Map(); colorsByPath.set(data.file.path, colors) }
+      for (const hunk of data.patch.hunks) for (const line of hunk.lines) {
+        const key = attributionKey(line)
+        if (key) colors.set(key, group.colorIndex)
+      }
+    }
+  }
+  return aggregate.map((data) => {
+    const colors = colorsByPath.get(data.file.path)
+    return { ...data, commitColorIndexes: data.patch.hunks.map((hunk) => hunk.lines.map((line) => { const key = attributionKey(line); return (key ? colors?.get(key) : null) ?? null })) }
+  })
 }
 
 function App() {
@@ -66,8 +128,9 @@ function App() {
   const [files, setFiles] = useState<LoadState<ChangedFile[]>>({ status: "idle" })
   const [filesAttempt, setFilesAttempt] = useState(0)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
-  const [diff, setDiff] = useState<LoadState<{ file: ChangedFile; patch: DiffPatch }>>({ status: "idle" })
+  const [diffs, setDiffs] = useState<LoadState<DiffGroup[]>>({ status: "idle" })
   const [diffAttempt, setDiffAttempt] = useState(0)
+  const [diffView, setDiffView] = useState<DiffView>(() => loadPreferences().diffView)
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null)
   const [findings, setFindings] = useState<Finding[]>([])
   const [summary, setSummary] = useState("")
@@ -87,7 +150,7 @@ function App() {
   useEffect(() => {
     if (session.status !== "ready") return
     let active = true
-    setFiles({ status: "loading" }); setSelectedPath(null); setDiff({ status: "idle" }); setLineSelection(null)
+    setFiles({ status: "loading" }); setSelectedPath(null); setDiffs({ status: "idle" }); setLineSelection(null)
     invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: scopeOid } }).then(({ files: next }) => {
       if (!active) return
       setFiles({ status: "ready", data: next }); setSelectedPath(next[0]?.path ?? null)
@@ -97,19 +160,45 @@ function App() {
 
   useEffect(() => {
     setLineSelection(null)
-    if (session.status !== "ready" || !selectedPath) return
+    if (files.status !== "ready" || session.status !== "ready") return
+    if (files.data.length === 0) { setDiffs({ status: "ready", data: [] }); return }
     let active = true
-    setDiff({ status: "loading" })
-    invoke<{ file: ChangedFile; patch: DiffPatch }>("get_file_diff", { request: { path: selectedPath, commit_oid: scopeOid } }).then((result) => {
-      if (active) setDiff({ status: "ready", data: result })
-    }).catch((error) => { if (active) setDiff({ status: "error", message: errorMessage(error, "Unable to load this diff.") }) })
+    setDiffs({ status: "loading" })
+    const loadDiffs = async () => {
+      const selectedCommit = scopeOid ? session.snapshot.commits.find((commit) => commit.oid === scopeOid) ?? null : null
+      if (selectedCommit) {
+        const results = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: selectedCommit.oid } })))
+        return [{ commit: selectedCommit, colorIndex: session.snapshot.commits.indexOf(selectedCommit) % 3, diffs: results }]
+      }
+      const aggregate = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: null } })))
+      if (session.snapshot.commits.length === 0) return [{ commit: null, colorIndex: 0, diffs: aggregate }]
+      const commitGroups = await Promise.all(session.snapshot.commits.map(async (commit, colorIndex) => {
+        const { files: commitFiles } = await invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: commit.oid } })
+        const results = await Promise.all(commitFiles.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: commit.oid } })))
+        return { commit, colorIndex: colorIndex % 3, diffs: results }
+      }))
+      return [{ commit: null, colorIndex: 0, diffs: attributeAggregateDiffs(aggregate, commitGroups) }]
+    }
+    loadDiffs().then((groups) => { if (active) setDiffs({ status: "ready", data: groups }) })
+      .catch((error) => { if (active) setDiffs({ status: "error", message: errorMessage(error, "Unable to load changed-file diffs.") }) })
     return () => { active = false }
-  }, [session, selectedPath, scopeOid, diffAttempt])
+  }, [files, session, scopeOid, diffAttempt])
 
   function switchTheme() {
     const next: Theme = theme === "nord" ? "light" : "nord"
-    setTheme(next); document.documentElement.dataset.theme = next; localStorage.setItem("peeker-theme", next)
+    setTheme(next); document.documentElement.dataset.theme = next; savePreferences({ theme: next })
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]'); if (meta) meta.content = THEME_COLORS[next]
+  }
+
+  function changeDiffView(next: DiffView) {
+    setDiffView(next)
+    savePreferences({ diffView: next })
+  }
+
+  function jumpToFile(path: string) {
+    setSelectedPath(path)
+    const section = [...document.querySelectorAll<HTMLElement>("[data-file-path]")].find((item) => item.dataset.filePath === path)
+    section?.scrollIntoView({ block: "start" })
   }
 
   async function finalize() {
@@ -140,8 +229,8 @@ function App() {
     <Header theme={theme} onTheme={switchTheme} snapshot={snapshot} />
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
       <main className="workspace" aria-label="Code review workspace">
-        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={setSelectedPath} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} />
-        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} selectedPath={selectedPath} diff={diff} selection={lineSelection} onSelectionChange={setLineSelection} onSave={(finding) => setFindings((items) => [...items, finding])} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} />
+        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onRetry={() => setDiffAttempt((n) => n + 1)} />
         <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
       </main>}
     <footer className="statusbar">
@@ -186,51 +275,116 @@ function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onF
     <div className="commit-scroll">
       {snapshot ? scopes.map((scope, index) => <div className="commit-group" key={scope.oid ?? "all"}>
         <Button type="button" variant="ghost" className={`commit-row ${scopeOid === scope.oid ? "active" : ""}`} onClick={() => onScopeChange(scope.oid)} aria-pressed={scopeOid === scope.oid}>
-          {scope.oid ? <GitCommitHorizontal className="icon" /> : <GitBranch className="icon" />}<span className="commit-content"><span className="commit-title">{scope.subject}</span><span className="commit-meta"><span className={`commit-swatch commit-${(index % 3) + 1}`} />{scope.oid ? <><span className="mono">{shortOid(scope.oid)}</span><span>{snapshot.commits.find((c) => c.oid === scope.oid)?.author_name}</span></> : <span className="mono">{snapshot.range.head_ref}</span>}</span></span>
+          {scope.oid ? <GitCommitHorizontal className={`icon commit-${((index - 1) % 3) + 1}`} /> : <GitBranch className="icon" />}<span className={`commit-content ${scope.oid ? `commit-${((index - 1) % 3) + 1}` : ""}`}><span className="commit-title">{scope.subject}</span><span className="commit-meta">{scope.oid && <span className="commit-swatch" />}{scope.oid ? <><span className="mono">{shortOid(scope.oid)}</span><span>{snapshot.commits.find((c) => c.oid === scope.oid)?.author_name}</span></> : <span className="mono">{snapshot.range.head_ref}</span>}</span></span>
           <span className="comment-count">{findings.filter((f) => f.anchor?.commit_oid === scope.oid).length}</span>
         </Button>
       </div>) : <ListSkeleton rows={4} />}
       <div className="panel-heading files-heading"><span>Changed Files</span>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}</div>
-      <div className="file-tree" role="tree" aria-label="Changed files">
-        {(files.status === "idle" || files.status === "loading") && <ListSkeleton rows={6} />}
-        {files.status === "error" && <InlineError message={files.message} onRetry={onRetryFiles} />}
-        {files.status === "ready" && files.data.map((file) => <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""}`} onClick={() => onFileChange(file.path)} aria-pressed={selectedPath === file.path} title={file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path}</span></Button>)}
-      </div>
+      {(files.status === "idle" || files.status === "loading") && <div className="file-tree"><ListSkeleton rows={6} /></div>}
+      {files.status === "error" && <div className="file-tree"><InlineError message={files.message} onRetry={onRetryFiles} /></div>}
+      {files.status === "ready" && <ChangedFileTree files={files.data} selectedPath={selectedPath} onFileChange={onFileChange} />}
     </div>
   </aside>
 }
 
-function selectedRows(selection: LineSelection | null, diff: LoadState<{ file: ChangedFile; patch: DiffPatch }>) {
-  if (!selection || diff.status !== "ready") return []
-  const hunk = diff.data.patch.hunks[selection.hunkIndex]
+function buildFileTree(files: ChangedFile[]) {
+  const root: FileTreeDirectory = { name: "", path: "", directories: new Map(), files: [] }
+  for (const file of files) {
+    const parts = file.path.split("/").filter(Boolean)
+    let directory = root
+    for (const name of parts.slice(0, -1)) {
+      const path = directory.path ? `${directory.path}/${name}` : name
+      let child = directory.directories.get(name)
+      if (!child) {
+        child = { name, path, directories: new Map(), files: [] }
+        directory.directories.set(name, child)
+      }
+      directory = child
+    }
+    directory.files.push(file)
+  }
+  return root
+}
+
+function ChangedFileTree({ files, selectedPath, onFileChange }: { files: ChangedFile[]; selectedPath: string | null; onFileChange: (path: string) => void }) {
+  const tree = useMemo(() => buildFileTree(files), [files])
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
+  const toggleDirectory = (path: string) => setCollapsed((current) => {
+    const next = new Set(current)
+    if (next.has(path)) next.delete(path); else next.add(path)
+    return next
+  })
+  return <div className="file-tree" role="tree" aria-label="Changed files"><FileTreeEntries directory={tree} collapsed={collapsed} selectedPath={selectedPath} onToggle={toggleDirectory} onFileChange={onFileChange} /></div>
+}
+
+function FileTreeEntries({ directory, collapsed, selectedPath, onToggle, onFileChange }: { directory: FileTreeDirectory; collapsed: Set<string>; selectedPath: string | null; onToggle: (path: string) => void; onFileChange: (path: string) => void }) {
+  const directories = [...directory.directories.values()].sort((left, right) => left.name.localeCompare(right.name))
+  const files = [...directory.files].sort((left, right) => left.path.localeCompare(right.path))
+  return <>{directories.map((child) => {
+    const expanded = !collapsed.has(child.path)
+    return <div className="file-tree-directory" key={child.path}>
+      <Button type="button" variant="ghost" className="file-folder-row" role="treeitem" aria-expanded={expanded} onClick={() => onToggle(child.path)} title={`${expanded ? "Collapse" : "Expand"} ${child.path}`}><ChevronRight className="icon-sm folder-chevron" /><Folder className="icon-sm" /><span className="mono truncate">{child.name}</span></Button>
+      {expanded && <div className="file-tree-children" role="group"><FileTreeEntries directory={child} collapsed={collapsed} selectedPath={selectedPath} onToggle={onToggle} onFileChange={onFileChange} /></div>}
+    </div>
+  })}{files.map((file) => <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span></Button>)}</>
+}
+
+function selectedRows(selection: LineSelection | null, diff: DiffData | null) {
+  if (!selection || !diff || selection.path !== diff.file.path) return []
+  const hunk = diff.patch.hunks[selection.hunkIndex]
   if (!hunk) return []
   const low = Math.min(selection.startIndex, selection.endIndex)
   const high = Math.max(selection.startIndex, selection.endIndex)
   return hunk.lines.slice(low, high + 1).filter((line) => line.kind !== "no_newline_marker")
 }
 
-function buildAnchor(selection: LineSelection | null, diff: LoadState<{ file: ChangedFile; patch: DiffPatch }>, scopeOid: string | null): Anchor | null {
-  if (!selection || diff.status !== "ready") return null
-  const hunk = diff.data.patch.hunks[selection.hunkIndex]; if (!hunk) return null
+function buildAnchor(selection: LineSelection | null, diff: DiffData | null): Anchor | null {
+  if (!selection || !diff || selection.path !== diff.file.path) return null
+  const hunk = diff.patch.hunks[selection.hunkIndex]; if (!hunk) return null
   const rows = selectedRows(selection, diff)
   const origin = hunk.lines[selection.startIndex]
   const hasAddition = rows.some((line) => line.kind === "addition")
   const hasDeletion = rows.some((line) => line.kind === "deletion")
-  const side: Anchor["side"] = origin?.kind === "deletion" || (hasDeletion && !hasAddition) ? "old" : "new"
+  const side: Anchor["side"] = selection.preferredSide ?? (origin?.kind === "deletion" || (hasDeletion && !hasAddition) ? "old" : "new")
   const numbers = rows.map((line) => side === "old" ? line.old_line : line.new_line).filter((n): n is number => n !== null)
   if (!numbers.length) return null
-  return { path: diff.data.file.path, side, start_line: Math.min(...numbers), end_line: Math.max(...numbers), hunk_header: hunk.header, commit_oid: scopeOid }
+  return { path: diff.file.path, side, start_line: Math.min(...numbers), end_line: Math.max(...numbers), hunk_header: hunk.header, commit_oid: selection.commitOid }
 }
 
-function selectionSideLabel(selection: LineSelection | null, diff: LoadState<{ file: ChangedFile; patch: DiffPatch }>, anchor: Anchor | null) {
+function selectionSideLabel(selection: LineSelection | null, diff: DiffData | null, anchor: Anchor | null) {
+  if (selection?.preferredSide) return selection.preferredSide
   const rows = selectedRows(selection, diff)
   const hasAddition = rows.some((line) => line.kind === "addition")
   const hasDeletion = rows.some((line) => line.kind === "deletion")
   return hasAddition && hasDeletion ? "mixed" : anchor?.side ?? "new"
 }
 
-function DiffPane({ scopeLabel, scopeOid, selectedPath, diff, selection, onSelectionChange, onSave, onRetry }: {
-  scopeLabel: string; scopeOid: string | null; selectedPath: string | null; diff: LoadState<{ file: ChangedFile; patch: DiffPatch }>; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onSave: (finding: Finding) => void; onRetry: () => void
+type IndexedLine = { line: DiffLine; index: number }
+type SplitRow = { old: IndexedLine | null; new: IndexedLine | null }
+
+function splitRows(lines: DiffLine[]): SplitRow[] {
+  const rows: SplitRow[] = []
+  for (let index = 0; index < lines.length;) {
+    const line = lines[index]
+    if (line.kind !== "addition" && line.kind !== "deletion") {
+      const indexed = { line, index }; rows.push({ old: indexed, new: indexed }); index += 1; continue
+    }
+    const deletions: IndexedLine[] = []
+    const additions: IndexedLine[] = []
+    while (index < lines.length && (lines[index].kind === "addition" || lines[index].kind === "deletion")) {
+      const indexed = { line: lines[index], index }
+      if (indexed.line.kind === "deletion") deletions.push(indexed); else additions.push(indexed)
+      index += 1
+    }
+    for (let pair = 0; pair < Math.max(deletions.length, additions.length); pair += 1) {
+      rows.push({ old: deletions[pair] ?? null, new: additions[pair] ?? null })
+    }
+  }
+  return rows
+}
+
+function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, selection, onSelectionChange, onFileVisible, onSave, onRetry }: {
+  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -238,8 +392,9 @@ function DiffPane({ scopeLabel, scopeOid, selectedPath, diff, selection, onSelec
   const anchorRef = useRef<LineSelection | null>(null)
   const draggingRef = useRef(false)
   const selectionRef = useRef(selection); selectionRef.current = selection
-  const selectedAnchor = useMemo(() => buildAnchor(selection, diff, scopeOid), [selection, diff, scopeOid])
-  const selectedSideLabel = useMemo(() => selectionSideLabel(selection, diff, selectedAnchor), [selection, diff, selectedAnchor])
+  const selectedDiff = useMemo(() => selection && diffs.status === "ready" ? diffs.data.find((group) => (group.commit?.oid ?? null) === selection.commitOid)?.diffs.find((item) => item.file.path === selection.path) ?? null : null, [selection, diffs])
+  const selectedAnchor = useMemo(() => buildAnchor(selection, selectedDiff), [selection, selectedDiff])
+  const selectedSideLabel = useMemo(() => selectionSideLabel(selection, selectedDiff, selectedAnchor), [selection, selectedDiff, selectedAnchor])
 
   function closeComposer() { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); setDraftError(""); onSelectionChange(null); anchorRef.current = null }
   function saveDraft() {
@@ -247,21 +402,26 @@ function DiffPane({ scopeLabel, scopeOid, selectedPath, diff, selection, onSelec
     if (!selectedAnchor || !feedback) { setDraftError("Add feedback before saving."); return }
     onSave({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, requested_change: feedback, anchor: selectedAnchor }); closeComposer()
   }
-  function beginSelection(hunkIndex: number, lineIndex: number, shiftKey: boolean) {
+  function beginSelection(path: string, commitOid: string | null, hunkIndex: number, lineIndex: number, shiftKey: boolean, preferredSide?: "old" | "new") {
     const current = selectionRef.current
-    const next = shiftKey && current?.hunkIndex === hunkIndex
-      ? { ...current, endIndex: lineIndex }
-      : { hunkIndex, startIndex: lineIndex, endIndex: lineIndex }
-    anchorRef.current = { hunkIndex, startIndex: next.startIndex, endIndex: lineIndex }
+    const extend = shiftKey && current?.path === path && current.commitOid === commitOid && current.hunkIndex === hunkIndex && current.preferredSide === preferredSide
+    const next: LineSelection = extend ? { ...current, endIndex: lineIndex } : { path, commitOid, hunkIndex, startIndex: lineIndex, endIndex: lineIndex, preferredSide }
+    anchorRef.current = { ...next, startIndex: next.startIndex, endIndex: lineIndex }
     selectionRef.current = next
     draggingRef.current = true
     onSelectionChange(next); setComposerOpen(false); document.body.classList.add("selecting-lines")
   }
-  function extendSelection(hunkIndex: number, lineIndex: number) {
-    if (!draggingRef.current || !anchorRef.current || anchorRef.current.hunkIndex !== hunkIndex) return
-    const next = { hunkIndex, startIndex: anchorRef.current.startIndex, endIndex: lineIndex }
+  function extendSelection(path: string, commitOid: string | null, hunkIndex: number, lineIndex: number, preferredSide?: "old" | "new") {
+    if (!draggingRef.current || !anchorRef.current || anchorRef.current.path !== path || anchorRef.current.commitOid !== commitOid || anchorRef.current.hunkIndex !== hunkIndex || anchorRef.current.preferredSide !== preferredSide) return
+    const next = { ...anchorRef.current, endIndex: lineIndex }
     selectionRef.current = next
     onSelectionChange(next)
+  }
+  function selectByKeyboard(path: string, commitOid: string | null, hunkIndex: number, lineIndex: number, shiftKey: boolean, preferredSide?: "old" | "new") {
+    const current = selectionRef.current
+    const extend = shiftKey && current?.path === path && current.commitOid === commitOid && current.hunkIndex === hunkIndex && current.preferredSide === preferredSide
+    const next: LineSelection = extend ? { ...current, endIndex: lineIndex } : { path, commitOid, hunkIndex, startIndex: lineIndex, endIndex: lineIndex, preferredSide }
+    selectionRef.current = next; onSelectionChange(next); anchorRef.current = next; setComposerOpen(true)
   }
   useEffect(() => {
     const finish = () => {
@@ -278,51 +438,80 @@ function DiffPane({ scopeLabel, scopeOid, selectedPath, diff, selection, onSelec
       document.body.classList.remove("selecting-lines")
     }
   }, [])
-  useEffect(() => {
-    if (composerOpen) document.getElementById("inline-feedback")?.focus()
-  }, [composerOpen])
-  useEffect(() => { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()) }, [selectedPath, scopeOid])
+  useEffect(() => { if (composerOpen) document.getElementById("inline-feedback")?.focus() }, [composerOpen])
+  useEffect(() => { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); onSelectionChange(null) }, [scopeOid, view])
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && composerOpen) { event.preventDefault(); closeComposer() } }
     window.addEventListener("keydown", escape); return () => window.removeEventListener("keydown", escape)
   })
 
+  function updateVisibleFile(container: HTMLDivElement) {
+    const sections = [...container.querySelectorAll<HTMLElement>("[data-file-path]")]
+    let visible = sections[0]
+    for (const section of sections) {
+      if (section.offsetTop <= container.scrollTop + 56) visible = section; else break
+    }
+    if (visible?.dataset.filePath) onFileVisible(visible.dataset.filePath)
+  }
+
+  const renderRow = (group: DiffGroup, data: DiffData, hunkIndex: number, indexed: IndexedLine, preferredSide?: "old" | "new") => {
+    const { line, index: lineIndex } = indexed
+    const commitOid = group.commit?.oid ?? null
+    const applies = selection?.path === data.file.path && selection.commitOid === commitOid && selection.hunkIndex === hunkIndex && selection.preferredSide === preferredSide
+    const low = applies ? Math.min(selection.startIndex, selection.endIndex) : -1
+    const high = applies ? Math.max(selection.startIndex, selection.endIndex) : -1
+    const selected = lineIndex >= low && lineIndex <= high && line.kind !== "no_newline_marker"
+    const colorIndex = data.commitColorIndexes?.[hunkIndex]?.[lineIndex] ?? (group.commit ? group.colorIndex : null)
+    return <DiffRow path={data.file.path} line={line} side={preferredSide} colorIndex={colorIndex} selected={selected} rangeStart={selected && lineIndex === low} rangeEnd={selected && lineIndex === high} onPointerDown={(event) => { if (event.button !== 0 || line.kind === "no_newline_marker") return; event.preventDefault(); event.currentTarget.focus(); beginSelection(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} onPointerEnter={() => { if (line.kind !== "no_newline_marker") extendSelection(data.file.path, commitOid, hunkIndex, lineIndex, preferredSide) }} onKeyDown={(event) => { if (event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); selectByKeyboard(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} />
+  }
+
+  const composerAfter = (group: DiffGroup, data: DiffData, hunkIndex: number, indices: number[]) => {
+    if (!composerOpen || selection?.path !== data.file.path || selection.commitOid !== (group.commit?.oid ?? null) || selection.hunkIndex !== hunkIndex || !selectedAnchor) return null
+    const high = Math.max(selection.startIndex, selection.endIndex)
+    if (!indices.includes(high)) return null
+    return <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, selectedDiff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} />
+  }
+
   return <section id="diff-view" className="diff-pane" aria-labelledby="diff-heading" tabIndex={-1}>
-    <div className="diff-toolbar"><FileCode2 className="icon" /><div className="breadcrumb"><span className="path-dim">{selectedPath?.includes("/") ? `${selectedPath.slice(0, selectedPath.lastIndexOf("/"))}/` : ""}</span><strong id="diff-heading">{selectedPath?.split("/").at(-1) ?? "Select a file"}</strong></div><span className="toolbar-spacer" />{diff.status === "ready" && <Badge variant="outline">{titleCase(diff.data.file.status)}</Badge>}</div>
-    <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Click a line, drag, or Shift-click a physical range</span></div>
-    <div className="diff-scroll">
-      {(diff.status === "idle" || diff.status === "loading") && selectedPath && <DiffSkeleton />}
-      {!selectedPath && <EmptyState title="Choose a Changed File" detail="Select a file on the left to inspect its unified diff." />}
-      {diff.status === "error" && <div className="center-state"><InlineError message={diff.message} onRetry={onRetry} /></div>}
-      {diff.status === "ready" && diff.data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
-      {diff.status === "ready" && !diff.data.patch.binary && diff.data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
-      {diff.status === "ready" && !diff.data.patch.binary && <div className="file-diff" role="table" aria-label={`Unified diff for ${diff.data.file.path}`}>
-        {diff.data.patch.hunks.map((hunk, hunkIndex) => <div key={`${hunk.header}-${hunkIndex}`} role="rowgroup">
-          <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
-          <div className="diff-table">
-            {hunk.lines.map((line, lineIndex) => {
-              const low = selection?.hunkIndex === hunkIndex ? Math.min(selection.startIndex, selection.endIndex) : -1
-              const high = selection?.hunkIndex === hunkIndex ? Math.max(selection.startIndex, selection.endIndex) : -1
-              const selected = lineIndex >= low && lineIndex <= high && line.kind !== "no_newline_marker"
-              const isStart = selected && lineIndex === low; const isEnd = selected && lineIndex === high
-              return <div key={`${hunkIndex}-${lineIndex}`}>
-                <DiffRow line={line} selected={selected} rangeStart={isStart} rangeEnd={isEnd} onPointerDown={(event) => { if (event.button !== 0 || line.kind === "no_newline_marker") return; event.preventDefault(); event.currentTarget.focus(); beginSelection(hunkIndex, lineIndex, event.shiftKey) }} onPointerEnter={() => { if (line.kind !== "no_newline_marker") extendSelection(hunkIndex, lineIndex) }} onKeyDown={(event) => { if (event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); const current = selectionRef.current; const next = event.shiftKey && current?.hunkIndex === hunkIndex ? { ...current, endIndex: lineIndex } : { hunkIndex, startIndex: lineIndex, endIndex: lineIndex }; selectionRef.current = next; onSelectionChange(next); anchorRef.current = next; setComposerOpen(true) }} />
-                {composerOpen && selection?.hunkIndex === hunkIndex && lineIndex === high && selectedAnchor && <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, diff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} />}
-              </div>
-            })}
-          </div>
-        </div>)}
-      </div>}
+    <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
+    <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Scroll all files · Click, drag, or Shift-click a line range</span></div>
+    <div className="diff-scroll" onScroll={(event) => updateVisibleFile(event.currentTarget)}>
+      {(diffs.status === "idle" || diffs.status === "loading") && <DiffSkeleton />}
+      {diffs.status === "error" && <div className="center-state"><InlineError message={diffs.message} onRetry={onRetry} /></div>}
+      {diffs.status === "ready" && diffs.data.length === 0 && <EmptyState title="No Changed Files" detail="This scope has no files to review." />}
+      {diffs.status === "ready" && diffs.data.map((group) => <section className={`diff-commit-group ${group.commit ? `commit-${group.colorIndex + 1}` : ""}`} key={group.commit?.oid ?? "range"}>
+        {group.commit && <header className={`diff-commit-heading commit-${group.colorIndex + 1}`}>
+          <GitCommitHorizontal className="icon" /><div className="diff-commit-copy"><strong>{group.commit.subject}</strong><span><span className="mono">{shortOid(group.commit.oid)}</span>{group.commit.gitbutler_change_id && <span className="mono">Change-Id {group.commit.gitbutler_change_id}</span>}<span>{group.commit.author_name}</span></span></div><Badge variant="outline">{group.diffs.length} {group.diffs.length === 1 ? "file" : "files"}</Badge>
+        </header>}
+        {group.diffs.map((data) => {
+          const commitOid = group.commit?.oid ?? null
+          const sectionId = fileSectionId(data.file.path, commitOid)
+          return <section id={sectionId} data-file-path={data.file.path} className="diff-file-section" key={`${commitOid ?? "range"}:${data.file.path}`} aria-labelledby={`${sectionId}-heading`}>
+            <div className={`diff-file-heading commit-${group.colorIndex + 1}`}><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" /><Badge variant="outline">{titleCase(data.file.status)}</Badge></div>
+            {data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
+            {!data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
+            {!data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
+              {view === "split" && <div className="split-column-headings" role="row"><span role="columnheader">Before</span><span role="columnheader">After</span></div>}
+              {data.patch.hunks.map((hunk, hunkIndex) => <div key={`${hunk.header}-${hunkIndex}`} role="rowgroup">
+                <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
+                {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
+                  <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
+              </div>)}
+            </div>}
+          </section>
+        })}
+      </section>)}
     </div>
   </section>
 }
 
-function DiffRow({ line, selected, rangeStart, rangeEnd, onPointerDown, onPointerEnter, onKeyDown }: { line: DiffLine; selected: boolean; rangeStart: boolean; rangeEnd: boolean; onPointerDown: React.PointerEventHandler<HTMLDivElement>; onPointerEnter: React.PointerEventHandler<HTMLDivElement>; onKeyDown: React.KeyboardEventHandler<HTMLDivElement> }) {
+function DiffRow({ path, line, side, colorIndex, selected, rangeStart, rangeEnd, onPointerDown, onPointerEnter, onKeyDown }: { path: string; line: DiffLine; side?: "old" | "new"; colorIndex: number | null; selected: boolean; rangeStart: boolean; rangeEnd: boolean; onPointerDown: React.PointerEventHandler<HTMLDivElement>; onPointerEnter: React.PointerEventHandler<HTMLDivElement>; onKeyDown: React.KeyboardEventHandler<HTMLDivElement> }) {
   const selectable = line.kind !== "no_newline_marker"
   const prefix = line.kind === "addition" ? "+" : line.kind === "deletion" ? "−" : line.kind === "no_newline_marker" ? "\\" : " "
-  const displayLine = line.new_line ?? line.old_line
-  return <div className={`diff-row ${line.kind} ${selected ? "range-selected" : ""} ${rangeStart ? "range-start" : ""} ${rangeEnd ? "range-end" : ""}`} role="row" tabIndex={selectable ? 0 : undefined} aria-selected={selectable ? selected : undefined} aria-label={selectable ? `Physical diff row ${displayLine}. ${selected ? "Selected." : "Press Enter or Space to select."}` : undefined} onPointerDown={onPointerDown} onPointerEnter={onPointerEnter} onKeyDown={onKeyDown}>
-    <span className="line-no" role="cell">{line.old_line}</span><span className="line-no" role="cell">{line.new_line}</span><span className="sign" aria-hidden="true">{prefix}</span><span className="code-cell" role="cell">{line.content || " "}</span>
+  const displayLine = side === "old" ? line.old_line : line.new_line ?? line.old_line
+  const highlighted = highlightCode(path, line.content)
+  return <div className={`diff-row ${side ? "split-side" : ""} ${line.kind} ${colorIndex === null ? "" : `commit-${colorIndex + 1}`} ${selected ? "range-selected" : ""} ${rangeStart ? "range-start" : ""} ${rangeEnd ? "range-end" : ""}`} role="row" tabIndex={selectable ? 0 : undefined} aria-selected={selectable ? selected : undefined} aria-label={selectable ? `${side ? `${titleCase(side)} side, ` : ""}physical diff row ${displayLine}. ${selected ? "Selected." : "Press Enter or Space to select."}` : undefined} onPointerDown={onPointerDown} onPointerEnter={onPointerEnter} onKeyDown={onKeyDown}>
+    {side ? <span className="line-no" role="cell">{displayLine}</span> : <><span className="line-no" role="cell">{line.old_line}</span><span className="line-no" role="cell">{line.new_line}</span></>}<span className="sign" aria-hidden="true">{prefix}</span><span className="code-cell" role="cell">{highlighted === null ? line.content || " " : <span className={`syntax language-${syntaxForPath(path)}`} dangerouslySetInnerHTML={{ __html: highlighted }} />}</span>
   </div>
 }
 

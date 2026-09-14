@@ -11,10 +11,10 @@ The first runnable Tauri vertical slice provides:
 - Immutable Git range snapshots and first-parent commit enumeration.
 - Read-only GitButler status parsing with exact branch isolation and stable change IDs.
 - Automatic GitButler branch-boundary inference without flattening parallel stacks.
-- Branch- and commit-scoped changed-file enumeration with lazy unified diffs and old/new line coordinates.
+- Branch- and commit-scoped changed-file enumeration with GitHub-compatible aggregate range diffs and old/new line coordinates.
 - Temporary real-repository and fixture-backed GitButler integration tests.
 - A native three-pane Tauri 2 review window with React, Vite, Tailwind CSS v4, and shadcn/ui patterns.
-- Visible GitButler commit history and stable change IDs, selectable diff lines/ranges, anchored inline findings, persisted Nord/Light themes, submit/cancel, and atomic result output.
+- Visible GitButler commit history and stable change IDs, an expandable changed-file tree, selectable diff lines/ranges, anchored inline findings, persisted theme/diff preferences, submit/cancel, and atomic result output.
 
 ## Project artifacts
 
@@ -77,7 +77,7 @@ When Peeker detects the invoking agent, it installs directly into that agent's g
 peeker --skills --install --agent codex --agent claude-code
 ```
 
-Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately.
+Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately. The skill requires agents to investigate and directly answer every finding marked as a question.
 
 ## Next build step
 

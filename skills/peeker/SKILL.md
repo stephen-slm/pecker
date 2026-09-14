@@ -32,6 +32,8 @@ Peeker blocks while the review window is open. Wait for the user to submit or ca
 - Any other non-zero exit means Peeker failed. Report the diagnostic rather than claiming a review occurred.
 - Treat each finding's `observation` and `requested_change` as one feedback message when their text is identical.
 - Preserve anchors, file paths, line ranges, intent, and category while implementing feedback.
+- For every finding with intent `question`, investigate it and include a direct, clearly labeled answer in the final response. State any remaining uncertainty and the evidence needed to resolve it. Do not silently treat a question as a code-change request; only change code when the finding explicitly requests a change or the answer confirms a defect that should be fixed.
+- For other intents, implement or otherwise action the requested change and summarize the outcome; a separate question-and-answer response is not required.
 - Ask before committing, pushing, or opening a pull request unless the user already requested that action.
 
 Use `peeker schema` to inspect the canonical result schema and `peeker --help` for the current command contract.

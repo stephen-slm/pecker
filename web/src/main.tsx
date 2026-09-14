@@ -1,6 +1,7 @@
 import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import App from "./App"
+import { loadPreferences } from "./preferences"
 import "./index.css"
 
 type ErrorBoundaryState = { error: Error | null }
@@ -33,15 +34,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   }
 }
 
-function storedTheme() {
-  try {
-    return localStorage.getItem("peeker-theme") === "light" ? "light" : "nord"
-  } catch {
-    return "nord"
-  }
-}
-
-const theme = storedTheme()
+const theme = loadPreferences().theme
 document.documentElement.dataset.theme = theme
 const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
 if (themeColor) themeColor.content = theme === "nord" ? "#2e3440" : "#f7f8fa"
