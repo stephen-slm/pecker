@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "review_id": "0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2",
+  "decision": "submit",
+  "repository": {
+    "worktree": "/repo/peeker",
+    "object_format": "sha1"
+  },
+  "vcs": {
+    "backend": "gitbutler",
+    "workspace_ref": "gitbutler/workspace",
+    "stack_id": "m0",
+    "stack_name": "retry-stack",
+    "branch_name": "feature/retry-policy",
+    "applied": true
+  },
+  "range": {
+    "base_ref": "main",
+    "base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "head_ref": "feature/retry-policy",
+    "tip_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "merge_base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "scope": {
+    "mode": "selected_commits",
+    "commit_oids": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ]
+  },
+  "summary": "Cancellation needs correction.",
+  "findings": [
+    {
+      "id": "0198d4f2-0cb1-7fb3-a020-c198da30ca22",
+      "kind": "line",
+      "intent": "must_fix",
+      "category": "correctness",
+      "title": "Preserve task cancellation",
+      "observation": "Cancellation is retried.",
+      "requested_change": "Return immediately when cancelled.",
+      "rationale": "Retries delay shutdown.",
+      "acceptance_criteria": [
+        "Cancellation returns without another attempt"
+      ],
+      "anchor": {
+        "source": "all_commits_diff",
+        "origin_commit_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "origin_change_id": "rty",
+        "diff_base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "diff_head_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "file": {
+          "old_path": "src/client.rs",
+          "new_path": "src/client.rs",
+          "old_blob_oid": "cccccccccccccccccccccccccccccccccccccccc",
+          "new_blob_oid": "dddddddddddddddddddddddddddddddddddddddd"
+        },
+        "side": "new",
+        "start_line": 48,
+        "end_line": 52,
+        "hunk_header": "@@ -39,8 +42,16 @@ impl Client",
+        "context": {
+          "before": [
+            "loop {"
+          ],
+          "target": [
+            "self.send().await"
+          ],
+          "after": [
+            "sleep(delay).await;"
+          ],
+          "fingerprint": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        }
+      },
+      "suggested_replacement": null
+    }
+  ],
+  "stats": {
+    "commits_reviewed": 1,
+    "files_viewed": 1,
+    "files_in_scope": 1,
+    "findings": 1
+  },
+  "warnings": []
+}

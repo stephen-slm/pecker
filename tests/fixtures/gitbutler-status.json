@@ -1,0 +1,51 @@
+{
+  "uncommittedChanges": [
+    { "path": "draft.txt" }
+  ],
+  "stacks": [
+    {
+      "cliId": "h0",
+      "name": "review-stack",
+      "assignedChanges": [],
+      "branches": [
+        {
+          "cliId": "el",
+          "name": "els-source-timestamp-drift",
+          "commits": [
+            {
+              "cliId": "new",
+              "changeId": "stable-change-new",
+              "commitId": "{{SELECTED_NEW}}"
+            },
+            {
+              "cliId": "old",
+              "changeId": "stable-change-old",
+              "commitId": "{{SELECTED_OLD}}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "cliId": "g0",
+      "branches": [
+        {
+          "cliId": "pa",
+          "name": "parallel-work",
+          "commits": [
+            {
+              "cliId": "other",
+              "changeId": "stable-change-parallel",
+              "commitId": "{{PARALLEL}}"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "mergeBase": {
+    "cliId": "",
+    "commitId": "{{BASE}}",
+    "message": "base"
+  }
+}

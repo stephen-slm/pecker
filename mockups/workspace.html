@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en" data-theme="nord">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2e3440">
+  <meta name="description" content="Peeker commit-aware local code review workspace mockup">
+  <title>Review feature/retry-policy — Peeker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#diff">Skip to Diff</a>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand" aria-label="Peeker">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span>Peeker</span>
+      </div>
+      <span class="muted" aria-hidden="true">/</span>
+      <div class="topbar-path">
+        <span class="repo-name">acme/gateway</span>
+        <span class="muted">/</span>
+        <span class="badge badge-blue mono" title="Head branch">
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg>
+          feature/retry-policy
+        </span>
+        <span class="badge badge-ghost mono" title="Revision range">main…a91bc2e</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="badge badge-gitbutler" title="Reviewing an applied GitButler stack">
+          <span class="gb-mark" aria-hidden="true">GB</span>
+          retry-stack · 3 commits
+        </span>
+        <span class="badge badge-green">
+          <span class="dot" aria-hidden="true" style="background: currentColor"></span>
+          Snapshot stable
+        </span>
+        <button class="btn btn-ghost" id="theme-button" type="button" aria-label="Switch to Light theme" title="Switch theme">
+          <svg class="icon theme-icon-nord" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <svg class="icon theme-icon-light hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"/></svg>
+          <span id="theme-label">Nord</span>
+        </button>
+        <button class="btn btn-ghost btn-icon mobile-only" aria-label="Open commit navigation" title="Open commit navigation">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <button class="btn btn-ghost" id="shortcut-button" type="button" title="Open command palette">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+          <span>Search</span>
+          <span class="kbd">⌘K</span>
+        </button>
+        <button class="btn btn-ghost btn-icon" aria-label="Keyboard shortcuts" title="Keyboard shortcuts" id="help-button">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 1 1 5.8 1c0 2-3 2-3 4"/><path d="M12 18h.01"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar" aria-label="Review scope and changed files">
+        <div class="panel-heading">
+          <span>Review Scope</span>
+          <span class="badge badge-ghost" id="scope-count">3 / 3</span>
+        </div>
+        <div class="scope-control" role="tablist" aria-label="Commit scope">
+          <button class="segment" role="tab" aria-selected="true" data-scope="all" type="button">All Commits</button>
+          <button class="segment" role="tab" aria-selected="false" data-scope="selected" type="button">Selected</button>
+        </div>
+        <div class="scope-summary">
+          <span id="scope-copy">Reviewing all 3 commits</span>
+          <button class="btn-link" id="toggle-all" type="button">Clear</button>
+        </div>
+
+        <div class="scroll-area commit-scroll">
+          <section class="commit-group" data-commit="a91bc2e">
+            <div class="commit-row active" tabindex="0" aria-label="Commit a91bc2e, handle cancellation during retry">
+              <label class="check-wrap" aria-label="Include commit a91bc2e">
+                <input class="commit-check" type="checkbox" checked>
+                <span class="checkbox" aria-hidden="true"></span>
+              </label>
+              <div>
+                <div class="commit-title">Handle cancellation during retry</div>
+                <div class="commit-meta">
+                  <span class="commit-swatch commit-3" aria-label="Yellow commit color"></span>
+                  <span class="gb-id" title="Stable GitButler change ID">rty</span>
+                  <span class="mono" title="Git commit SHA">a91bc2e</span>
+                  <span>8 min ago</span>
+                  <span class="avatar" title="Maya Chen">MC</span>
+                </div>
+              </div>
+              <span class="comment-count" title="2 findings">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>2
+              </span>
+            </div>
+            <div class="file-tree" role="tree" aria-label="Files in commit a91bc2e">
+              <div class="file-row active" role="treeitem" tabindex="0">
+                <span class="file-status modified">M</span>
+                <span class="truncate mono">src/client.rs</span>
+                <span class="file-stats"><span class="plus">+14</span> <span class="minus">−4</span></span>
+              </div>
+              <div class="file-row" role="treeitem" tabindex="0">
+                <span class="file-status modified">M</span>
+                <span class="truncate mono">src/config.rs</span>
+                <span class="file-stats"><span class="plus">+6</span> <span class="minus">−1</span></span>
+              </div>
+              <div class="file-row" role="treeitem" tabindex="0">
+                <span class="file-status added">A</span>
+                <span class="truncate mono">tests/retry.rs</span>
+                <span class="file-stats"><span class="plus">+48</span></span>
+              </div>
+            </div>
+          </section>
+
+          <section class="commit-group" data-commit="62f9d13">
+            <div class="commit-row" tabindex="0" aria-label="Commit 62f9d13, add bounded exponential backoff">
+              <label class="check-wrap" aria-label="Include commit 62f9d13">
+                <input class="commit-check" type="checkbox" checked>
+                <span class="checkbox" aria-hidden="true"></span>
+              </label>
+              <div>
+                <div class="commit-title">Add bounded exponential backoff</div>
+                <div class="commit-meta">
+                  <span class="commit-swatch commit-2" aria-label="Cyan commit color"></span>
+                  <span class="gb-id" title="Stable GitButler change ID">bko</span>
+                  <span class="mono" title="Git commit SHA">62f9d13</span>
+                  <span>24 min ago</span>
+                  <span class="avatar" title="Maya Chen">MC</span>
+                </div>
+              </div>
+              <span class="comment-count" title="1 finding">
+                <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>1
+              </span>
+            </div>
+          </section>
+
+          <section class="commit-group" data-commit="0d4a920">
+            <div class="commit-row" tabindex="0" aria-label="Commit 0d4a920, introduce retry policy configuration">
+              <label class="check-wrap" aria-label="Include commit 0d4a920">
+                <input class="commit-check" type="checkbox" checked>
+                <span class="checkbox" aria-hidden="true"></span>
+              </label>
+              <div>
+                <div class="commit-title">Introduce retry policy configuration</div>
+                <div class="commit-meta">
+                  <span class="commit-swatch commit-1" aria-label="Purple commit color"></span>
+                  <span class="gb-id" title="Stable GitButler change ID">cfg</span>
+                  <span class="mono" title="Git commit SHA">0d4a920</span>
+                  <span>42 min ago</span>
+                  <span class="avatar" title="Maya Chen">MC</span>
+                </div>
+              </div>
+              <span class="badge badge-ghost">2 files</span>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <section class="diff-pane commit-colors" id="diff" aria-label="Code diff" tabindex="-1">
+        <div class="diff-toolbar">
+          <div class="breadcrumb" title="src/client.rs">
+            <span class="path-dim mono">src /</span>
+            <strong class="mono">client.rs</strong>
+          </div>
+          <span class="badge badge-warning">Modified</span>
+          <span class="badge badge-ghost">3 commits</span>
+          <div class="toolbar-spacer"></div>
+          <button class="btn btn-ghost btn-icon" type="button" aria-label="Previous file" title="Previous file ([)">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <button class="btn btn-ghost btn-icon" type="button" aria-label="Next file" title="Next file (])">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+          <div class="view-tabs" role="tablist" aria-label="Diff layout">
+            <button role="tab" aria-selected="true" data-view="unified" type="button">Unified</button>
+            <button role="tab" aria-selected="false" data-view="split" type="button">Split</button>
+          </div>
+          <button class="btn btn-ghost btn-sm" type="button" id="viewed-button" aria-pressed="false">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 11 3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            Mark Viewed
+          </button>
+          <button class="btn btn-ghost btn-icon mobile-only" type="button" aria-label="Open review comments" title="Open review comments">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>
+          </button>
+        </div>
+        <div class="diff-context">
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          <span id="attribution-copy">All-commit diff · changed lines use the color of the commit that last changed them</span>
+          <div class="commit-legend" id="commit-legend" aria-label="Commit color legend">
+            <span class="legend-item"><span class="commit-swatch commit-1" aria-hidden="true"></span>0d4a920</span>
+            <span class="legend-item"><span class="commit-swatch commit-2" aria-hidden="true"></span>62f9d13</span>
+            <span class="legend-item"><span class="commit-swatch commit-3" aria-hidden="true"></span>a91bc2e</span>
+          </div>
+          <span class="toolbar-spacer"></span>
+          <span class="muted">Highlight</span>
+          <div class="view-tabs commit-display" role="tablist" aria-label="Commit attribution highlight">
+            <button role="tab" aria-selected="false" data-commit-display="standard" type="button">Off</button>
+            <button role="tab" aria-selected="true" data-commit-display="colors" type="button">By Commit</button>
+          </div>
+        </div>
+
+        <div class="scroll-area diff-scroll">
+          <div class="file-diff">
+            <div class="hunk-header">
+              <span>@@ -12,6 +12,8 @@ pub struct Client</span>
+              <span class="muted">configuration introduced in the first commit</span>
+            </div>
+            <table class="diff-table" aria-label="Configuration hunk for src/client.rs">
+              <colgroup><col style="width:45px"><col style="width:45px"><col style="width:18px"><col></colgroup>
+              <tbody>
+                <tr class="diff-row context"><td class="line-no">12</td><td class="line-no">12</td><td class="sign"> </td><td class="code-cell"><span class="token-keyword">pub struct</span> <span class="token-type">Client</span> {</td></tr>
+                <tr class="diff-row context"><td class="line-no">13</td><td class="line-no">13</td><td class="sign"> </td><td class="code-cell">    transport: <span class="token-type">Transport</span>,</td></tr>
+                <tr class="diff-row addition commit-origin-1" data-origin-commit="0d4a920" title="Changed by 0d4a920 · Introduce retry policy configuration"><td class="line-no"></td><td class="line-no">14</td><td class="sign">+</td><td class="code-cell">    retry: <span class="token-type">RetryPolicy</span>,</td></tr>
+                <tr class="diff-row context"><td class="line-no">14</td><td class="line-no">15</td><td class="sign"> </td><td class="code-cell">}</td></tr>
+              </tbody>
+            </table>
+
+            <div class="hunk-header">
+              <span>@@ -39,12 +42,22 @@ impl Client</span>
+              <span class="muted">async fn execute(&amp;self, request: Request)</span>
+            </div>
+            <table class="diff-table" aria-label="Unified diff for src/client.rs">
+              <colgroup><col style="width:45px"><col style="width:45px"><col style="width:18px"><col></colgroup>
+              <tbody>
+                <tr class="diff-row context"><td class="line-no">39</td><td class="line-no">42</td><td class="sign"> </td><td class="code-cell">    <span class="token-keyword">let mut</span> attempts = <span class="token-type">0</span>;</td></tr>
+                <tr class="diff-row context"><td class="line-no">40</td><td class="line-no">43</td><td class="sign"> </td><td class="code-cell">    <span class="token-keyword">let mut</span> delay = self.retry.initial_delay;</td></tr>
+                <tr class="diff-row context"><td class="line-no">41</td><td class="line-no">44</td><td class="sign"> </td><td class="code-cell"></td></tr>
+                <tr class="diff-row context"><td class="line-no">42</td><td class="line-no">45</td><td class="sign"> </td><td class="code-cell">    <span class="token-keyword">loop</span> {</td></tr>
+                <tr class="diff-row context"><td class="line-no">43</td><td class="line-no">46</td><td class="sign"> </td><td class="code-cell">        attempts += <span class="token-type">1</span>;</td></tr>
+                <tr class="diff-row deletion commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no">44</td><td class="line-no"></td><td class="sign">−</td><td class="code-cell">        <span class="token-keyword">return</span> self.transport.<span class="token-fn">send</span>(request).await;</td></tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">47</td><td class="sign">+</td><td class="code-cell">        <span class="token-keyword">match</span> self.transport.<span class="token-fn">send</span>(request.<span class="token-fn">clone</span>()).await {</td></tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">48</td><td class="sign">+</td><td class="code-cell">            <span class="token-type">Ok</span>(response) =&gt; <span class="token-keyword">return</span> <span class="token-type">Ok</span>(response),</td></tr>
+                <tr class="diff-row addition range-selected range-start commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no" title="Select line 49 in commit a91bc2e">49</td><td class="sign">+</td><td class="code-cell">            <span class="token-type">Err</span>(error) <span class="token-keyword">if</span> attempts &lt; self.retry.max_attempts =&gt; {</td></tr>
+                <tr class="diff-row addition range-selected commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">50</td><td class="sign">+</td><td class="code-cell">                tracing::<span class="token-fn">warn!</span>(attempts, %error, <span class="token-string">"request failed; retrying"</span>);</td></tr>
+                <tr class="diff-row addition range-selected range-end commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">51</td><td class="sign">+</td><td class="code-cell">                tokio::time::<span class="token-fn">sleep</span>(delay).await;</td></tr>
+                <tr class="inline-composer-row" id="inline-composer-row">
+                  <td colspan="4">
+                    <div class="inline-composer-wrap">
+                      <form class="composer" id="finding-form">
+                        <div class="composer-anchor">
+                          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>
+                          <strong id="composer-location">new · src/client.rs · lines 49–51</strong>
+                          <span class="badge badge-ghost mono" id="composer-commit"><span class="commit-swatch commit-3" aria-hidden="true"></span>origin rty · a91bc2e</span>
+                          <span class="toolbar-spacer"></span>
+                          <span>Drag or Shift-click to adjust range</span>
+                          <button class="btn btn-ghost btn-icon btn-sm" id="cancel-finding" type="button" aria-label="Close inline comment" title="Close inline comment">×</button>
+                        </div>
+                        <div class="composer-body inline-composer-body">
+                          <div class="field-row inline-meta-fields">
+                            <div class="field">
+                              <label for="intent">Intent</label>
+                              <select class="select" id="intent" name="intent">
+                                <option>Must Fix</option>
+                                <option selected>Should Fix</option>
+                                <option>Question</option>
+                                <option>Suggestion</option>
+                                <option>Nit</option>
+                              </select>
+                            </div>
+                            <div class="field">
+                              <label for="category">Category</label>
+                              <select class="select" id="category" name="category">
+                                <option selected>Correctness</option>
+                                <option>Reliability</option>
+                                <option>Security</option>
+                                <option>Performance</option>
+                                <option>Tests</option>
+                              </select>
+                            </div>
+                            <div class="field hidden" id="commit-choice-field">
+                              <label for="anchor-commit">Attach to Commit</label>
+                              <select class="select" id="anchor-commit" name="origin_commit_oid">
+                                <option value="0d4a920">0d4a920 · Configuration</option>
+                                <option value="62f9d13">62f9d13 · Backoff</option>
+                                <option value="a91bc2e" selected>a91bc2e · Cancellation</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div class="inline-copy-fields">
+                            <div class="field">
+                              <label for="observation">What did you observe?</label>
+                              <textarea class="textarea" id="observation" name="observation" placeholder="These lines retry every error, including cancellation…"></textarea>
+                            </div>
+                            <div class="field">
+                              <label for="request">What should change?</label>
+                              <textarea class="textarea" id="request" name="requested_change" placeholder="Return immediately on cancellation and only retry…"></textarea>
+                              <div class="field-help">Use an imperative outcome the coding agent can verify.</div>
+                            </div>
+                          </div>
+                          <div class="composer-actions">
+                            <span class="muted" id="selection-count">Anchored to 3 selected lines</span>
+                            <span class="muted"><span class="kbd">Esc</span> close</span>
+                            <span class="muted"><span class="kbd">⌘↵</span> save</span>
+                            <button class="btn btn-primary btn-sm" type="submit">Save Finding</button>
+                          </div>
+                        </div>
+                      </form>
+                    </div>
+                  </td>
+                </tr>
+                <tr class="inline-thread">
+                  <td colspan="4">
+                    <div class="inline-thread-card">
+                      <div class="thread-head">
+                        <span class="avatar">SL</span>
+                        <strong>Preserve task cancellation</strong>
+                        <span class="badge badge-red">Must Fix</span>
+                        <span class="badge badge-ghost mono"><span class="commit-swatch commit-3" aria-hidden="true"></span>rty · a91bc2e</span>
+                        <span class="muted mono">line 49</span>
+                      </div>
+                      <div class="thread-body">All errors enter the retry path, including cancellation.</div>
+                      <div class="thread-request"><strong>Requested:</strong> Return immediately when the context is cancelled; retry only transient transport failures.</div>
+                    </div>
+                  </td>
+                </tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">52</td><td class="sign">+</td><td class="code-cell">                delay = (delay * <span class="token-type">2</span>).<span class="token-fn">min</span>(self.retry.max_delay);</td></tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">53</td><td class="sign">+</td><td class="code-cell">            }</td></tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">54</td><td class="sign">+</td><td class="code-cell">            <span class="token-type">Err</span>(error) =&gt; <span class="token-keyword">return</span> <span class="token-type">Err</span>(error),</td></tr>
+                <tr class="diff-row addition commit-origin-2" data-origin-commit="62f9d13" title="Changed by 62f9d13 · Add bounded exponential backoff"><td class="line-no"></td><td class="line-no">55</td><td class="sign">+</td><td class="code-cell">        }</td></tr>
+                <tr class="diff-row context"><td class="line-no">45</td><td class="line-no">56</td><td class="sign"> </td><td class="code-cell">    }</td></tr>
+                <tr class="diff-row context"><td class="line-no">46</td><td class="line-no">57</td><td class="sign"> </td><td class="code-cell">}</td></tr>
+              </tbody>
+            </table>
+
+            <div class="collapsed-lines">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              <button class="btn-link" type="button">Expand 28 Unchanged Lines</button>
+            </div>
+
+            <div class="hunk-header"><span>@@ -91,6 +105,10 @@ mod tests</span></div>
+            <table class="diff-table" aria-label="Second hunk for src/client.rs">
+              <colgroup><col style="width:45px"><col style="width:45px"><col style="width:18px"><col></colgroup>
+              <tbody>
+                <tr class="diff-row context"><td class="line-no">91</td><td class="line-no">105</td><td class="sign"> </td><td class="code-cell">    <span class="token-keyword">use</span> super::*;</td></tr>
+                <tr class="diff-row addition commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">106</td><td class="sign">+</td><td class="code-cell"></td></tr>
+                <tr class="diff-row addition commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">107</td><td class="sign">+</td><td class="code-cell">    <span class="token-comment">// cancellation behavior is not covered here</span></td></tr>
+                <tr class="diff-row addition commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">108</td><td class="sign">+</td><td class="code-cell">    <span class="token-keyword">async fn</span> <span class="token-fn">retries_transient_errors</span>() {</td></tr>
+                <tr class="diff-row addition commit-origin-3" data-origin-commit="a91bc2e" title="Changed by a91bc2e · Handle cancellation during retry"><td class="line-no"></td><td class="line-no">109</td><td class="sign">+</td><td class="code-cell">        <span class="token-comment">/* … */</span></td></tr>
+                <tr class="diff-row context"><td class="line-no">92</td><td class="line-no">110</td><td class="sign"> </td><td class="code-cell">    }</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <aside class="review-panel" aria-label="Review findings">
+        <div class="panel-tabs" role="tablist" aria-label="Review panel">
+          <button class="panel-tab" role="tab" aria-selected="true" data-panel="comments" type="button">Findings <span class="badge badge-blue">3</span></button>
+          <button class="panel-tab" role="tab" aria-selected="false" data-panel="general" type="button">General</button>
+          <button class="panel-tab" role="tab" aria-selected="false" data-panel="payload" type="button">Payload</button>
+        </div>
+
+        <div class="scroll-area review-scroll" id="comments-panel">
+          <div class="quality-hint">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>Findings include evidence, requested action, stable code anchors &amp; the attributed commit.</span>
+          </div>
+
+          <section class="review-section">
+            <div class="section-label"><span>a91bc2e · 2 Findings</span><span>src/client.rs</span></div>
+            <article class="finding-card active">
+              <div class="finding-head">
+                <span class="dot dot-red" aria-hidden="true"></span>
+                <span class="badge badge-red">Must Fix</span>
+                <span class="finding-location truncate">client.rs:49</span>
+                <span class="finding-actions">
+                  <button class="btn btn-ghost btn-icon btn-sm" aria-label="Edit finding" title="Edit finding" type="button">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                  </button>
+                </span>
+              </div>
+              <div class="finding-title">Preserve task cancellation</div>
+              <div class="finding-copy">Return immediately when cancelled; retry only transient transport failures.</div>
+            </article>
+            <article class="finding-card">
+              <div class="finding-head">
+                <span class="dot dot-yellow" aria-hidden="true"></span>
+                <span class="badge badge-warning">Should Fix</span>
+                <span class="finding-location truncate">tests/retry.rs</span>
+              </div>
+              <div class="finding-title">Cover cancellation during backoff</div>
+              <div class="finding-copy">Add a focused paused-time test that cancels between attempts.</div>
+            </article>
+          </section>
+
+          <section class="review-section">
+            <div class="section-label"><span>Add Feedback in the Diff</span></div>
+            <div class="comment-in-place-hint">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4z"/></svg>
+              <div><strong>Click any code line</strong><span>Drag across lines or Shift-click to select a range. The comment editor opens directly below your selection.</span></div>
+            </div>
+          </section>
+        </div>
+
+        <div class="scroll-area review-scroll hidden" id="general-panel">
+          <section class="review-section">
+            <div class="section-label"><span>Review Summary</span><span>All selected commits</span></div>
+            <div class="field">
+              <label for="summary">What should the agent understand overall?</label>
+              <textarea class="textarea" id="summary" style="min-height:140px">Retry behavior is close, but cancellation and focused test coverage need correction before this is ready.</textarea>
+              <div class="field-help">This becomes the top-level payload summary.</div>
+            </div>
+          </section>
+          <section class="review-section">
+            <div class="section-label"><span>General Finding</span></div>
+            <button class="btn" type="button">Add General Finding</button>
+          </section>
+        </div>
+
+        <div class="scroll-area review-scroll hidden" id="payload-panel">
+          <section class="review-section">
+            <div class="section-label"><span>Payload Readiness</span><span class="badge badge-green">Valid</span></div>
+            <div class="check-list">
+              <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>3 stable anchors</strong><span>All locations resolve to snapshot objects.</span></span></div>
+              <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>Actionable requests</strong><span>Every finding has a requested change.</span></span></div>
+              <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>No drafts</strong><span>All comment text is saved.</span></span></div>
+            </div>
+          </section>
+          <section class="review-section">
+            <div class="section-label"><span>Agent Handoff</span></div>
+            <a class="btn btn-primary" href="payload.html" style="text-decoration:none">Open Payload Preview</a>
+          </section>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="statusbar">
+      <div class="status-item">
+        <div class="progress" aria-label="6 of 8 files viewed"><span></span></div>
+        <span><strong>6 / 8</strong> files viewed</span>
+      </div>
+      <div class="status-item"><span class="dot dot-red" aria-hidden="true"></span><span><strong>1</strong> must fix</span></div>
+      <div class="status-item"><span class="dot dot-yellow" aria-hidden="true"></span><span><strong>2</strong> suggestions</span></div>
+      <div class="status-spacer"></div>
+      <div class="status-item"><span class="badge badge-green">Payload Valid</span></div>
+      <a class="btn btn-primary" href="payload.html" style="text-decoration:none">
+        Prepare Feedback
+        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+      </a>
+    </footer>
+  </div>
+  <script src="prototype.js"></script>
+</body>
+</html>

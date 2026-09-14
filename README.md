@@ -1,0 +1,84 @@
+# Peeker
+
+Greenfield plan and UI examples for a lightweight, local, commit-aware code review tool with ordinary Git and GitButler stack support that returns structured feedback to coding agents.
+
+## Current milestone
+
+The first runnable Tauri vertical slice provides:
+
+- A canonical, generated review-result v1 JSON Schema.
+- Payload quality-gate validation with exact field paths.
+- Immutable Git range snapshots and first-parent commit enumeration.
+- Read-only GitButler status parsing with exact branch isolation and stable change IDs.
+- Automatic GitButler branch-boundary inference without flattening parallel stacks.
+- Branch- and commit-scoped changed-file enumeration with lazy unified diffs and old/new line coordinates.
+- Temporary real-repository and fixture-backed GitButler integration tests.
+- A native three-pane Tauri 2 review window with React, Vite, Tailwind CSS v4, and shadcn/ui patterns.
+- Visible GitButler commit history and stable change IDs, selectable diff lines/ranges, anchored inline findings, persisted Nord/Light themes, submit/cancel, and atomic result output.
+
+## Project artifacts
+
+- [`DESIGN.md`](DESIGN.md) — product boundaries, Rust architecture, Git/GitButler semantics, API, payload v1, security, testing, and delivery phases.
+- [`mockups/workspace.html`](mockups/workspace.html) — dense commit/file/diff/finding workspace with Light/Nord themes and GitButler provenance.
+- [`mockups/payload.html`](mockups/payload.html) — final payload summary, quality gates, exact JSON view, and agent handoff.
+
+## View the mockups
+
+Open directly:
+
+```bash
+open mockups/workspace.html
+```
+
+Or serve the directory if browser file restrictions interfere:
+
+```bash
+python3 -m http.server 8080 --directory mockups
+open http://127.0.0.1:8080/workspace.html
+```
+
+The mockups are self-contained design references. The production UI under `web/` uses React, Vite, Tailwind CSS v4, and shadcn/ui patterns; Tauri embeds it in the Rust desktop executable.
+
+## Build and test
+
+The project pins its local toolchain in `.tool-versions`.
+
+```bash
+npm --prefix web install
+npm --prefix web run build
+cargo test --workspace --all-targets
+cargo build -p peeker-app --release
+
+# Launch a native review window for a GitButler branch
+peeker . --but els-source-timestamp-drift
+
+# Resolve the snapshot without launching the window
+peeker . --but els-source-timestamp-drift --dry-run
+
+# Ordinary Git requires an explicit base
+peeker . --base main --head HEAD --dry-run
+```
+
+`--but` resolves a full GitButler branch name, infers its exact committed boundary, and excludes uncommitted changes and parallel stacks. `--base` remains available as an explicit override. The legacy `snapshot` subcommand remains available as a Phase 0 diagnostic.
+
+Direct launches block while the native window is open. Submit writes a valid `decision: "submit"` result and exits 0; cancel writes `decision: "cancel"` and exits 2. Diagnostics remain on stderr, leaving stdout safe for agent consumption.
+
+## Coding-agent skill
+
+Install Peeker's embedded, versioned skill using the shared Agent Skills format:
+
+```bash
+peeker --skills --install
+```
+
+When Peeker detects the invoking agent, it installs directly into that agent's global skills directory. Otherwise, it uses `~/.agents/skills/peeker`. Select one or more agents explicitly with repeatable flags:
+
+```bash
+peeker --skills --install --agent codex --agent claude-code
+```
+
+Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately.
+
+## Next build step
+
+Add suggested replacements, track viewed-file statistics in the final payload, and support resolving or editing existing findings.

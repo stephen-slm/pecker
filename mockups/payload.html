@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en" data-theme="nord">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2e3440">
+  <meta name="description" content="Peeker agent feedback payload preview mockup">
+  <title>Prepare Feedback — Peeker</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="payload-shell">
+    <header class="topbar">
+      <div class="brand" aria-label="Peeker">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span>Peeker</span>
+      </div>
+      <span class="muted" aria-hidden="true">/</span>
+      <span class="repo-name">acme/gateway</span>
+      <span class="badge badge-blue mono">feature/retry-policy</span>
+      <div class="topbar-actions">
+        <span class="badge badge-gitbutler"><span class="gb-mark" aria-hidden="true">GB</span>retry-stack</span>
+        <span class="badge badge-green"><span class="dot" style="background:currentColor" aria-hidden="true"></span>Ready to Send</span>
+        <button class="btn btn-ghost" id="theme-button" type="button" aria-label="Switch to Light theme" title="Switch theme">
+          <svg class="icon theme-icon-nord" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <svg class="icon theme-icon-light hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41"/></svg>
+          <span id="theme-label">Nord</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="payload-main">
+      <div class="payload-wrap">
+        <div class="page-heading">
+          <div>
+            <a class="back-link" href="workspace.html">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+              Back to Review
+            </a>
+            <h1>Prepare Feedback</h1>
+            <p>Verify the exact structured response Peeker will return to the coding agent.</p>
+          </div>
+          <div class="page-heading-actions">
+            <button class="btn" id="copy-button" type="button">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+              Copy JSON
+            </button>
+            <button class="btn" id="download-button" type="button">
+              <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14"/></svg>
+              Download
+            </button>
+          </div>
+        </div>
+
+        <div class="summary-stats" aria-label="Review statistics">
+          <div class="stat"><strong>3 / 3</strong><span>Commits Reviewed</span></div>
+          <div class="stat"><strong>6 / 8</strong><span>Files Viewed</span></div>
+          <div class="stat"><strong>3</strong><span>Findings</span></div>
+          <div class="stat"><strong>0</strong><span>Unsaved Drafts</span></div>
+        </div>
+
+        <div class="payload-grid">
+          <section class="card" aria-labelledby="feedback-heading">
+            <div class="card-header">
+              <h2 id="feedback-heading">Feedback</h2>
+              <div class="view-tabs" role="tablist" aria-label="Payload display">
+                <button role="tab" aria-selected="true" data-payload-view="summary" type="button">Summary</button>
+                <button role="tab" aria-selected="false" data-payload-view="json" type="button">JSON</button>
+              </div>
+            </div>
+
+            <div id="payload-summary">
+              <div class="card-body" style="border-bottom:1px solid var(--border)">
+                <div class="section-label"><span>Agent Summary</span><button class="btn-link" type="button">Edit in Review</button></div>
+                <div class="summary-box">Retry behavior is close, but cancellation and focused test coverage need correction before this is ready.</div>
+              </div>
+
+              <div aria-label="Findings sent to the coding agent">
+                <article class="payload-finding">
+                  <div class="payload-finding-head">
+                    <span class="badge badge-red">Must Fix</span>
+                    <span class="badge badge-ghost">Correctness</span>
+                    <span class="payload-finding-title">Preserve task cancellation</span>
+                  </div>
+                  <dl class="payload-finding-body">
+                    <dt>Observation</dt>
+                    <dd>All request errors enter the retry path, including cancellation.</dd>
+                    <dt>Requested</dt>
+                    <dd>Return immediately when the context is cancelled; retry only transient transport failures.</dd>
+                    <dt>Why</dt>
+                    <dd>Retrying cancellation delays shutdown and can issue work after the caller has stopped waiting.</dd>
+                    <dt>Acceptance</dt>
+                    <dd>Cancellation returns without another attempt; a focused test covers cancellation during backoff.</dd>
+                    <dt>Origin Commit</dt>
+                    <dd><span class="anchor-chip"><span class="commit-swatch commit-3" aria-hidden="true"></span>rty · a91bc2e · src/client.rs · new:49</span></dd>
+                  </dl>
+                </article>
+
+                <article class="payload-finding">
+                  <div class="payload-finding-head">
+                    <span class="badge badge-warning">Should Fix</span>
+                    <span class="badge badge-ghost">Tests</span>
+                    <span class="payload-finding-title">Cover cancellation during backoff</span>
+                  </div>
+                  <dl class="payload-finding-body">
+                    <dt>Observation</dt>
+                    <dd>The tests cover successful retries and max attempts but not cancellation between attempts.</dd>
+                    <dt>Requested</dt>
+                    <dd>Add a paused-time test that cancels while the client is sleeping between attempts.</dd>
+                    <dt>Acceptance</dt>
+                    <dd>The test proves no subsequent transport call occurs after cancellation.</dd>
+                    <dt>Anchor</dt>
+                    <dd><span class="anchor-chip">a91bc2e · tests/retry.rs · file</span></dd>
+                  </dl>
+                </article>
+
+                <article class="payload-finding">
+                  <div class="payload-finding-head">
+                    <span class="badge badge-blue">Suggestion</span>
+                    <span class="badge badge-ghost">Reliability</span>
+                    <span class="payload-finding-title">Jitter the retry delay</span>
+                  </div>
+                  <dl class="payload-finding-body">
+                    <dt>Observation</dt>
+                    <dd>Every client uses the same deterministic exponential delay sequence.</dd>
+                    <dt>Requested</dt>
+                    <dd>Add bounded jitter or explain why synchronized retries are acceptable for this caller population.</dd>
+                    <dt>Anchor</dt>
+                    <dd><span class="anchor-chip">62f9d13 · src/client.rs · new:52</span></dd>
+                  </dl>
+                </article>
+              </div>
+            </div>
+
+            <pre class="json-view hidden" id="payload-json" aria-label="Exact JSON payload"><code>{
+  <span class="json-key">"schema_version"</span>: <span class="json-number">1</span>,
+  <span class="json-key">"review_id"</span>: <span class="json-string">"0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2"</span>,
+  <span class="json-key">"decision"</span>: <span class="json-string">"submit"</span>,
+  <span class="json-key">"vcs"</span>: {
+    <span class="json-key">"backend"</span>: <span class="json-string">"gitbutler"</span>,
+    <span class="json-key">"workspace_ref"</span>: <span class="json-string">"gitbutler/workspace"</span>,
+    <span class="json-key">"stack_id"</span>: <span class="json-string">"m0"</span>,
+    <span class="json-key">"stack_name"</span>: <span class="json-string">"retry-stack"</span>,
+    <span class="json-key">"branch_name"</span>: <span class="json-string">"feature/retry-policy"</span>,
+    <span class="json-key">"applied"</span>: <span class="json-key">true</span>
+  },
+  <span class="json-key">"range"</span>: {
+    <span class="json-key">"base_ref"</span>: <span class="json-string">"main"</span>,
+    <span class="json-key">"base_oid"</span>: <span class="json-string">"c187d5c"</span>,
+    <span class="json-key">"head_ref"</span>: <span class="json-string">"feature/retry-policy"</span>,
+    <span class="json-key">"tip_oid"</span>: <span class="json-string">"a91bc2e"</span>,
+    <span class="json-key">"merge_base_oid"</span>: <span class="json-string">"c187d5c"</span>
+  },
+  <span class="json-key">"scope"</span>: {
+    <span class="json-key">"mode"</span>: <span class="json-string">"all_commits"</span>,
+    <span class="json-key">"commit_oids"</span>: [<span class="json-string">"0d4a920"</span>, <span class="json-string">"62f9d13"</span>, <span class="json-string">"a91bc2e"</span>]
+  },
+  <span class="json-key">"summary"</span>: <span class="json-string">"Retry behavior is close, but cancellation and focused test coverage need correction before this is ready."</span>,
+  <span class="json-key">"findings"</span>: [
+    {
+      <span class="json-key">"kind"</span>: <span class="json-string">"line"</span>,
+      <span class="json-key">"intent"</span>: <span class="json-string">"must_fix"</span>,
+      <span class="json-key">"category"</span>: <span class="json-string">"correctness"</span>,
+      <span class="json-key">"title"</span>: <span class="json-string">"Preserve task cancellation"</span>,
+      <span class="json-key">"observation"</span>: <span class="json-string">"All request errors enter the retry path, including cancellation."</span>,
+      <span class="json-key">"requested_change"</span>: <span class="json-string">"Return immediately when the context is cancelled; retry only transient transport failures."</span>,
+      <span class="json-key">"anchor"</span>: {
+        <span class="json-key">"source"</span>: <span class="json-string">"all_commits_diff"</span>,
+        <span class="json-key">"origin_commit_oid"</span>: <span class="json-string">"a91bc2e"</span>,
+        <span class="json-key">"origin_change_id"</span>: <span class="json-string">"rty"</span>,
+        <span class="json-key">"path"</span>: <span class="json-string">"src/client.rs"</span>,
+        <span class="json-key">"side"</span>: <span class="json-string">"new"</span>,
+        <span class="json-key">"start_line"</span>: <span class="json-number">49</span>,
+        <span class="json-key">"end_line"</span>: <span class="json-number">49</span>,
+        <span class="json-key">"fingerprint"</span>: <span class="json-string">"sha256:39b8…"</span>
+      }
+    }
+  ],
+  <span class="json-key">"warnings"</span>: []
+}</code></pre>
+          </section>
+
+          <aside class="side-stack" aria-label="Payload checks and scope">
+            <section class="card">
+              <div class="card-header"><h2>Quality Checks</h2><span class="badge badge-green">5 Passed</span></div>
+              <div class="card-body">
+                <div class="check-list">
+                  <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>Stable Anchors</strong><span>3 of 3 resolve to snapshot objects.</span></span></div>
+                  <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>Requested Outcomes</strong><span>Every finding says what should change.</span></span></div>
+                  <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>Review Summary</strong><span>Required multi-commit summary is present.</span></span></div>
+                  <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>No Unsaved Drafts</strong><span>All composer text is included.</span></span></div>
+                  <div class="check-item"><span class="check-icon">✓</span><span class="check-copy"><strong>Payload Size</strong><span>4.8 KB of 1 MB limit.</span></span></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card">
+              <div class="card-header"><h2>GitButler Stack</h2><span class="badge badge-gitbutler"><span class="gb-mark" aria-hidden="true">GB</span>retry-stack</span></div>
+              <div class="card-body scope-list">
+                <div class="scope-commit"><span class="check-icon">✓</span><span class="truncate">Introduce retry policy configuration</span><span class="sha">cfg · 0d4a920</span></div>
+                <div class="scope-commit"><span class="check-icon">✓</span><span class="truncate">Add bounded exponential backoff</span><span class="sha">bko · 62f9d13</span></div>
+                <div class="scope-commit"><span class="check-icon">✓</span><span class="truncate">Handle cancellation during retry</span><span class="sha">rty · a91bc2e</span></div>
+              </div>
+            </section>
+
+            <div class="alert">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10.3 2.9 1.8 17a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 2.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+              <span>2 files are not marked viewed. They remain in scope and the agent will receive all 3 findings.</span>
+            </div>
+          </aside>
+        </div>
+      </div>
+    </main>
+
+    <footer class="statusbar">
+      <a class="back-link" href="workspace.html">
+        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        Continue Reviewing
+      </a>
+      <div class="status-spacer"></div>
+      <span class="status-item">Result: <strong class="mono">review-result-v1.json</strong></span>
+      <button class="btn btn-primary" type="button" id="send-button">
+        Send to Agent
+        <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+      </button>
+    </footer>
+  </div>
+  <script src="prototype.js"></script>
+</body>
+</html>

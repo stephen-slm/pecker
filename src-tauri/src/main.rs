@@ -1,0 +1,685 @@
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use clap::Parser;
+use peeker::cli::{Cli, Command};
+use peeker::diff::{ChangeStatus, ChangedFile, FilePatch};
+use peeker::domain::{
+    Anchor, AnchorContext, AnchorSource, Decision, DiffSide, FileIdentity, Finding,
+    FindingCategory, FindingIntent, FindingKind, GitPath, ObjectId, ReviewResult, ReviewScope,
+    ReviewStats,
+};
+use peeker::error::PeekerError;
+use peeker::vcs::git::GitBackend;
+use peeker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
+use peeker::vcs::{ReviewRequest, Snapshot, VcsBackend};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use uuid::Uuid;
+
+#[derive(Serialize)]
+struct SnapshotOutput<T> {
+    snapshot: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_patch: Option<T>,
+}
+
+#[derive(Serialize)]
+struct SessionResponse {
+    snapshot: Snapshot,
+}
+
+#[derive(Debug, Deserialize)]
+struct DiffScopeRequest {
+    commit_oid: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ChangedFilesResponse {
+    files: Vec<ChangedFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileDiffRequest {
+    path: String,
+    commit_oid: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FileDiffResponse {
+    file: ChangedFile,
+    patch: FilePatch,
+}
+
+#[derive(Debug, Deserialize)]
+struct FinalizeRequest {
+    summary: Option<String>,
+    findings: Vec<DraftFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftFinding {
+    intent: FindingIntent,
+    category: FindingCategory,
+    title: String,
+    observation: String,
+    requested_change: String,
+    anchor: Option<DraftAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftAnchor {
+    path: String,
+    side: DiffSide,
+    start_line: u32,
+    end_line: u32,
+    hunk_header: String,
+    commit_oid: Option<String>,
+}
+
+struct AppState {
+    snapshot: Snapshot,
+    review_id: Uuid,
+    output: PathBuf,
+    completed: AtomicBool,
+}
+
+fn main() {
+    let code = match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("peeker: {error}");
+            1
+        }
+    };
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
+
+fn run() -> Result<i32, Box<dyn Error>> {
+    let cli = Cli::parse();
+    if cli.skills {
+        print_skill_installations(&peeker::skills::install_skills(&cli.agent)?);
+        return Ok(0);
+    }
+    match cli.command {
+        Some(Command::Snapshot {
+            repo,
+            base,
+            head,
+            file,
+        }) => {
+            let backend = GitBackend;
+            let snapshot = backend.snapshot(&ReviewRequest {
+                repository: repo,
+                base,
+                head,
+            })?;
+            let file_patch = file
+                .as_deref()
+                .map(|path| {
+                    backend.diff_file(
+                        Path::new(&snapshot.repository.worktree),
+                        &snapshot.range.merge_base_oid,
+                        &snapshot.range.tip_oid,
+                        path,
+                    )
+                })
+                .transpose()?;
+            write_stdout(&SnapshotOutput {
+                snapshot,
+                file_patch,
+            })?;
+            return Ok(0);
+        }
+        Some(Command::Schema { output }) => {
+            write_json(&output, &peeker::review_result_schema())?;
+            return Ok(0);
+        }
+        None => {}
+    }
+
+    let snapshot = resolve_snapshot(&cli)?;
+    if cli.dry_run || cli.no_open {
+        write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
+            snapshot,
+            file_patch: None,
+        })?;
+        return Ok(0);
+    }
+
+    let state = AppState {
+        snapshot,
+        review_id: Uuid::now_v7(),
+        output: cli.output,
+        completed: AtomicBool::new(false),
+    };
+    tauri::Builder::default()
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_session,
+            list_changed_files,
+            get_file_diff,
+            finalize_review,
+            cancel_review
+        ])
+        .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::CloseRequested { .. }) {
+                let state = window.state::<AppState>();
+                if state
+                    .completed
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    if let Err(error) = write_result(
+                        &state.output,
+                        &build_result(&state, Decision::Cancel, None, vec![]),
+                    ) {
+                        eprintln!("peeker: could not write cancellation result: {error}");
+                        window.app_handle().exit(1);
+                    } else {
+                        window.app_handle().exit(2);
+                    }
+                }
+            }
+        })
+        .run(tauri::generate_context!())?;
+    Ok(0)
+}
+
+fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeekerError> {
+    match &cli.gitbutler_branch {
+        Some(branch) => GitButlerBackend::default().snapshot(&GitButlerReviewRequest {
+            repository: cli.repository.clone(),
+            branch: branch.clone(),
+            base: cli.base.clone(),
+        }),
+        None => GitBackend.snapshot(&ReviewRequest {
+            repository: cli.repository.clone(),
+            base: cli.base.clone().ok_or(PeekerError::MissingGitBase)?,
+            head: cli.head.clone(),
+        }),
+    }
+}
+
+#[tauri::command]
+fn get_session(state: State<'_, AppState>) -> SessionResponse {
+    SessionResponse {
+        snapshot: state.snapshot.clone(),
+    }
+}
+
+#[tauri::command]
+fn list_changed_files(
+    state: State<'_, AppState>,
+    request: DiffScopeRequest,
+) -> Result<ChangedFilesResponse, String> {
+    let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let files = GitBackend
+        .changed_files(Path::new(&state.snapshot.repository.worktree), &base, &head)
+        .map_err(|error| error.to_string())?;
+    Ok(ChangedFilesResponse { files })
+}
+
+#[tauri::command]
+fn get_file_diff(
+    state: State<'_, AppState>,
+    request: FileDiffRequest,
+) -> Result<FileDiffResponse, String> {
+    let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let repository = Path::new(&state.snapshot.repository.worktree);
+    let files = GitBackend
+        .changed_files(repository, &base, &head)
+        .map_err(|error| error.to_string())?;
+    let file = files
+        .into_iter()
+        .find(|file| file.path == request.path)
+        .ok_or_else(|| {
+            format!(
+                "{} is not changed in the selected review scope",
+                request.path
+            )
+        })?;
+    let patch = GitBackend
+        .diff_file(repository, &base, &head, Path::new(&file.path))
+        .map_err(|error| error.to_string())?;
+    Ok(FileDiffResponse { file, patch })
+}
+
+fn revisions_for_scope(
+    state: &AppState,
+    commit_oid: Option<&str>,
+) -> Result<(ObjectId, ObjectId), String> {
+    let Some(commit_oid) = commit_oid else {
+        return Ok((
+            state.snapshot.range.merge_base_oid.clone(),
+            state.snapshot.range.tip_oid.clone(),
+        ));
+    };
+    let commit = state
+        .snapshot
+        .commits
+        .iter()
+        .find(|commit| commit.oid.as_str() == commit_oid)
+        .ok_or_else(|| format!("commit {commit_oid} is not part of this review"))?;
+    let parent = commit
+        .parent_oids
+        .first()
+        .cloned()
+        .ok_or_else(|| format!("commit {commit_oid} has no parent to diff against"))?;
+    Ok((parent, commit.oid.clone()))
+}
+
+fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, String> {
+    if draft.start_line == 0 || draft.end_line < draft.start_line {
+        return Err("the selected line range is invalid".to_owned());
+    }
+
+    let (diff_base_oid, diff_head_oid) = revisions_for_scope(state, draft.commit_oid.as_deref())?;
+    let repository = Path::new(&state.snapshot.repository.worktree);
+    let file = GitBackend
+        .changed_files(repository, &diff_base_oid, &diff_head_oid)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|file| file.path == draft.path)
+        .ok_or_else(|| format!("{} is not changed in the selected review scope", draft.path))?;
+    let patch = GitBackend
+        .diff_file(
+            repository,
+            &diff_base_oid,
+            &diff_head_oid,
+            Path::new(&file.path),
+        )
+        .map_err(|error| error.to_string())?;
+
+    let (hunk_header, context) = patch
+        .hunks
+        .iter()
+        .filter(|hunk| hunk.header == draft.hunk_header)
+        .find_map(|hunk| {
+            let lines = hunk
+                .lines
+                .iter()
+                .filter_map(|line| {
+                    let number = match draft.side {
+                        DiffSide::Old => line.old_line,
+                        DiffSide::New => line.new_line,
+                    }?;
+                    Some((number, line.content.as_str()))
+                })
+                .collect::<Vec<_>>();
+            let start = lines
+                .iter()
+                .position(|(number, _)| *number == draft.start_line)?;
+            let end = lines
+                .iter()
+                .position(|(number, _)| *number == draft.end_line)?;
+            if end < start
+                || lines[start..=end]
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, (number, _))| {
+                        *number != draft.start_line.saturating_add(offset as u32)
+                    })
+            {
+                return None;
+            }
+
+            let before = lines[start.saturating_sub(3)..start]
+                .iter()
+                .map(|(_, content)| (*content).to_owned())
+                .collect::<Vec<_>>();
+            let target = lines[start..=end]
+                .iter()
+                .map(|(_, content)| (*content).to_owned())
+                .collect::<Vec<_>>();
+            let after = lines[end + 1..usize::min(lines.len(), end + 4)]
+                .iter()
+                .map(|(_, content)| (*content).to_owned())
+                .collect::<Vec<_>>();
+            let mut hasher = Sha256::new();
+            hasher.update(b"peeker-anchor-v1\0before\0");
+            for line in &before {
+                hasher.update(line.as_bytes());
+                hasher.update(b"\0");
+            }
+            hasher.update(b"target\0");
+            for line in &target {
+                hasher.update(line.as_bytes());
+                hasher.update(b"\0");
+            }
+            hasher.update(b"after\0");
+            for line in &after {
+                hasher.update(line.as_bytes());
+                hasher.update(b"\0");
+            }
+            Some((
+                hunk.header.clone(),
+                AnchorContext {
+                    before,
+                    target,
+                    after,
+                    fingerprint: format!("sha256:{:x}", hasher.finalize()),
+                },
+            ))
+        })
+        .ok_or_else(|| "the selected lines no longer match the reviewed diff".to_owned())?;
+
+    let (old_path, new_path) = match file.status {
+        ChangeStatus::Added => (None, Some(file.path.as_str())),
+        ChangeStatus::Deleted => (Some(file.path.as_str()), None),
+        ChangeStatus::Renamed | ChangeStatus::Copied => {
+            (file.previous_path.as_deref(), Some(file.path.as_str()))
+        }
+        _ => (Some(file.path.as_str()), Some(file.path.as_str())),
+    };
+    let old_blob_oid = old_path
+        .map(|path| GitBackend.blob_oid(repository, &diff_base_oid, path))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let new_blob_oid = new_path
+        .map(|path| GitBackend.blob_oid(repository, &diff_head_oid, path))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+
+    let origin = draft.commit_oid.as_deref().and_then(|oid| {
+        state
+            .snapshot
+            .commits
+            .iter()
+            .find(|commit| commit.oid.as_str() == oid)
+    });
+    Ok(Anchor {
+        source: if origin.is_some() {
+            AnchorSource::CommitDetail
+        } else {
+            AnchorSource::AllCommitsDiff
+        },
+        origin_commit_oid: origin.map(|commit| commit.oid.clone()),
+        origin_change_id: origin.and_then(|commit| commit.gitbutler_change_id.clone()),
+        diff_base_oid,
+        diff_head_oid,
+        file: FileIdentity {
+            old_path: old_path.map(|path| GitPath::Utf8(path.to_owned())),
+            new_path: new_path.map(|path| GitPath::Utf8(path.to_owned())),
+            old_blob_oid,
+            new_blob_oid,
+        },
+        side: draft.side,
+        start_line: draft.start_line,
+        end_line: draft.end_line,
+        hunk_header,
+        context,
+    })
+}
+
+#[tauri::command]
+fn finalize_review(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: FinalizeRequest,
+) -> Result<(), String> {
+    let findings = request
+        .findings
+        .into_iter()
+        .map(|draft| {
+            let anchor = draft
+                .anchor
+                .map(|anchor| build_anchor(&state, anchor))
+                .transpose()?;
+            let kind = match &anchor {
+                Some(anchor) if anchor.start_line == anchor.end_line => FindingKind::Line,
+                Some(_) => FindingKind::Range,
+                None => FindingKind::General,
+            };
+            Ok(Finding {
+                id: Uuid::now_v7(),
+                kind,
+                intent: draft.intent,
+                category: draft.category,
+                title: draft.title.trim().to_owned(),
+                observation: draft.observation.trim().to_owned(),
+                requested_change: draft.requested_change.trim().to_owned(),
+                rationale: None,
+                acceptance_criteria: Vec::new(),
+                anchor,
+                suggested_replacement: None,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let summary = request
+        .summary
+        .map(|summary| summary.trim().to_owned())
+        .filter(|summary| !summary.is_empty());
+    complete(&app, &state, Decision::Submit, summary, findings, 0)
+}
+
+#[tauri::command]
+fn cancel_review(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    complete(&app, &state, Decision::Cancel, None, vec![], 2)
+}
+
+fn complete(
+    app: &AppHandle,
+    state: &AppState,
+    decision: Decision,
+    summary: Option<String>,
+    findings: Vec<Finding>,
+    exit_code: i32,
+) -> Result<(), String> {
+    if state
+        .completed
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    let result = build_result(state, decision, summary, findings);
+    let issues = result.validate();
+    if !issues.is_empty() {
+        state.completed.store(false, Ordering::SeqCst);
+        return Err(issues
+            .into_iter()
+            .map(|issue| format!("{}: {}", issue.path, issue.message))
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    if let Err(error) = write_result(&state.output, &result) {
+        state.completed.store(false, Ordering::SeqCst);
+        return Err(error.to_string());
+    }
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        app.exit(exit_code);
+    });
+    Ok(())
+}
+
+fn build_result(
+    state: &AppState,
+    decision: Decision,
+    summary: Option<String>,
+    findings: Vec<Finding>,
+) -> ReviewResult {
+    ReviewResult {
+        schema_version: 1,
+        review_id: state.review_id,
+        decision,
+        repository: state.snapshot.repository.clone(),
+        vcs: state.snapshot.vcs.clone(),
+        range: state.snapshot.range.clone(),
+        scope: ReviewScope::AllCommits,
+        summary,
+        stats: ReviewStats {
+            commits_reviewed: state.snapshot.commits.len() as u32,
+            files_viewed: 0,
+            files_in_scope: 0,
+            findings: findings.len() as u32,
+        },
+        findings,
+        warnings: state.snapshot.warnings.clone(),
+    }
+}
+
+fn write_result(output: &Path, result: &ReviewResult) -> Result<(), Box<dyn Error>> {
+    write_json(output, result)
+}
+
+fn write_json(output: &Path, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    if output == Path::new("-") {
+        write_stdout(value)
+    } else {
+        let parent = output.parent().unwrap_or_else(|| Path::new("."));
+        let name = output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("review-result.json");
+        let temporary = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        if let Err(error) = fs::rename(&temporary, output) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+fn print_skill_installations(installations: &[peeker::skills::SkillInstallation]) {
+    println!("Peeker skill installed successfully.");
+    for installation in installations {
+        println!(
+            "  {}: {}",
+            installation.agent.display_name(),
+            installation.path.display()
+        );
+    }
+    if let Some(first) = installations.first() {
+        println!(
+            "To use it in this session, read {} now; future sessions load it automatically.",
+            first.path.join("SKILL.md").display()
+        );
+    }
+}
+
+fn write_stdout(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    serde_json::to_writer_pretty(&mut lock, value)?;
+    lock.write_all(b"\n")?;
+    lock.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as ProcessCommand;
+
+    #[test]
+    fn rebuilds_a_gitbutler_line_anchor_from_the_reviewed_diff() {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), ["init", "-b", "main"]);
+        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(
+            repository.path(),
+            ["config", "user.email", "peeker@example.test"],
+        );
+        fs::write(repository.path().join("demo.txt"), "one\ntwo\nthree\n").unwrap();
+        git(repository.path(), ["add", "demo.txt"]);
+        git(repository.path(), ["commit", "-m", "base"]);
+        let base = git(repository.path(), ["rev-parse", "HEAD"]);
+        fs::write(repository.path().join("demo.txt"), "one\nsecond\nthree\n").unwrap();
+        git(repository.path(), ["add", "demo.txt"]);
+        git(repository.path(), ["commit", "-m", "change"]);
+        let tip = git(repository.path(), ["rev-parse", "HEAD"]);
+
+        let mut snapshot = GitBackend
+            .snapshot(&ReviewRequest {
+                repository: repository.path().to_owned(),
+                base: base.clone(),
+                head: tip,
+            })
+            .unwrap();
+        snapshot.vcs = peeker::domain::VcsSnapshot::GitButler {
+            workspace_ref: "gitbutler/workspace".to_owned(),
+            stack_id: "s0".to_owned(),
+            stack_name: "review".to_owned(),
+            branch_name: "review-branch".to_owned(),
+            applied: true,
+        };
+        snapshot.commits[0].gitbutler_change_id = Some("stable-change-id".to_owned());
+        let commit_oid = snapshot.commits[0].oid.clone();
+        let patch = GitBackend
+            .diff_file(
+                repository.path(),
+                &snapshot.range.merge_base_oid,
+                &commit_oid,
+                Path::new("demo.txt"),
+            )
+            .unwrap();
+        let state = AppState {
+            snapshot,
+            review_id: Uuid::now_v7(),
+            output: repository.path().join("result.json"),
+            completed: AtomicBool::new(false),
+        };
+
+        let anchor = build_anchor(
+            &state,
+            DraftAnchor {
+                path: "demo.txt".to_owned(),
+                side: DiffSide::New,
+                start_line: 2,
+                end_line: 2,
+                hunk_header: patch.hunks[0].header.clone(),
+                commit_oid: Some(commit_oid.to_string()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(anchor.source, AnchorSource::CommitDetail);
+        assert_eq!(anchor.origin_commit_oid, Some(commit_oid));
+        assert_eq!(anchor.origin_change_id.as_deref(), Some("stable-change-id"));
+        assert_eq!(anchor.context.target, ["second"]);
+        assert!(anchor.context.fingerprint.starts_with("sha256:"));
+        assert_eq!(anchor.context.fingerprint.len(), 71);
+        assert!(anchor.file.old_blob_oid.is_some());
+        assert!(anchor.file.new_blob_oid.is_some());
+    }
+
+    fn git<I, S>(repository: &Path, arguments: I) -> String
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<std::ffi::OsStr>,
+    {
+        let output = ProcessCommand::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(arguments)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+}

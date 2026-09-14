@@ -1,0 +1,522 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ReviewResult",
+  "type": "object",
+  "required": [
+    "decision",
+    "findings",
+    "range",
+    "repository",
+    "review_id",
+    "schema_version",
+    "scope",
+    "stats",
+    "vcs",
+    "warnings"
+  ],
+  "properties": {
+    "decision": {
+      "$ref": "#/definitions/Decision"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Finding"
+      }
+    },
+    "range": {
+      "$ref": "#/definitions/RevisionRange"
+    },
+    "repository": {
+      "$ref": "#/definitions/RepositorySnapshot"
+    },
+    "review_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "scope": {
+      "$ref": "#/definitions/ReviewScope"
+    },
+    "stats": {
+      "$ref": "#/definitions/ReviewStats"
+    },
+    "summary": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "vcs": {
+      "$ref": "#/definitions/VcsSnapshot"
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/Warning"
+      }
+    }
+  },
+  "definitions": {
+    "Anchor": {
+      "type": "object",
+      "required": [
+        "context",
+        "diff_base_oid",
+        "diff_head_oid",
+        "end_line",
+        "file",
+        "hunk_header",
+        "side",
+        "source",
+        "start_line"
+      ],
+      "properties": {
+        "context": {
+          "$ref": "#/definitions/AnchorContext"
+        },
+        "diff_base_oid": {
+          "type": "string"
+        },
+        "diff_head_oid": {
+          "type": "string"
+        },
+        "end_line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "file": {
+          "$ref": "#/definitions/FileIdentity"
+        },
+        "hunk_header": {
+          "type": "string"
+        },
+        "origin_change_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin_commit_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "side": {
+          "$ref": "#/definitions/DiffSide"
+        },
+        "source": {
+          "$ref": "#/definitions/AnchorSource"
+        },
+        "start_line": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "AnchorContext": {
+      "type": "object",
+      "required": [
+        "after",
+        "before",
+        "fingerprint",
+        "target"
+      ],
+      "properties": {
+        "after": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "before": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "target": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "AnchorSource": {
+      "type": "string",
+      "enum": [
+        "commit_detail",
+        "all_commits_diff"
+      ]
+    },
+    "Decision": {
+      "type": "string",
+      "enum": [
+        "submit",
+        "cancel",
+        "incomplete"
+      ]
+    },
+    "DiffSide": {
+      "type": "string",
+      "enum": [
+        "old",
+        "new"
+      ]
+    },
+    "FileIdentity": {
+      "type": "object",
+      "properties": {
+        "new_blob_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_path": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "old_blob_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "old_path": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GitPath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "Finding": {
+      "type": "object",
+      "required": [
+        "acceptance_criteria",
+        "category",
+        "id",
+        "intent",
+        "kind",
+        "observation",
+        "requested_change",
+        "title"
+      ],
+      "properties": {
+        "acceptance_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "anchor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Anchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "category": {
+          "$ref": "#/definitions/FindingCategory"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "intent": {
+          "$ref": "#/definitions/FindingIntent"
+        },
+        "kind": {
+          "$ref": "#/definitions/FindingKind"
+        },
+        "observation": {
+          "type": "string"
+        },
+        "rationale": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requested_change": {
+          "type": "string"
+        },
+        "suggested_replacement": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "FindingCategory": {
+      "type": "string",
+      "enum": [
+        "correctness",
+        "security",
+        "reliability",
+        "performance",
+        "maintainability",
+        "tests",
+        "documentation",
+        "style",
+        "other"
+      ]
+    },
+    "FindingIntent": {
+      "type": "string",
+      "enum": [
+        "must_fix",
+        "should_fix",
+        "question",
+        "suggestion",
+        "nit"
+      ]
+    },
+    "FindingKind": {
+      "type": "string",
+      "enum": [
+        "general",
+        "file",
+        "line",
+        "range"
+      ]
+    },
+    "GitPath": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "required": [
+            "display",
+            "raw_base64"
+          ],
+          "properties": {
+            "display": {
+              "type": "string"
+            },
+            "raw_base64": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "ObjectFormat": {
+      "type": "string",
+      "enum": [
+        "sha1",
+        "sha256"
+      ]
+    },
+    "RepositorySnapshot": {
+      "type": "object",
+      "required": [
+        "object_format",
+        "worktree"
+      ],
+      "properties": {
+        "object_format": {
+          "$ref": "#/definitions/ObjectFormat"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      }
+    },
+    "ReviewScope": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "all_commits"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "commit_oids",
+            "mode"
+          ],
+          "properties": {
+            "commit_oids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "selected_commits"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ReviewStats": {
+      "type": "object",
+      "required": [
+        "commits_reviewed",
+        "files_in_scope",
+        "files_viewed",
+        "findings"
+      ],
+      "properties": {
+        "commits_reviewed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "files_in_scope": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "files_viewed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "findings": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      }
+    },
+    "RevisionRange": {
+      "type": "object",
+      "required": [
+        "base_oid",
+        "base_ref",
+        "head_ref",
+        "merge_base_oid",
+        "tip_oid"
+      ],
+      "properties": {
+        "base_oid": {
+          "type": "string"
+        },
+        "base_ref": {
+          "type": "string"
+        },
+        "head_ref": {
+          "type": "string"
+        },
+        "merge_base_oid": {
+          "type": "string"
+        },
+        "tip_oid": {
+          "type": "string"
+        }
+      }
+    },
+    "VcsSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "backend"
+          ],
+          "properties": {
+            "backend": {
+              "type": "string",
+              "enum": [
+                "git"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "applied",
+            "backend",
+            "branch_name",
+            "stack_id",
+            "stack_name",
+            "workspace_ref"
+          ],
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "backend": {
+              "type": "string",
+              "enum": [
+                "gitbutler"
+              ]
+            },
+            "branch_name": {
+              "type": "string"
+            },
+            "stack_id": {
+              "type": "string"
+            },
+            "stack_name": {
+              "type": "string"
+            },
+            "workspace_ref": {
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "Warning": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
