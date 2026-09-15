@@ -55,6 +55,7 @@ pub struct StartReviewInput {
 pub struct StartReviewOutput {
     pub session_id: Uuid,
     pub output: String,
+    /// Pass this startup cursor as `after_seq` on the first `wait_for_events` call.
     pub first_event_seq: u64,
 }
 
@@ -203,7 +204,7 @@ impl PeekerMcp {
     }
 
     #[tool(
-        description = "Open a local Peeker review window and create a live feedback session. This does not modify the repository.",
+        description = "Open a local Peeker review window and create a live feedback session. Pass the returned first_event_seq as after_seq on the first wait_for_events call so the poll waits for actionable reviewer input. This does not modify the repository.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -680,7 +681,7 @@ impl rmcp::ServerHandler for PeekerMcp {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_instructions(
-            "Open Peeker reviews, keep exactly one wait_for_events poll active until a terminal session event, treat empty timeouts as heartbeats and immediately repoll after every response or agent event, acknowledge every reviewer event, return an ordered action plan with questions, and keep each originating thread updated at meaningful phase boundaries during long-running work. Report an updated immutable revision when changes are ready. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
+            "Open Peeker reviews, start wait_for_events with after_seq set to the first_event_seq returned by start_review, keep exactly one poll active until a terminal session event, treat empty timeouts as heartbeats and immediately repoll after every response or agent event, acknowledge every reviewer event, return an ordered action plan with questions, and keep each originating thread updated at meaningful phase boundaries during long-running work. Report an updated immutable revision when changes are ready. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
                 .to_owned(),
         );
         info.server_info.name = "peeker".to_owned();

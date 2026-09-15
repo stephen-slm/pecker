@@ -49,10 +49,9 @@ pub struct LiveEvent {
 
 impl LiveEvent {
     pub fn is_for_agent(&self) -> bool {
-        self.kind == "session.started"
-            || self.kind.starts_with("human.")
+        self.kind.starts_with("human.")
             || self.kind.starts_with("snapshot.")
-            || self.kind.starts_with("session.")
+            || (self.kind.starts_with("session.") && self.kind != "session.started")
     }
 }
 
@@ -383,6 +382,24 @@ mod tests {
             commits: Vec::new(),
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn startup_metadata_does_not_satisfy_agent_polls() {
+        let event = |kind: &str| LiveEvent {
+            protocol_version: PROTOCOL_VERSION,
+            session_id: Uuid::now_v7(),
+            seq: 1,
+            event_id: Uuid::now_v7(),
+            created_at_ms: 0,
+            kind: kind.to_owned(),
+            reply_to: None,
+            payload: json!({}),
+        };
+
+        assert!(!event("session.started").is_for_agent());
+        assert!(event("human.message.sent").is_for_agent());
+        assert!(event("session.finished").is_for_agent());
     }
 
     #[test]
