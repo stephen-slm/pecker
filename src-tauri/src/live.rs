@@ -157,25 +157,37 @@ impl LiveSession {
             .split_inclusive(|byte| *byte == b'\n')
             .filter(|line| line.ends_with(b"\n"))
         {
+            let framed_len = framed_line.len() as u64;
             let line = &framed_line[..framed_line.len() - 1];
             if line.len() > MAX_EVENT_BYTES {
+                self.inbox_offset += framed_len;
                 return Err(LiveSessionError::EventTooLarge);
             }
             if line.is_empty() {
-                self.inbox_offset += framed_line.len() as u64;
+                self.inbox_offset += framed_len;
                 continue;
             }
-            let inbound: AgentInboxEvent = serde_json::from_slice(line)?;
-            self.validate_agent_event(&inbound)?;
-            if self.inbox_event_ids.insert(inbound.event_id) {
+            let inbound: AgentInboxEvent = match serde_json::from_slice(line) {
+                Ok(inbound) => inbound,
+                Err(error) => {
+                    self.inbox_offset += framed_len;
+                    return Err(error.into());
+                }
+            };
+            if let Err(error) = self.validate_agent_event(&inbound) {
+                self.inbox_offset += framed_len;
+                return Err(error);
+            }
+            if !self.inbox_event_ids.contains(&inbound.event_id) {
                 self.append_with_id(
                     inbound.event_id,
                     &inbound.kind,
                     inbound.reply_to,
                     inbound.payload,
                 )?;
+                self.inbox_event_ids.insert(inbound.event_id);
             }
-            self.inbox_offset += framed_line.len() as u64;
+            self.inbox_offset += framed_len;
         }
         Ok(())
     }
@@ -491,6 +503,41 @@ mod tests {
             session.events().unwrap_err(),
             LiveSessionError::InvalidAgentEvent(kind) if kind == "agent.thread.resolved"
         ));
+    }
+
+    #[test]
+    fn invalid_complete_inbox_frame_does_not_block_later_events() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_id = Uuid::now_v7();
+        let session_path = directory.path().join("session");
+        let mut session =
+            LiveSession::create(session_path.clone(), session_id, &snapshot()).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(session_path.join(AGENT_INBOX_FILE))
+            .unwrap()
+            .write_all(b"{not-json}\n")
+            .unwrap();
+        append_agent_event(
+            &session_path,
+            &AgentInboxEvent {
+                protocol_version: PROTOCOL_VERSION,
+                session_id,
+                event_id: Uuid::now_v7(),
+                kind: "agent.message.sent".to_owned(),
+                reply_to: None,
+                payload: json!({ "message": "still delivered" }),
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            session.events().unwrap_err(),
+            LiveSessionError::Json(_)
+        ));
+        let events = session.events().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].payload["message"], "still delivered");
     }
 
     #[test]

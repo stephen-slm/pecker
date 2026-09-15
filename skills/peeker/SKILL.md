@@ -14,7 +14,7 @@ Use Peeker when a user asks to inspect changes visually, review a Git range or G
 Always default to Peeker's live MCP workflow unless the user explicitly requests one-shot or non-MCP review. When Peeker is available as an MCP server, use its tools instead of launching a one-shot process:
 
 1. Call `start_review` with the repository and either an exact `gitbutler_branch` or an ordinary Git `base` plus optional `head`.
-2. Call `wait_for_events` with `after_seq: 0`. After each response, pass its `next_seq` as the next `after_seq`. Keep exactly one long poll active per session and honor cancellation.
+2. Call `wait_for_events` with `after_seq: 0`. Treat an empty `timed_out: true` response as a heartbeat, not completion. After every non-terminal response—and after posting any acknowledgement, plan, message, update, failure, or changes-ready event—immediately call `wait_for_events` again with the prior response's `next_seq`. Keep exactly one long poll active per session and honor cancellation. If the runtime cannot poll while doing repository work, use short polls between each investigation, edit, and verification step; never leave a live session unpolled while waiting for reviewer feedback.
 3. For every `human.message.sent`, `human.batch.sent`, `human.answer.sent`, or `human.thread.message.sent` event:
    - call `acknowledge` with its stable `event_id`;
    - preserve the tracking ID: use the event's `event_id` for an immediate message. For a batch, acknowledge the batch event once, then handle every finding independently: call `post_plan` and all other thread-facing tools separately with `reply_to` set to that finding's unique `id`; never use a multi-finding batch event ID or another finding's ID as the reply target;

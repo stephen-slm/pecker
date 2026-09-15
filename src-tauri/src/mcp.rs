@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::live::{append_agent_event, read_events, AgentInboxEvent, LiveEvent, PROTOCOL_VERSION};
 
-const DEFAULT_WAIT_MS: u64 = 30_000;
+const DEFAULT_WAIT_MS: u64 = 15_000;
 const MAX_WAIT_MS: u64 = 300_000;
 const MAX_EVENTS_PER_POLL: usize = 50;
 const COMPLETED_SESSION_RETENTION: Duration = Duration::from_secs(300);
@@ -64,7 +64,7 @@ pub struct WaitForEventsInput {
     /// Return only events with a sequence greater than this cursor.
     #[serde(default)]
     pub after_seq: u64,
-    /// Long-poll duration. Defaults to 30000 and is capped at 300000.
+    /// Long-poll duration. Defaults to 15000 and is capped at 300000.
     pub wait_ms: Option<u64>,
 }
 
@@ -96,7 +96,9 @@ impl From<LiveEvent> for LiveEventOutput {
 pub struct WaitForEventsOutput {
     pub session_id: Uuid,
     pub events: Vec<LiveEventOutput>,
+    /// Pass this cursor as `after_seq` on the next poll.
     pub next_seq: u64,
+    /// An empty timeout is a heartbeat, not completion; poll again immediately.
     pub timed_out: bool,
     pub process_exited: bool,
 }
@@ -303,7 +305,7 @@ impl PeekerMcp {
     }
 
     #[tool(
-        description = "Wait for new reviewer messages, feedback batches, answers, or session lifecycle events. Pass the last next_seq as after_seq on the next call.",
+        description = "Wait for new reviewer messages, feedback batches, answers, or session lifecycle events. Pass the last next_seq as after_seq on the next call. An empty timed-out response is a heartbeat: poll again immediately and continue until a terminal session event.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -678,7 +680,7 @@ impl rmcp::ServerHandler for PeekerMcp {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_instructions(
-            "Open Peeker reviews, wait for immediate or batched reviewer feedback, acknowledge every event, return an ordered action plan with questions, and report progress or an updated immutable revision. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
+            "Open Peeker reviews, keep exactly one wait_for_events poll active until a terminal session event, treat empty timeouts as heartbeats and immediately repoll after every response or agent event, acknowledge every reviewer event, return an ordered action plan with questions, and report progress or an updated immutable revision. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
                 .to_owned(),
         );
         info.server_info.name = "peeker".to_owned();
@@ -951,7 +953,7 @@ mod tests {
 
     #[test]
     fn wait_duration_is_bounded_by_the_public_contract() {
-        assert_eq!(DEFAULT_WAIT_MS, 30_000);
+        assert_eq!(DEFAULT_WAIT_MS, 15_000);
         assert_eq!(MAX_WAIT_MS, 300_000);
         assert_eq!(MAX_EVENTS_PER_POLL, 50);
     }
