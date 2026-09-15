@@ -42,6 +42,24 @@ test("batch replies remain correlated to their individual finding IDs", () => {
   assert.equal(threads[1].delivery, "acknowledged")
 })
 
+test("batched thread replies stay attached to their existing threads", () => {
+  const threads = buildReviewThreads([], [
+    event(1, "first", "human.message.sent", null, { feedback: "First finding" }),
+    event(2, "second", "human.message.sent", null, { feedback: "Second finding" }),
+    event(3, "first-plan", "agent.message.sent", "first", { message: "Working on first" }),
+    event(4, "reply-batch", "human.batch.sent", null, { findings: [], thread_messages: [
+      { thread_id: "first", message: "First follow-up" },
+      { thread_id: "second", message: "Second follow-up" },
+    ] }),
+    event(5, "ack", "agent.acknowledged", "reply-batch", { event_id: "reply-batch" }),
+  ])
+
+  assert.deepEqual(threads[0].messages.map((message) => message.text), ["First finding", "Working on first", "First follow-up"])
+  assert.deepEqual(threads[1].messages.map((message) => message.text), ["Second finding", "Second follow-up"])
+  assert.equal(threads[0].delivery, "acknowledged")
+  assert.equal(threads[1].delivery, "acknowledged")
+})
+
 test("a one-finding batch can still use its batch event ID", () => {
   const threads = buildReviewThreads([], [
     event(1, "batch", "human.batch.sent", null, { findings: [finding("only", "Only finding")] }),

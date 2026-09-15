@@ -120,10 +120,19 @@ struct LiveAnswerRequest {
     answer: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct LiveThreadMessageRequest {
     thread_id: Uuid,
     message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FeedbackBatchRequest {
+    summary: Option<String>,
+    #[serde(default)]
+    findings: Vec<DraftFinding>,
+    #[serde(default)]
+    thread_messages: Vec<LiveThreadMessageRequest>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -1073,17 +1082,33 @@ fn set_thread_state(
 #[tauri::command]
 fn send_feedback_batch(
     state: State<'_, AppState>,
-    request: FinalizeRequest,
+    request: FeedbackBatchRequest,
 ) -> Result<live::LiveEvent, String> {
     let findings = build_findings(&state, request.findings)?;
-    if findings.is_empty() {
-        return Err("add at least one finding before sending a batch".to_owned());
+    let thread_messages = request
+        .thread_messages
+        .into_iter()
+        .map(|message| {
+            let text = message.message.trim();
+            if text.is_empty() {
+                return Err("thread messages in a batch must not be blank".to_owned());
+            }
+            Ok(LiveThreadMessageRequest {
+                thread_id: message.thread_id,
+                message: text.to_owned(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if findings.is_empty() && thread_messages.is_empty() {
+        return Err("add at least one finding or thread reply before sending a batch".to_owned());
     }
     let summary = normalized_summary(request.summary);
-    let candidate = build_result(&state, Decision::Submit, summary.clone(), findings.clone());
-    let issues = candidate.validate();
-    if !issues.is_empty() {
-        return Err(validation_message(issues));
+    if !findings.is_empty() {
+        let candidate = build_result(&state, Decision::Submit, summary.clone(), findings.clone());
+        let issues = candidate.validate();
+        if !issues.is_empty() {
+            return Err(validation_message(issues));
+        }
     }
     let session = state
         .live_session
@@ -1096,7 +1121,7 @@ fn send_feedback_batch(
         .append_human(
             "human.batch.sent",
             None,
-            json!({ "summary": summary, "findings": findings }),
+            json!({ "summary": summary, "findings": findings, "thread_messages": thread_messages }),
         )
         .map_err(|error| error.to_string())?;
     session.remember_sent_findings(&findings);

@@ -192,6 +192,7 @@ mod tests {
             assert!(content.contains(&format!("version: {}", env!("CARGO_PKG_VERSION"))));
             assert!(content.contains("Always default to Peeker's live MCP workflow"));
             assert!(content.contains("Treat an empty `timed_out: true` response as a heartbeat"));
+            assert!(content.contains("For long-running work, post concise progress updates"));
             assert!(content.contains("include a direct, clearly labeled answer"));
         }
     }

@@ -680,7 +680,7 @@ impl rmcp::ServerHandler for PeekerMcp {
             ServerCapabilities::builder().enable_tools().build(),
         )
         .with_instructions(
-            "Open Peeker reviews, keep exactly one wait_for_events poll active until a terminal session event, treat empty timeouts as heartbeats and immediately repoll after every response or agent event, acknowledge every reviewer event, return an ordered action plan with questions, and report progress or an updated immutable revision. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
+            "Open Peeker reviews, keep exactly one wait_for_events poll active until a terminal session event, treat empty timeouts as heartbeats and immediately repoll after every response or agent event, acknowledge every reviewer event, return an ordered action plan with questions, and keep each originating thread updated at meaningful phase boundaries during long-running work. Report an updated immutable revision when changes are ready. Peeker never authorizes repository mutation; use the coding agent's normal tools for edits and verification."
                 .to_owned(),
         );
         info.server_info.name = "peeker".to_owned();
@@ -761,7 +761,7 @@ fn validate_unambiguous_thread_reply(
             return Ok(());
         };
         if event.kind == "human.batch.sent" {
-            let finding_ids = event
+            let mut thread_ids = event
                 .payload
                 .get("findings")
                 .and_then(Value::as_array)
@@ -770,14 +770,27 @@ fn validate_unambiguous_thread_reply(
                 .filter_map(|finding| finding.get("id").and_then(Value::as_str))
                 .filter_map(|id| Uuid::parse_str(id).ok())
                 .collect::<Vec<_>>();
-            if finding_ids.len() > 1 {
-                let ids = finding_ids
+            for thread_id in event
+                .payload
+                .get("thread_messages")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|message| message.get("thread_id").and_then(Value::as_str))
+                .filter_map(|id| Uuid::parse_str(id).ok())
+            {
+                if !thread_ids.contains(&thread_id) {
+                    thread_ids.push(thread_id);
+                }
+            }
+            if thread_ids.len() > 1 {
+                let ids = thread_ids
                     .iter()
                     .map(Uuid::to_string)
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(format!(
-                    "reply_to {target} identifies a batch with multiple findings; send one thread-facing event per finding using its unique ID: {ids}"
+                    "reply_to {target} identifies a batch with multiple threads; send one thread-facing event per thread using its unique ID: {ids}"
                 ));
             }
             return Ok(());
@@ -933,6 +946,28 @@ mod tests {
         assert!(validate_unambiguous_thread_reply(&events, Some(second_finding)).is_ok());
         assert!(validate_unambiguous_thread_reply(&events, Some(batch_id)).is_err());
         assert!(validate_unambiguous_thread_reply(&events, Some(acknowledgement_id)).is_err());
+    }
+
+    #[test]
+    fn multi_thread_message_batch_requires_a_specific_thread_reply_target() {
+        let session_id = Uuid::now_v7();
+        let batch_id = Uuid::now_v7();
+        let first_thread = Uuid::now_v7();
+        let second_thread = Uuid::now_v7();
+        let events = vec![test_event(
+            session_id,
+            batch_id,
+            "human.batch.sent",
+            None,
+            json!({ "findings": [], "thread_messages": [
+                { "thread_id": first_thread, "message": "First reply" },
+                { "thread_id": second_thread, "message": "Second reply" }
+            ] }),
+        )];
+
+        assert!(validate_unambiguous_thread_reply(&events, Some(first_thread)).is_ok());
+        assert!(validate_unambiguous_thread_reply(&events, Some(second_thread)).is_ok());
+        assert!(validate_unambiguous_thread_reply(&events, Some(batch_id)).is_err());
     }
 
     #[test]

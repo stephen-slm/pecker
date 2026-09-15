@@ -87,6 +87,7 @@ type LiveEvent = { protocol_version: number; session_id: string; seq: number; ev
 type SessionState = { status: "loading" } | { status: "ready"; snapshot: Snapshot; liveSessionId: string | null } | { status: "error"; message: string }
 type TerminalState = "submitted" | "cancelled" | null
 type PanelTab = "findings" | "session" | "general" | "payload"
+type PendingThreadNavigation = { threadId: string; path: string; commitOid: string | null }
 
 let findingSequence = 0
 const emptyDraft = (): FindingDraft => ({ intent: "should_fix", category: "correctness", feedback: "" })
@@ -149,6 +150,8 @@ function App() {
   const [sidebarWidth, setSidebarWidth] = useState(() => loadPreferences().sidebarWidth)
   const [seenFiles, setSeenFiles] = useState(() => loadSeenFiles())
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null)
+  const [pendingThreadNavigation, setPendingThreadNavigation] = useState<PendingThreadNavigation | null>(null)
+  const [threadReplyDrafts, setThreadReplyDrafts] = useState<Record<string, string>>({})
   const [findings, setFindings] = useState<Finding[]>([])
   const [summary, setSummary] = useState("")
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([])
@@ -162,6 +165,8 @@ function App() {
   const workspacePaths = useMemo(() => latestChange && Array.isArray(latestChange.payload.changed_paths) ? [...new Set(latestChange.payload.changed_paths.filter((path): path is string => typeof path === "string"))] : [], [latestChange])
   const updatedRevision = latestChange && latestChange.payload.pending !== true && typeof latestChange.payload.revision === "string" ? latestChange.payload.revision : null
   const workspaceRevision = latestChange?.event_id ?? ""
+  const threadReplyCount = Object.values(threadReplyDrafts).filter((message) => message.trim()).length
+  const batchSize = findings.length + threadReplyCount
 
   useEffect(() => {
     let active = true
@@ -227,6 +232,31 @@ function App() {
     return () => { active = false }
   }, [files, session, scopeOid, diffAttempt, workspaceRevision])
 
+  useEffect(() => {
+    if (!pendingThreadNavigation || pendingThreadNavigation.commitOid !== scopeOid || files.status !== "ready" || diffs.status !== "ready" || session.status !== "ready") return
+    const scopeLoaded = pendingThreadNavigation.commitOid === null
+      ? diffs.data.some((group) => group.commit === null)
+      : diffs.data.some((group) => group.commit?.oid === pendingThreadNavigation.commitOid)
+    if (!scopeLoaded) return
+    const file = files.data.find((item) => item.path === pendingThreadNavigation.path || item.previous_path === pendingThreadNavigation.path)
+    if (!file) { setPendingThreadNavigation(null); return }
+    const seenKey = `${session.snapshot.repository.worktree}\0${file.revision_oid}\0${file.path}`
+    if (seenFiles.has(seenKey)) {
+      const next = new Set(seenFiles)
+      next.delete(seenKey)
+      setSeenFiles(next)
+      saveSeenFiles(next)
+      return
+    }
+    setSelectedPath(file.path)
+    const frame = window.requestAnimationFrame(() => {
+      const target = document.getElementById(`thread-${pendingThreadNavigation.threadId}`) ?? document.getElementById(fileSectionId(file.path, pendingThreadNavigation.commitOid))
+      target?.scrollIntoView({ block: "center" })
+      setPendingThreadNavigation(null)
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [pendingThreadNavigation, scopeOid, files, diffs, seenFiles, session])
+
   function switchTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark"
     setTheme(next); document.documentElement.dataset.theme = next; savePreferences({ theme: next })
@@ -273,6 +303,17 @@ function App() {
     section?.scrollIntoView({ block: "start" })
   }
 
+  function jumpToThread(thread: ReviewThread) {
+    if (!thread.anchor) return
+    setLineSelection(null)
+    setPendingThreadNavigation({ threadId: thread.id, path: thread.anchor.path, commitOid: thread.anchor.commit_oid })
+    setScopeOid(thread.anchor.commit_oid)
+  }
+
+  function changeThreadReply(threadId: string, message: string) {
+    setThreadReplyDrafts((current) => ({ ...current, [threadId]: message }))
+  }
+
   async function sendLiveMessage(feedback: string, anchor: Anchor | null) {
     if (session.status !== "ready" || !session.liveSessionId || liveSending !== null) return false
     setLiveError(null); setLiveSending("message")
@@ -291,6 +332,12 @@ function App() {
     try {
       const event = await invoke<LiveEvent>("send_live_thread_message", { request: { thread_id: threadId, message } })
       setLiveEvents((events) => mergeLiveEvents(events, [event]))
+      setThreadReplyDrafts((current) => {
+        if (current[threadId]?.trim() !== message) return current
+        const next = { ...current }
+        delete next[threadId]
+        return next
+      })
       return true
     } catch (error) {
       setLiveError(errorMessage(error, "Unable to send the thread reply.")); return false
@@ -308,19 +355,25 @@ function App() {
   }
 
   async function sendBatch() {
-    if (session.status !== "ready" || !session.liveSessionId || findings.length === 0 || liveSending !== null) return
+    if (session.status !== "ready" || !session.liveSessionId || batchSize === 0 || liveSending !== null) return
     setLiveError(null); setLiveSending("batch")
     const sentFindings = findings
     const sentByKey = new Map(sentFindings.map((finding) => [finding.key, finding]))
+    const sentReplies = Object.entries(threadReplyDrafts).filter((entry) => entry[1].trim()).map(([thread_id, message]) => ({ thread_id, message: message.trim() }))
     const sentSummary = summary
     try {
-      const event = await invoke<LiveEvent>("send_feedback_batch", { request: { summary: sentSummary.trim() || null, findings: sentFindings.map(({ key, ...item }) => ({ ...item, thread_id: key })) } })
-      setLiveEvents((events) => events.some((item) => item.event_id === event.event_id) ? events : [...events, event])
+      const event = await invoke<LiveEvent>("send_feedback_batch", { request: { summary: sentFindings.length > 0 ? sentSummary.trim() || null : null, findings: sentFindings.map(({ key, ...item }) => ({ ...item, thread_id: key })), thread_messages: sentReplies } })
+      setLiveEvents((events) => mergeLiveEvents(events, [event]))
       setFindings((current) => current.filter((finding) => {
         const sent = sentByKey.get(finding.key)
         return !sent || JSON.stringify(finding) !== JSON.stringify(sent)
       }))
-      setSummary((current) => current === sentSummary ? "" : current)
+      setThreadReplyDrafts((current) => {
+        const next = { ...current }
+        for (const reply of sentReplies) if (next[reply.thread_id]?.trim() === reply.message) delete next[reply.thread_id]
+        return next
+      })
+      if (sentFindings.length > 0) setSummary((current) => current === sentSummary ? "" : current)
     } catch (error) { setLiveError(errorMessage(error, "Unable to send the feedback batch.")) }
     finally { setLiveSending(null) }
   }
@@ -355,8 +408,8 @@ function App() {
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
       <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
         <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} threads={threads} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
-        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onSendNow={liveSessionId ? sendLiveMessage : null} threads={threads} workspacePaths={workspacePaths} updatedRevision={updatedRevision} updateGeneration={workspaceRevision} onThreadMessage={sendThreadMessage} onThreadState={changeThreadState} liveSending={liveSending !== null} onRetry={() => setDiffAttempt((n) => n + 1)} />
-        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} liveSessionId={liveSessionId} liveEvents={liveEvents} threads={threads} liveError={liveError} onSendNow={sendLiveMessage} onThreadMessage={sendThreadMessage} onThreadState={changeThreadState} liveSending={liveSending !== null} />
+        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onSendNow={liveSessionId ? sendLiveMessage : null} threads={threads} threadReplies={threadReplyDrafts} onThreadReplyChange={changeThreadReply} workspacePaths={workspacePaths} updatedRevision={updatedRevision} updateGeneration={workspaceRevision} onThreadMessage={sendThreadMessage} onThreadState={changeThreadState} liveSending={liveSending !== null} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} liveSessionId={liveSessionId} liveEvents={liveEvents} threads={threads} threadReplies={threadReplyDrafts} liveError={liveError} onSendNow={sendLiveMessage} onThreadMessage={sendThreadMessage} onThreadReplyChange={changeThreadReply} onThreadState={changeThreadState} onThreadReveal={jumpToThread} liveSending={liveSending !== null} />
       </main>}
     <footer className="statusbar">
       {(actionError || liveError) && <span className="status-error" role="alert">{actionError || liveError}</span>}
@@ -365,7 +418,7 @@ function App() {
       <span className="status-item"><strong>{findings.length}</strong> findings</span>
       <span className="status-spacer" />
       <Badge variant="outline">{findings.every((f) => f.observation.trim() && f.requested_change.trim()) ? "Payload Valid" : "Drafts Open"}</Badge>
-      {liveSessionId && <Button type="button" variant="outline" size="sm" onClick={() => void sendBatch()} disabled={findings.length === 0 || liveSending !== null || submitting !== null}>{liveSending === "batch" && <LoaderCircle className="icon-sm spin" />}Send Batch ({findings.length})</Button>}
+      {liveSessionId && <Button type="button" variant="outline" size="sm" onClick={() => void sendBatch()} disabled={batchSize === 0 || liveSending !== null || submitting !== null}>{liveSending === "batch" && <LoaderCircle className="icon-sm spin" />}Send Batch ({batchSize})</Button>}
       <AlertDialog>
         <AlertDialogTrigger asChild><Button type="button" variant="ghost" size="sm" disabled={submitting !== null}>Cancel Review</Button></AlertDialogTrigger>
         <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Cancel This Review?</AlertDialogTitle><AlertDialogDescription>{liveSessionId ? "This ends the live session. Feedback already sent to the agent remains delivered; staged findings will not be sent." : "Your findings will not be submitted. This ends the review session."}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep Reviewing</AlertDialogCancel><AlertDialogAction onClick={() => void cancelReview()}>Cancel Review</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
@@ -563,8 +616,8 @@ const mayHaveContextAfter = (hunk: DiffHunk) => {
   return contextLines >= 3
 }
 
-function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, onSendNow, threads, workspacePaths, updatedRevision, updateGeneration, onThreadMessage, onThreadState, liveSending, onRetry }: {
-  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onSendNow: ((feedback: string, anchor: Anchor | null) => Promise<boolean>) | null; threads: ReviewThread[]; workspacePaths: string[]; updatedRevision: string | null; updateGeneration: string; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; liveSending: boolean; onRetry: () => void
+function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, onSendNow, threads, threadReplies, onThreadReplyChange, workspacePaths, updatedRevision, updateGeneration, onThreadMessage, onThreadState, liveSending, onRetry }: {
+  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onSendNow: ((feedback: string, anchor: Anchor | null) => Promise<boolean>) | null; threads: ReviewThread[]; threadReplies: Record<string, string>; onThreadReplyChange: (threadId: string, message: string) => void; workspacePaths: string[]; updatedRevision: string | null; updateGeneration: string; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; liveSending: boolean; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -709,7 +762,7 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
       return indices.includes(targetIndex)
     })
     if (!matches.length) return null
-    return <div className="inline-thread-row">{matches.map((thread) => <CodeThread key={thread.id} thread={thread} onMessage={onThreadMessage} onState={onThreadState} sending={liveSending} />)}</div>
+    return <div className="inline-thread-row">{matches.map((thread) => <CodeThread key={thread.id} thread={thread} reply={threadReplies[thread.id] ?? ""} onReplyChange={(message) => onThreadReplyChange(thread.id, message)} onMessage={onThreadMessage} onState={onThreadState} sending={liveSending} />)}</div>
   }
 
   const renderExpandedContext = (path: string, lines: DiffLine[], keyPrefix: string) => view === "unified" ?
@@ -810,18 +863,17 @@ function ThreadMessageMeta({ message }: { message: ThreadMessage }) {
   return <div className="thread-message-meta"><span>{message.author === "agent" ? "Agent" : "You"}</span>{message.createdAtMs === null ? <span>Draft</span> : <time dateTime={new Date(message.createdAtMs).toISOString()}>{threadTimestampFormatter.format(message.createdAtMs)}</time>}</div>
 }
 
-function CodeThread({ thread, onMessage, onState, sending }: { thread: ReviewThread; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
-  const [reply, setReply] = useState("")
+function CodeThread({ thread, reply, onReplyChange, onMessage, onState, sending }: { thread: ReviewThread; reply: string; onReplyChange: (message: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
   const [error, setError] = useState("")
   async function sendReply() {
     const message = reply.trim()
     if (!message) { setError("Add a reply before sending."); return }
-    if (await onMessage(thread.id, message)) { setReply(""); setError("") }
+    if (await onMessage(thread.id, message)) setError("")
   }
   const collapsed = thread.state !== "open"
   return <article id={`thread-${thread.id}`} className={`code-thread ${collapsed ? "collapsed" : ""} ${thread.state === "closed" ? "closed" : ""}`}>
     <header className="code-thread-header"><MessageSquare className="icon-sm" /><Button type="button" variant="ghost" className="thread-toggle" onClick={() => !thread.staged && void onState(thread.id, collapsed ? "open" : "minimized")} disabled={thread.staged}><strong>{thread.title}</strong><span className="mono">#{thread.id.slice(0, 8)}</span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{!thread.staged && <><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={collapsed ? "Expand thread" : "Minimize thread"}>{collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")} aria-label={thread.state === "closed" ? "Reopen thread" : "Close thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}</Button></>}</header>
-    {!collapsed && <div className="code-thread-body"><div className="thread-messages">{thread.messages.map((message) => <div className={`thread-message ${message.author}`} key={message.id}><ThreadMessageMeta message={message} /><ThreadMarkdown text={message.text} /></div>)}</div>{!thread.staged && <div className="thread-reply"><Label htmlFor={`thread-reply-${thread.id}`}>Reply</Label><Textarea id={`thread-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply() } }} placeholder="Reply to the agent…" />{error && <span className="form-error" role="alert">{error}</span>}<Button type="button" size="sm" disabled={sending} onClick={() => void sendReply()}>{sending && <LoaderCircle className="icon-sm spin" />}Send Reply</Button></div>}</div>}
+    {!collapsed && <div className="code-thread-body"><div className="thread-messages">{thread.messages.map((message) => <div className={`thread-message ${message.author}`} key={message.id}><ThreadMessageMeta message={message} /><ThreadMarkdown text={message.text} /></div>)}</div>{!thread.staged && <div className="thread-reply"><Label htmlFor={`thread-reply-${thread.id}`}>Reply</Label><Textarea id={`thread-reply-${thread.id}`} value={reply} onChange={(event) => onReplyChange(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply() } }} placeholder="Reply to the agent…" />{error && <span className="form-error" role="alert">{error}</span>}<span className="field-help">Draft replies are included in Send Batch.</span><Button type="button" size="sm" disabled={sending} onClick={() => void sendReply()}>{sending && <LoaderCircle className="icon-sm spin" />}Send Now</Button></div>}</div>}
   </article>
 }
 
@@ -846,7 +898,7 @@ function FieldSelect({ label, value, values, onValue }: { label: string; value: 
   return <div className="field"><Label>{label}</Label><Select value={value} onValueChange={onValue}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{values.map((item) => <SelectItem key={item} value={item}>{titleCase(item)}</SelectItem>)}</SelectContent></Select></div>
 }
 
-function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove, liveSessionId, liveEvents, threads, liveError, onSendNow, onThreadMessage, onThreadState, liveSending }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void; liveSessionId: string | null; liveEvents: LiveEvent[]; threads: ReviewThread[]; liveError: string | null; onSendNow: (feedback: string, anchor: Anchor | null) => Promise<boolean>; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; liveSending: boolean }) {
+function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove, liveSessionId, liveEvents, threads, threadReplies, liveError, onSendNow, onThreadMessage, onThreadReplyChange, onThreadState, onThreadReveal, liveSending }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void; liveSessionId: string | null; liveEvents: LiveEvent[]; threads: ReviewThread[]; threadReplies: Record<string, string>; liveError: string | null; onSendNow: (feedback: string, anchor: Anchor | null) => Promise<boolean>; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadReplyChange: (threadId: string, message: string) => void; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; onThreadReveal: (thread: ReviewThread) => void; liveSending: boolean }) {
   const [tab, setTab] = useState<PanelTab>("findings")
   const [generalOpen, setGeneralOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -860,7 +912,7 @@ function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, on
   return <aside className="review-panel" aria-label="Review findings">
     <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{name === "findings" && liveSessionId ? "Threads" : titleCase(name)}{name === "findings" && <Badge>{liveSessionId ? threads.length : findings.length}</Badge>}{name === "session" && <Badge>{liveEvents.filter((event) => event.type !== "session.started").length}</Badge>}</Button>)}</div>
     <div className="review-scroll">
-      {tab === "findings" && (liveSessionId ? <ThreadSidebar threads={threads} onRemove={onRemove} onMessage={onThreadMessage} onState={onThreadState} sending={liveSending} /> : <><div className="quality-hint"><Check className="icon-sm" /><span>Findings include evidence, requested action, stable code anchors & the attributed commit.</span></div><section className="review-section"><div className="section-label"><span>Saved Findings</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">No saved findings yet.</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>)}
+      {tab === "findings" && (liveSessionId ? <ThreadSidebar threads={threads} replies={threadReplies} onRemove={onRemove} onMessage={onThreadMessage} onReplyChange={onThreadReplyChange} onState={onThreadState} onReveal={onThreadReveal} sending={liveSending} /> : <><div className="quality-hint"><Check className="icon-sm" /><span>Findings include evidence, requested action, stable code anchors & the attributed commit.</span></div><section className="review-section"><div className="section-label"><span>Saved Findings</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">No saved findings yet.</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>)}
       {tab === "session" && liveSessionId && <LiveTimeline sessionId={liveSessionId} events={liveEvents} error={liveError} />}
       {tab === "general" && <><section className="review-section"><div className="section-label"><span>Review Summary</span><span>Selected scope</span></div><div className="field"><Label htmlFor="summary">What should the agent understand overall?</Label><Textarea id="summary" className="summary-editor" value={summary} onChange={(event) => onSummaryChange(event.target.value)} placeholder="Summarize the review outcome…" /><span className="field-help">This becomes the top-level payload summary.</span></div></section><section className="review-section"><div className="section-label"><span>General Finding</span></div>{!generalOpen ? <Button type="button" variant="outline" onClick={() => setGeneralOpen(true)}>Add General Finding</Button> : <div className="composer general-composer"><div className="composer-body"><div className="field-row"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => setDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => setDraft({ ...draft, category: value as Category })} /></div><div className="field"><Label htmlFor="general-feedback">Feedback</Label><Textarea id="general-feedback" value={draft.feedback} onChange={(event) => setDraft({ ...draft, feedback: event.target.value })} placeholder="Describe what you found and what should change…" /><span className="field-help">Include enough context and a clear outcome for the coding agent.</span></div><div className="composer-actions"><Button type="button" variant="ghost" size="sm" onClick={() => { setGeneralOpen(false); setDraft(emptyDraft()) }}>Cancel</Button>{liveSessionId && <Button type="button" variant="outline" size="sm" disabled={liveSending} onClick={() => void sendGeneralNow()}>{liveSending && <LoaderCircle className="icon-sm spin" />}Send Now</Button>}<Button type="button" size="sm" onClick={saveGeneral}>{liveSessionId ? "Add to Batch" : "Save Finding"}</Button></div></div></div>}</section></>}
       {tab === "payload" && <><section className="review-section"><div className="section-label"><span>Payload Readiness</span><Badge className={ready ? "badge-green" : "badge-warning"}>{ready ? "Valid" : "Needs Attention"}</Badge></div><div className="check-list"><ReadinessItem ready={Boolean(snapshot)} title="Stable snapshot" detail="Review range and commit object IDs are captured." /><ReadinessItem ready={ready} title="Actionable requests" detail="Every finding has a requested change." /><ReadinessItem ready={true} title="No drafts" detail="Only saved findings appear in this preview." /></div></section><section className="review-section"><div className="section-label"><span>JSON Draft Preview</span></div><pre className="json-view">{JSON.stringify(payload, null, 2)}</pre></section></>}
@@ -868,21 +920,19 @@ function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, on
   </aside>
 }
 
-function ThreadSidebar({ threads, onRemove, onMessage, onState, sending }: { threads: ReviewThread[]; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
+function ThreadSidebar({ threads, replies, onRemove, onMessage, onReplyChange, onState, onReveal, sending }: { threads: ReviewThread[]; replies: Record<string, string>; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onReplyChange: (threadId: string, message: string) => void; onState: (threadId: string, state: ThreadState) => Promise<void>; onReveal: (thread: ReviewThread) => void; sending: boolean }) {
   const open = threads.filter((thread) => thread.state !== "closed")
   const closed = threads.filter((thread) => thread.state === "closed")
-  return <><div className="quality-hint"><MessageSquare className="icon-sm" /><span>Each action has 1 tracking ID shared by its code anchor, this sidebar & the agent.</span></div><section className="review-section thread-sidebar"><div className="section-label"><span>Open Threads</span><span>{open.length}</span></div>{open.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}{open.length === 0 && <p className="empty-copy">Select code to start a review thread.</p>}</section>{closed.length > 0 && <section className="review-section thread-sidebar closed-threads"><div className="section-label"><span>Closed</span><span>{closed.length}</span></div>{closed.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}</section>}</>
+  const card = (thread: ReviewThread) => <SidebarThreadCard key={thread.id} thread={thread} reply={replies[thread.id] ?? ""} onRemove={onRemove} onMessage={onMessage} onReplyChange={(message) => onReplyChange(thread.id, message)} onState={onState} onReveal={onReveal} sending={sending} />
+  return <><div className="quality-hint"><MessageSquare className="icon-sm" /><span>Each action has 1 tracking ID shared by its code anchor, this sidebar & the agent.</span></div><section className="review-section thread-sidebar"><div className="section-label"><span>Open Threads</span><span>{open.length}</span></div>{open.map(card)}{open.length === 0 && <p className="empty-copy">Select code to start a review thread.</p>}</section>{closed.length > 0 && <section className="review-section thread-sidebar closed-threads"><div className="section-label"><span>Closed</span><span>{closed.length}</span></div>{closed.map(card)}</section>}</>
 }
 
-function SidebarThreadCard({ thread, onRemove, onMessage, onState, sending }: { thread: ReviewThread; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
-  const [reply, setReply] = useState("")
+function SidebarThreadCard({ thread, reply, onRemove, onMessage, onReplyChange, onState, onReveal, sending }: { thread: ReviewThread; reply: string; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onReplyChange: (message: string) => void; onState: (threadId: string, state: ThreadState) => Promise<void>; onReveal: (thread: ReviewThread) => void; sending: boolean }) {
   const collapsed = thread.state !== "open"
   const latestMessage = thread.messages.at(-1)
-  async function sendReply() { const message = reply.trim(); if (message && await onMessage(thread.id, message)) setReply("") }
-  function reveal() {
-    if (thread.anchor) document.getElementById(`thread-${thread.id}`)?.scrollIntoView({ block: "center" })
-  }
-  return <article className={`sidebar-thread-card ${collapsed ? "collapsed" : ""}`}><div className="sidebar-thread-head"><Button type="button" variant="ghost" className="sidebar-thread-main" onClick={reveal}><span className="sidebar-thread-title">{thread.title}</span><span className="sidebar-thread-meta"><span className="mono">#{thread.id.slice(0, 8)}</span><span>{thread.anchor ? anchorLabel(thread.anchor) : "General"}</span></span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{thread.staged ? <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(thread.id)} aria-label="Remove staged thread"><Trash2 className="icon-sm" /></Button> : <Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={thread.state === "closed" ? "Reopen thread" : collapsed ? "Expand thread" : "Minimize thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button>}</div>{!collapsed && <div className="sidebar-thread-body">{latestMessage && <><ThreadMessageMeta message={latestMessage} /><ThreadMarkdown text={latestMessage.text} compact /></>}{!thread.staged && <div className="sidebar-thread-reply"><Label htmlFor={`sidebar-reply-${thread.id}`}>Reply</Label><Textarea id={`sidebar-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Reply to the agent…" /><Button type="button" size="sm" disabled={sending || !reply.trim()} onClick={() => void sendReply()}>Send</Button></div>}<div className="sidebar-thread-actions">{!thread.staged && <Button type="button" variant="ghost" size="sm" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}{thread.state === "closed" ? "Reopen" : "Close"}</Button>}</div></div>}</article>
+  async function sendReply() { const message = reply.trim(); if (message) await onMessage(thread.id, message) }
+  function reveal() { onReveal(thread) }
+  return <article className={`sidebar-thread-card ${collapsed ? "collapsed" : ""}`}><div className="sidebar-thread-head"><Button type="button" variant="ghost" className="sidebar-thread-main" onClick={reveal}><span className="sidebar-thread-title">{thread.title}</span><span className="sidebar-thread-meta"><span className="mono">#{thread.id.slice(0, 8)}</span><span>{thread.anchor ? anchorLabel(thread.anchor) : "General"}</span></span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{thread.staged ? <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(thread.id)} aria-label="Remove staged thread"><Trash2 className="icon-sm" /></Button> : <Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={thread.state === "closed" ? "Reopen thread" : collapsed ? "Expand thread" : "Minimize thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button>}</div>{!collapsed && <div className="sidebar-thread-body">{latestMessage && <><ThreadMessageMeta message={latestMessage} /><ThreadMarkdown text={latestMessage.text} compact /></>}{!thread.staged && <div className="sidebar-thread-reply"><Label htmlFor={`sidebar-reply-${thread.id}`}>Reply</Label><Textarea id={`sidebar-reply-${thread.id}`} value={reply} onChange={(event) => onReplyChange(event.target.value)} placeholder="Reply to the agent…" /><span className="field-help">Included in Send Batch, or send immediately.</span><Button type="button" size="sm" disabled={sending || !reply.trim()} onClick={() => void sendReply()}>Send Now</Button></div>}<div className="sidebar-thread-actions">{!thread.staged && <Button type="button" variant="ghost" size="sm" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}{thread.state === "closed" ? "Reopen" : "Close"}</Button>}</div></div>}</article>
 }
 
 function LiveTimeline({ sessionId, events, error }: { sessionId: string; events: LiveEvent[]; error: string | null }) {

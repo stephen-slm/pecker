@@ -68,15 +68,23 @@ export function buildReviewThreads(findings: ThreadFinding[], events: ThreadEven
       threads.set(event.event_id, { id: event.event_id, anchor: eventAnchor(event.payload.display_anchor) ?? eventAnchor(event.payload.anchor), title: deriveTitle(feedback), intent: null, category: null, state: "open", delivery: "sent", messages: [{ id: event.event_id, author: "reviewer", text: feedback, seq: event.seq, createdAtMs: event.created_at_ms }], staged: false })
       eventThreads.set(event.event_id, [event.event_id])
     }
-    if (event.type === "human.batch.sent" && Array.isArray(event.payload.findings)) {
+    if (event.type === "human.batch.sent") {
       const ids: string[] = []
-      for (const item of event.payload.findings) {
+      if (Array.isArray(event.payload.findings)) for (const item of event.payload.findings) {
         const finding = recordValue(item)
         if (!finding || typeof finding.id !== "string") continue
         const text = typeof finding.observation === "string" ? finding.observation : "Review finding"
         threads.set(finding.id, { id: finding.id, anchor: eventAnchor(finding.anchor), title: typeof finding.title === "string" ? finding.title : deriveTitle(text), intent: typeof finding.intent === "string" ? finding.intent as ThreadIntent : null, category: typeof finding.category === "string" ? finding.category as ThreadCategory : null, state: "open", delivery: "sent", messages: [{ id: `${event.event_id}:${finding.id}`, author: "reviewer", text, seq: event.seq, createdAtMs: event.created_at_ms }], staged: false })
         eventThreads.set(finding.id, [finding.id])
         ids.push(finding.id)
+      }
+      if (Array.isArray(event.payload.thread_messages)) for (const item of event.payload.thread_messages) {
+        const message = recordValue(item)
+        if (!message || typeof message.thread_id !== "string" || typeof message.message !== "string") continue
+        const thread = threads.get(message.thread_id)
+        if (!thread) continue
+        thread.messages.push({ id: `${event.event_id}:${message.thread_id}`, author: "reviewer", text: message.message, seq: event.seq, createdAtMs: event.created_at_ms })
+        if (!ids.includes(message.thread_id)) ids.push(message.thread_id)
       }
       batchThreads.set(event.event_id, ids)
     }
@@ -109,5 +117,6 @@ export function buildReviewThreads(findings: ThreadFinding[], events: ThreadEven
       if (text && !ambiguousBatchReply && event.type !== "human.message.sent" && event.type !== "human.batch.sent") thread.messages.push({ id: `${event.event_id}:${parentThread}`, author: event.type.startsWith("agent.") ? "agent" : "reviewer", text, seq: event.seq, createdAtMs: event.created_at_ms })
     }
   }
+  for (const thread of threads.values()) thread.messages.sort((left, right) => left.seq - right.seq)
   return [...threads.values()].sort((left, right) => Math.min(...left.messages.map((message) => message.seq)) - Math.min(...right.messages.map((message) => message.seq)))
 }
