@@ -1,6 +1,7 @@
 mod live;
 mod mcp;
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -1103,9 +1104,16 @@ fn send_feedback_batch(
 }
 
 fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec<Finding>, String> {
+    let mut thread_ids = HashSet::with_capacity(drafts.len());
     drafts
         .into_iter()
         .map(|draft| {
+            let thread_id = draft.thread_id.unwrap_or_else(Uuid::now_v7);
+            if !thread_ids.insert(thread_id) {
+                return Err(format!(
+                    "duplicate thread ID in feedback batch: {thread_id}"
+                ));
+            }
             let anchor = draft
                 .anchor
                 .map(|anchor| build_anchor(state, anchor))
@@ -1116,7 +1124,7 @@ fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec<Fin
                 None => FindingKind::General,
             };
             Ok(Finding {
-                id: draft.thread_id.unwrap_or_else(Uuid::now_v7),
+                id: thread_id,
                 kind,
                 intent: draft.intent,
                 category: draft.category,

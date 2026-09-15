@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import Prism from "prismjs"
 import "prismjs/components/prism-bash"
@@ -35,10 +35,11 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
 import { loadPreferences, loadSeenFiles, savePreferences, saveSeenFiles } from "@/preferences"
+import { buildReviewThreads } from "@/reviewThreads"
 
 const INTENTS = ["must_fix", "should_fix", "question", "suggestion", "nit"] as const
 const CATEGORIES = ["correctness", "security", "reliability", "performance", "maintainability", "tests", "documentation", "style", "other"] as const
-const THEME_COLORS = { nord: "#2e3440", light: "#f7f8fa" } as const
+const THEME_COLORS = { dark: "#23282f", light: "#f3f7fc" } as const
 const SIDEBAR_WIDTH = { min: 220, default: 280, max: 600 } as const
 const CONTEXT_EXPANSION_STEP = 20
 const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, Math.round(width)))
@@ -47,6 +48,7 @@ const SYNTAX_BY_EXTENSION: Record<string, string> = {
   bash: "bash", c: "c", cc: "cpp", cpp: "cpp", css: "css", go: "go", h: "c", hpp: "cpp", html: "markup", java: "java", js: "javascript", json: "json", jsx: "jsx", md: "markdown", py: "python", rb: "ruby", rs: "rust", sh: "bash", sql: "sql", toml: "toml", ts: "typescript", tsx: "tsx", yaml: "yaml", yml: "yaml",
 }
 const syntaxCache = new Map<string, string>()
+const ThreadMarkdownContent = lazy(() => import("./ThreadMarkdown"))
 
 type Theme = keyof typeof THEME_COLORS
 type Intent = (typeof INTENTS)[number]
@@ -57,7 +59,7 @@ type Anchor = { path: string; side: "old" | "new"; start_line: number; end_line:
 type Finding = { key: string; intent: Intent; category: Category; title: string; observation: string; requested_change: string; anchor: Anchor | null }
 type ThreadState = "open" | "minimized" | "closed"
 type ThreadDelivery = "staged" | "sent" | "acknowledged" | "changes_ready" | "failed"
-type ThreadMessage = { id: string; author: "reviewer" | "agent"; text: string; seq: number }
+type ThreadMessage = { id: string; author: "reviewer" | "agent"; text: string; seq: number; createdAtMs: number | null }
 type ReviewThread = { id: string; anchor: Anchor | null; title: string; intent: Intent | null; category: Category | null; state: ThreadState; delivery: ThreadDelivery; messages: ThreadMessage[]; staged: boolean }
 type FindingDraft = Pick<Finding, "intent" | "category"> & { feedback: string }
 type DiffData = { file: ChangedFile; patch: DiffPatch; commitColorIndexes?: (number | null)[][] }
@@ -89,6 +91,7 @@ type PanelTab = "findings" | "session" | "general" | "payload"
 let findingSequence = 0
 const emptyDraft = (): FindingDraft => ({ intent: "should_fix", category: "correctness", feedback: "" })
 const uniqueKey = () => globalThis.crypto?.randomUUID?.() ?? `finding-${Date.now()}-${findingSequence++}`
+const threadTimestampFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
 const titleCase = (value: string) => value.split("_").map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ")
 const shortOid = (oid: string) => oid.slice(0, 8)
 const errorMessage = (error: unknown, fallback: string) => error instanceof Error ? error.message : typeof error === "string" && error.trim() ? error : fallback
@@ -132,98 +135,8 @@ const attributeAggregateDiffs = (aggregate: DiffData[], commitGroups: DiffGroup[
   })
 }
 
-function recordValue(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
-}
-
-function pathValue(value: unknown) {
-  if (typeof value === "string") return value
-  const record = recordValue(value)
-  return typeof record?.display === "string" ? record.display : null
-}
-
-function eventAnchor(value: unknown): Anchor | null {
-  const anchor = recordValue(value)
-  if (!anchor) return null
-  if (typeof anchor.path === "string" && (anchor.side === "old" || anchor.side === "new") && typeof anchor.start_line === "number" && typeof anchor.end_line === "number" && typeof anchor.hunk_header === "string") {
-    return { path: anchor.path, side: anchor.side, start_line: anchor.start_line, end_line: anchor.end_line, hunk_header: anchor.hunk_header, commit_oid: typeof anchor.commit_oid === "string" ? anchor.commit_oid : null, updated_revision: typeof anchor.updated_revision === "string" ? anchor.updated_revision : null, workspace: Boolean(anchor.workspace) }
-  }
-  const file = recordValue(anchor.file)
-  const path = pathValue(file?.new_path) ?? pathValue(file?.old_path)
-  if (!path || (anchor.side !== "old" && anchor.side !== "new") || typeof anchor.start_line !== "number" || typeof anchor.end_line !== "number" || typeof anchor.hunk_header !== "string") return null
-  return { path, side: anchor.side, start_line: anchor.start_line, end_line: anchor.end_line, hunk_header: anchor.hunk_header, commit_oid: typeof anchor.origin_commit_oid === "string" ? anchor.origin_commit_oid : null }
-}
-
-function threadEventText(event: LiveEvent) {
-  if (event.type === "agent.acknowledged") return "Acknowledged"
-  if (event.type === "agent.plan.proposed") {
-    const actions = Array.isArray(event.payload.actions) ? event.payload.actions.map((action, index) => `${index + 1}. ${String(action)}`) : []
-    return actions.length ? `Action plan\n${actions.join("\n")}` : "Action plan proposed"
-  }
-  if (event.type === "agent.changes.ready") {
-    const revision = typeof event.payload.revision === "string" ? ` at ${event.payload.revision.slice(0, 12)}` : " with pending worktree changes"
-    return `Changes ready${revision}`
-  }
-  if (event.type === "agent.thread.resolved") return typeof event.payload.summary === "string" && event.payload.summary.trim() ? event.payload.summary : "Marked resolved"
-  for (const key of ["message", "question", "answer", "feedback"]) if (typeof event.payload[key] === "string") return event.payload[key] as string
-  return null
-}
-
-function buildReviewThreads(findings: Finding[], events: LiveEvent[]) {
-  const threads = new Map<string, ReviewThread>()
-  const eventThreads = new Map<string, string[]>()
-  const batchThreads = new Map<string, string[]>()
-  for (const finding of findings) threads.set(finding.key, { id: finding.key, anchor: finding.anchor, title: finding.title, intent: finding.intent, category: finding.category, state: "open", delivery: "staged", messages: [{ id: `${finding.key}:draft`, author: "reviewer", text: finding.observation, seq: Number.MAX_SAFE_INTEGER }], staged: true })
-
-  for (const event of events) {
-    if (event.type === "human.message.sent") {
-      const feedback = typeof event.payload.feedback === "string" ? event.payload.feedback : "Review feedback"
-      threads.set(event.event_id, { id: event.event_id, anchor: eventAnchor(event.payload.display_anchor) ?? eventAnchor(event.payload.anchor), title: deriveTitle(feedback), intent: null, category: null, state: "open", delivery: "sent", messages: [{ id: event.event_id, author: "reviewer", text: feedback, seq: event.seq }], staged: false })
-      eventThreads.set(event.event_id, [event.event_id])
-    }
-    if (event.type === "human.batch.sent" && Array.isArray(event.payload.findings)) {
-      const ids: string[] = []
-      for (const item of event.payload.findings) {
-        const finding = recordValue(item)
-        if (!finding || typeof finding.id !== "string") continue
-        const text = typeof finding.observation === "string" ? finding.observation : "Review finding"
-        threads.set(finding.id, { id: finding.id, anchor: eventAnchor(finding.anchor), title: typeof finding.title === "string" ? finding.title : deriveTitle(text), intent: typeof finding.intent === "string" ? finding.intent as Intent : null, category: typeof finding.category === "string" ? finding.category as Category : null, state: "open", delivery: "sent", messages: [{ id: `${event.event_id}:${finding.id}`, author: "reviewer", text, seq: event.seq }], staged: false })
-        eventThreads.set(finding.id, [finding.id])
-        ids.push(finding.id)
-      }
-      batchThreads.set(event.event_id, ids)
-    }
-  }
-
-  for (const event of events) {
-    const parentThreads = event.reply_to ? batchThreads.get(event.reply_to) ?? eventThreads.get(event.reply_to) ?? (threads.has(event.reply_to) ? [event.reply_to] : []) : []
-    if (parentThreads.length > 0) {
-      eventThreads.set(event.event_id, parentThreads)
-      if (event.type === "agent.plan.proposed" && Array.isArray(event.payload.questions)) for (const item of event.payload.questions) {
-        const question = recordValue(item)
-        if (typeof question?.question_id === "string") eventThreads.set(question.question_id, parentThreads)
-      }
-    }
-    for (const parentThread of parentThreads) {
-      const thread = threads.get(parentThread)
-      if (!thread) continue
-      if (event.type === "human.thread.state.changed") {
-        if (event.payload.state === "open" || event.payload.state === "minimized" || event.payload.state === "closed") thread.state = event.payload.state
-        continue
-      }
-      if (event.type === "agent.thread.resolved") thread.state = "closed"
-      if (event.type === "agent.acknowledged") thread.delivery = "acknowledged"
-      if (event.type === "agent.changes.ready") thread.delivery = "changes_ready"
-      if (event.type === "agent.failed") thread.delivery = "failed"
-      const text = threadEventText(event)
-      if (text && event.type !== "human.message.sent" && event.type !== "human.batch.sent") thread.messages.push({ id: `${event.event_id}:${parentThread}`, author: event.type.startsWith("agent.") ? "agent" : "reviewer", text, seq: event.seq })
-    }
-  }
-  return [...threads.values()].sort((left, right) => Math.min(...left.messages.map((message) => message.seq)) - Math.min(...right.messages.map((message) => message.seq)))
-}
-
 function App() {
-  const [theme, setTheme] = useState<Theme>(() => document.documentElement.dataset.theme === "light" ? "light" : "nord")
+  const [theme, setTheme] = useState<Theme>(() => document.documentElement.dataset.theme === "light" ? "light" : "dark")
   const [session, setSession] = useState<SessionState>({ status: "loading" })
   const [sessionAttempt, setSessionAttempt] = useState(0)
   const [scopeOid, setScopeOid] = useState<string | null>(null)
@@ -315,7 +228,7 @@ function App() {
   }, [files, session, scopeOid, diffAttempt, workspaceRevision])
 
   function switchTheme() {
-    const next: Theme = theme === "nord" ? "light" : "nord"
+    const next: Theme = theme === "dark" ? "light" : "dark"
     setTheme(next); document.documentElement.dataset.theme = next; savePreferences({ theme: next })
     const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]'); if (meta) meta.content = THEME_COLORS[next]
   }
@@ -471,7 +384,7 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
     <div className="topbar-actions">
       {snapshot?.vcs.backend === "gitbutler" && <Badge className="badge-gitbutler"><span className="gb-mark">GB</span>{snapshot.vcs.stack_name} · {snapshot.commits.length} commits</Badge>}
       {snapshot && <Badge className="badge-green"><span className="dot" />Snapshot stable</Badge>}
-      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to ${theme === "nord" ? "Light" : "Nord"} theme`}>{theme === "nord" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "nord" ? "Nord" : "Light"}</Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to GitHub ${theme === "dark" ? "Light" : "Dark"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Dark" : "Light"}</Button>
     </div>
   </header>
 }
@@ -889,6 +802,14 @@ function ExpandedContextRow({ path, line, side }: { path: string; line: DiffLine
   </div>
 }
 
+function ThreadMarkdown({ text, compact = false }: { text: string; compact?: boolean }) {
+  return <Suspense fallback={<div className={`thread-markdown ${compact ? "compact" : ""}`}>{text}</div>}><ThreadMarkdownContent text={text} compact={compact} /></Suspense>
+}
+
+function ThreadMessageMeta({ message }: { message: ThreadMessage }) {
+  return <div className="thread-message-meta"><span>{message.author === "agent" ? "Agent" : "You"}</span>{message.createdAtMs === null ? <span>Draft</span> : <time dateTime={new Date(message.createdAtMs).toISOString()}>{threadTimestampFormatter.format(message.createdAtMs)}</time>}</div>
+}
+
 function CodeThread({ thread, onMessage, onState, sending }: { thread: ReviewThread; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
   const [reply, setReply] = useState("")
   const [error, setError] = useState("")
@@ -900,7 +821,7 @@ function CodeThread({ thread, onMessage, onState, sending }: { thread: ReviewThr
   const collapsed = thread.state !== "open"
   return <article id={`thread-${thread.id}`} className={`code-thread ${collapsed ? "collapsed" : ""} ${thread.state === "closed" ? "closed" : ""}`}>
     <header className="code-thread-header"><MessageSquare className="icon-sm" /><Button type="button" variant="ghost" className="thread-toggle" onClick={() => !thread.staged && void onState(thread.id, collapsed ? "open" : "minimized")} disabled={thread.staged}><strong>{thread.title}</strong><span className="mono">#{thread.id.slice(0, 8)}</span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{!thread.staged && <><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={collapsed ? "Expand thread" : "Minimize thread"}>{collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")} aria-label={thread.state === "closed" ? "Reopen thread" : "Close thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}</Button></>}</header>
-    {!collapsed && <div className="code-thread-body"><div className="thread-messages">{thread.messages.map((message) => <div className={`thread-message ${message.author}`} key={message.id}><span>{message.author === "agent" ? "Agent" : "You"}</span><p>{message.text}</p></div>)}</div>{!thread.staged && <div className="thread-reply"><Label htmlFor={`thread-reply-${thread.id}`}>Reply</Label><Textarea id={`thread-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply() } }} placeholder="Reply to the agent…" />{error && <span className="form-error" role="alert">{error}</span>}<Button type="button" size="sm" disabled={sending} onClick={() => void sendReply()}>{sending && <LoaderCircle className="icon-sm spin" />}Send Reply</Button></div>}</div>}
+    {!collapsed && <div className="code-thread-body"><div className="thread-messages">{thread.messages.map((message) => <div className={`thread-message ${message.author}`} key={message.id}><ThreadMessageMeta message={message} /><ThreadMarkdown text={message.text} /></div>)}</div>{!thread.staged && <div className="thread-reply"><Label htmlFor={`thread-reply-${thread.id}`}>Reply</Label><Textarea id={`thread-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply() } }} placeholder="Reply to the agent…" />{error && <span className="form-error" role="alert">{error}</span>}<Button type="button" size="sm" disabled={sending} onClick={() => void sendReply()}>{sending && <LoaderCircle className="icon-sm spin" />}Send Reply</Button></div>}</div>}
   </article>
 }
 
@@ -932,8 +853,10 @@ function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, on
   const payload = useMemo(() => ({ summary: summary.trim() || null, snapshot: snapshot ? { worktree: snapshot.repository.worktree, range: snapshot.range, commit_oid: scopeOid } : null, findings: findings.map(({ key: _key, ...finding }) => finding) }), [summary, snapshot, scopeOid, findings])
   const ready = findings.every((item) => item.observation.trim() && item.requested_change.trim())
   const tabs: PanelTab[] = liveSessionId ? ["findings", "session", "general", "payload"] : ["findings", "general", "payload"]
+  const latestSentThreadId = liveEvents.filter((event) => event.type === "human.message.sent" || event.type === "human.batch.sent").at(-1)?.event_id ?? null
+  useEffect(() => { if (latestSentThreadId) setTab("findings") }, [latestSentThreadId])
   function saveGeneral() { const feedback = draft.feedback.trim(); if (!feedback) return; onAdd({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, requested_change: feedback, anchor: null }); setDraft(emptyDraft()); setGeneralOpen(false) }
-  async function sendGeneralNow() { const feedback = draft.feedback.trim(); if (!feedback) return; if (await onSendNow(feedback, null)) { setDraft(emptyDraft()); setGeneralOpen(false); setTab("session") } }
+  async function sendGeneralNow() { const feedback = draft.feedback.trim(); if (!feedback) return; if (await onSendNow(feedback, null)) { setDraft(emptyDraft()); setGeneralOpen(false); setTab("findings") } }
   return <aside className="review-panel" aria-label="Review findings">
     <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{name === "findings" && liveSessionId ? "Threads" : titleCase(name)}{name === "findings" && <Badge>{liveSessionId ? threads.length : findings.length}</Badge>}{name === "session" && <Badge>{liveEvents.filter((event) => event.type !== "session.started").length}</Badge>}</Button>)}</div>
     <div className="review-scroll">
@@ -948,17 +871,18 @@ function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, on
 function ThreadSidebar({ threads, onRemove, onMessage, onState, sending }: { threads: ReviewThread[]; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
   const open = threads.filter((thread) => thread.state !== "closed")
   const closed = threads.filter((thread) => thread.state === "closed")
-  return <><div className="quality-hint"><MessageSquare className="icon-sm" /><span>Each anchored action has 1 tracking ID shared by the diff, sidebar & agent.</span></div><section className="review-section thread-sidebar"><div className="section-label"><span>Open Threads</span><span>{open.length}</span></div>{open.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}{open.length === 0 && <p className="empty-copy">Select code to start a review thread.</p>}</section>{closed.length > 0 && <section className="review-section thread-sidebar closed-threads"><div className="section-label"><span>Closed</span><span>{closed.length}</span></div>{closed.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}</section>}</>
+  return <><div className="quality-hint"><MessageSquare className="icon-sm" /><span>Each action has 1 tracking ID shared by its code anchor, this sidebar & the agent.</span></div><section className="review-section thread-sidebar"><div className="section-label"><span>Open Threads</span><span>{open.length}</span></div>{open.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}{open.length === 0 && <p className="empty-copy">Select code to start a review thread.</p>}</section>{closed.length > 0 && <section className="review-section thread-sidebar closed-threads"><div className="section-label"><span>Closed</span><span>{closed.length}</span></div>{closed.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}</section>}</>
 }
 
 function SidebarThreadCard({ thread, onRemove, onMessage, onState, sending }: { thread: ReviewThread; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
   const [reply, setReply] = useState("")
   const collapsed = thread.state !== "open"
+  const latestMessage = thread.messages.at(-1)
   async function sendReply() { const message = reply.trim(); if (message && await onMessage(thread.id, message)) setReply("") }
   function reveal() {
     if (thread.anchor) document.getElementById(`thread-${thread.id}`)?.scrollIntoView({ block: "center" })
   }
-  return <article className={`sidebar-thread-card ${collapsed ? "collapsed" : ""}`}><div className="sidebar-thread-head"><Button type="button" variant="ghost" className="sidebar-thread-main" onClick={reveal}><span className="sidebar-thread-title">{thread.title}</span><span className="sidebar-thread-meta"><span className="mono">#{thread.id.slice(0, 8)}</span><span>{thread.anchor ? anchorLabel(thread.anchor) : "General"}</span></span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{thread.staged ? <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(thread.id)} aria-label="Remove staged thread"><Trash2 className="icon-sm" /></Button> : <Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={thread.state === "closed" ? "Reopen thread" : collapsed ? "Expand thread" : "Minimize thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button>}</div>{!collapsed && <div className="sidebar-thread-body"><p>{thread.messages.at(-1)?.text}</p>{!thread.staged && <div className="sidebar-thread-reply"><Label htmlFor={`sidebar-reply-${thread.id}`}>Reply</Label><Textarea id={`sidebar-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Reply to the agent…" /><Button type="button" size="sm" disabled={sending || !reply.trim()} onClick={() => void sendReply()}>Send</Button></div>}<div className="sidebar-thread-actions">{!thread.staged && <Button type="button" variant="ghost" size="sm" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}{thread.state === "closed" ? "Reopen" : "Close"}</Button>}</div></div>}</article>
+  return <article className={`sidebar-thread-card ${collapsed ? "collapsed" : ""}`}><div className="sidebar-thread-head"><Button type="button" variant="ghost" className="sidebar-thread-main" onClick={reveal}><span className="sidebar-thread-title">{thread.title}</span><span className="sidebar-thread-meta"><span className="mono">#{thread.id.slice(0, 8)}</span><span>{thread.anchor ? anchorLabel(thread.anchor) : "General"}</span></span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{thread.staged ? <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(thread.id)} aria-label="Remove staged thread"><Trash2 className="icon-sm" /></Button> : <Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={thread.state === "closed" ? "Reopen thread" : collapsed ? "Expand thread" : "Minimize thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button>}</div>{!collapsed && <div className="sidebar-thread-body">{latestMessage && <><ThreadMessageMeta message={latestMessage} /><ThreadMarkdown text={latestMessage.text} compact /></>}{!thread.staged && <div className="sidebar-thread-reply"><Label htmlFor={`sidebar-reply-${thread.id}`}>Reply</Label><Textarea id={`sidebar-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Reply to the agent…" /><Button type="button" size="sm" disabled={sending || !reply.trim()} onClick={() => void sendReply()}>Send</Button></div>}<div className="sidebar-thread-actions">{!thread.staged && <Button type="button" variant="ghost" size="sm" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}{thread.state === "closed" ? "Reopen" : "Close"}</Button>}</div></div>}</article>
 }
 
 function LiveTimeline({ sessionId, events, error }: { sessionId: string; events: LiveEvent[]; error: string | null }) {

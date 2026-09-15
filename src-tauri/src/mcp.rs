@@ -119,6 +119,7 @@ pub struct PlanQuestion {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PostPlanInput {
     pub session_id: Uuid,
+    /// Event or thread being addressed. For a batch with multiple findings, use one finding's unique `id`, never the batch event ID.
     pub reply_to: Uuid,
     pub actions: Vec<String>,
     #[serde(default)]
@@ -137,6 +138,7 @@ pub struct PostPlanOutput {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AskQuestionInput {
     pub session_id: Uuid,
+    /// Event or thread being addressed. For a batch with multiple findings, use one finding's unique `id`, never the batch event ID.
     pub reply_to: Uuid,
     pub question: String,
     #[serde(default)]
@@ -147,6 +149,7 @@ pub struct AskQuestionInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct PostUpdateInput {
     pub session_id: Uuid,
+    /// Event or thread being addressed. For a batch with multiple findings, use one finding's unique `id`, never the batch event ID.
     pub reply_to: Option<Uuid>,
     pub message: String,
     pub idempotency_key: Option<Uuid>,
@@ -155,6 +158,7 @@ pub struct PostUpdateInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReportFailureInput {
     pub session_id: Uuid,
+    /// Event or thread being addressed. For a batch with multiple findings, use one finding's unique `id`, never the batch event ID.
     pub reply_to: Option<Uuid>,
     pub message: String,
     #[serde(default)]
@@ -165,6 +169,7 @@ pub struct ReportFailureInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ChangesReadyInput {
     pub session_id: Uuid,
+    /// Event or thread being addressed. For a batch with multiple findings, use one finding's unique `id`, never the batch event ID.
     pub reply_to: Option<Uuid>,
     /// Immutable Git commit OID containing the updated work. Omit for pending worktree changes.
     pub revision: Option<String>,
@@ -176,14 +181,6 @@ pub struct ChangesReadyInput {
     #[serde(default)]
     pub verification: Vec<String>,
     pub warning: Option<String>,
-    pub idempotency_key: Option<Uuid>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct ResolveThreadInput {
-    pub session_id: Uuid,
-    pub thread_id: Uuid,
-    pub summary: Option<String>,
     pub idempotency_key: Option<Uuid>,
 }
 
@@ -562,23 +559,6 @@ impl PeekerMcp {
         .await
     }
 
-    #[tool(
-        description = "Mark one anchored review thread as resolved after its requested work is complete."
-    )]
-    async fn resolve_thread(
-        &self,
-        Parameters(input): Parameters<ResolveThreadInput>,
-    ) -> Result<Json<AcceptedEventOutput>, String> {
-        self.write_agent_event(
-            input.session_id,
-            input.idempotency_key,
-            "agent.thread.resolved",
-            Some(input.thread_id),
-            json!({ "summary": input.summary }),
-        )
-        .await
-    }
-
     fn watch_session_exit(&self, session_id: Uuid, session: Arc<BrokerSession>) {
         let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
@@ -640,6 +620,10 @@ impl PeekerMcp {
     ) -> Result<Json<AcceptedEventOutput>, String> {
         let session = self.session(session_id).await?;
         let _writer = session.inbox_writer.lock().await;
+        if kind != "agent.acknowledged" {
+            let events = read_events_async(session.directory.clone()).await?;
+            validate_unambiguous_thread_reply(&events, reply_to)?;
+        }
         let event = AgentInboxEvent {
             protocol_version: PROTOCOL_VERSION,
             session_id,
@@ -763,6 +747,47 @@ async fn process_exited(session: &BrokerSession) -> Result<bool, String> {
         .map_err(|error| format!("could not inspect the Peeker process: {error}"))
 }
 
+fn validate_unambiguous_thread_reply(
+    events: &[LiveEvent],
+    reply_to: Option<Uuid>,
+) -> Result<(), String> {
+    let Some(mut target) = reply_to else {
+        return Ok(());
+    };
+    for _ in 0..=events.len() {
+        let Some(event) = events.iter().find(|event| event.event_id == target) else {
+            return Ok(());
+        };
+        if event.kind == "human.batch.sent" {
+            let finding_ids = event
+                .payload
+                .get("findings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|finding| finding.get("id").and_then(Value::as_str))
+                .filter_map(|id| Uuid::parse_str(id).ok())
+                .collect::<Vec<_>>();
+            if finding_ids.len() > 1 {
+                let ids = finding_ids
+                    .iter()
+                    .map(Uuid::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!(
+                    "reply_to {target} identifies a batch with multiple findings; send one thread-facing event per finding using its unique ID: {ids}"
+                ));
+            }
+            return Ok(());
+        }
+        let Some(parent) = event.reply_to else {
+            return Ok(());
+        };
+        target = parent;
+    }
+    Ok(())
+}
+
 fn validate_changed_paths(paths: &[String]) -> Result<(), String> {
     for path in paths {
         let path = Path::new(path);
@@ -879,6 +904,52 @@ mod tests {
     }
 
     #[test]
+    fn multi_finding_batch_requires_a_specific_thread_reply_target() {
+        let session_id = Uuid::now_v7();
+        let batch_id = Uuid::now_v7();
+        let first_finding = Uuid::now_v7();
+        let second_finding = Uuid::now_v7();
+        let acknowledgement_id = Uuid::now_v7();
+        let events = vec![
+            test_event(
+                session_id,
+                batch_id,
+                "human.batch.sent",
+                None,
+                json!({ "findings": [{ "id": first_finding }, { "id": second_finding }] }),
+            ),
+            test_event(
+                session_id,
+                acknowledgement_id,
+                "agent.acknowledged",
+                Some(batch_id),
+                json!({ "event_id": batch_id }),
+            ),
+        ];
+
+        assert!(validate_unambiguous_thread_reply(&events, Some(first_finding)).is_ok());
+        assert!(validate_unambiguous_thread_reply(&events, Some(second_finding)).is_ok());
+        assert!(validate_unambiguous_thread_reply(&events, Some(batch_id)).is_err());
+        assert!(validate_unambiguous_thread_reply(&events, Some(acknowledgement_id)).is_err());
+    }
+
+    #[test]
+    fn one_finding_batch_can_use_its_batch_event_as_the_reply_target() {
+        let session_id = Uuid::now_v7();
+        let batch_id = Uuid::now_v7();
+        let finding_id = Uuid::now_v7();
+        let events = vec![test_event(
+            session_id,
+            batch_id,
+            "human.batch.sent",
+            None,
+            json!({ "findings": [{ "id": finding_id }] }),
+        )];
+
+        assert!(validate_unambiguous_thread_reply(&events, Some(batch_id)).is_ok());
+    }
+
+    #[test]
     fn wait_duration_is_bounded_by_the_public_contract() {
         assert_eq!(DEFAULT_WAIT_MS, 30_000);
         assert_eq!(MAX_WAIT_MS, 300_000);
@@ -935,6 +1006,25 @@ mod tests {
             validate_changed_path_targets(repository.path(), &["deleted.rs".to_owned()]).is_ok()
         );
         assert!(validate_changed_path_targets(repository.path(), &["src".to_owned()]).is_err());
+    }
+
+    fn test_event(
+        session_id: Uuid,
+        event_id: Uuid,
+        kind: &str,
+        reply_to: Option<Uuid>,
+        payload: Value,
+    ) -> LiveEvent {
+        LiveEvent {
+            protocol_version: PROTOCOL_VERSION,
+            session_id,
+            seq: 1,
+            event_id,
+            created_at_ms: 0,
+            kind: kind.to_owned(),
+            reply_to,
+            payload,
+        }
     }
 
     fn git<const N: usize>(repository: &Path, arguments: [&str; N]) -> String {

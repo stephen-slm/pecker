@@ -9,22 +9,22 @@ author: Peeker
 
 Use Peeker when a user asks to inspect changes visually, review a Git range or GitButler branch, or collect structured feedback before continuing implementation.
 
-## Preferred: live MCP review
+## Default: live MCP review
 
-When Peeker is available as an MCP server, use its tools instead of launching a one-shot process:
+Always default to Peeker's live MCP workflow unless the user explicitly requests one-shot or non-MCP review. When Peeker is available as an MCP server, use its tools instead of launching a one-shot process:
 
 1. Call `start_review` with the repository and either an exact `gitbutler_branch` or an ordinary Git `base` plus optional `head`.
 2. Call `wait_for_events` with `after_seq: 0`. After each response, pass its `next_seq` as the next `after_seq`. Keep exactly one long poll active per session and honor cancellation.
 3. For every `human.message.sent`, `human.batch.sent`, `human.answer.sent`, or `human.thread.message.sent` event:
    - call `acknowledge` with its stable `event_id`;
-   - preserve the tracking ID: use the event's `event_id` for an immediate message and each batch finding's `id` for a batched thread; for thread replies, set `reply_to` to that ID so the conversation remains attached to the same code anchor;
+   - preserve the tracking ID: use the event's `event_id` for an immediate message. For a batch, acknowledge the batch event once, then handle every finding independently: call `post_plan` and all other thread-facing tools separately with `reply_to` set to that finding's unique `id`; never use a multi-finding batch event ID or another finding's ID as the reply target;
    - investigate the repository before asking discoverable questions;
    - call `post_plan` with ordered actions and all genuinely blocking or non-blocking questions;
    - use `ask_question` only for a focused follow-up that needs the reviewer;
    - report meaningful progress with `post_update`, direct answers or results with `post_message`, and actionable failures with `report_failure`;
-   - after changing code, always call `changes_ready` with every exact repository-relative file in `changed_paths` (include both old and new paths for moves or renames). Set `pending: true` for uncommitted work, or include the immutable commit OID in `revision` after committing, so Peeker refreshes those paths automatically;
-   - call `resolve_thread` with the tracking ID only when that thread's requested work is complete.
-4. Honor `human.thread.state.changed`: stop posting routine replies to closed threads, and resume if the reviewer reopens one.
+   - format thread-facing messages as GitHub Flavored Markdown when useful: use backticks for inline identifiers such as `abc`, fenced code blocks for snippets, and ordinary lists or tables for structured results; do not emit raw HTML;
+   - after changing code, always call `changes_ready` with every exact repository-relative file in `changed_paths` (include both old and new paths for moves or renames). Set `pending: true` for uncommitted work, or include the immutable commit OID in `revision` after committing, so Peeker refreshes those paths automatically.
+4. Thread state is reviewer-owned. Never close, reopen, minimize, resolve, or claim to resolve a thread. Honor `human.thread.state.changed`: stop posting routine replies to closed threads, and resume if the reviewer reopens one.
 5. Treat `session.finished` and `session.cancelled` as terminal. Read the final output path returned by `start_review` when the session finishes. A cancellation does not revoke feedback already delivered and acknowledged.
 6. Reuse an `idempotency_key` when retrying any agent event. Do not stream model tokens or send duplicate semantic updates.
 
@@ -32,7 +32,7 @@ Peeker's MCP tools never authorize or perform repository mutation. Make edits an
 
 ## Fallback: one-shot review
 
-Use this flow when the MCP server is unavailable.
+Use this flow only when the MCP server is unavailable or the user explicitly requests one-shot or non-MCP review.
 
 GitButler branch:
 

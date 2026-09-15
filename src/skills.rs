@@ -190,6 +190,7 @@ mod tests {
             let content = fs::read_to_string(installation.path.join("SKILL.md")).unwrap();
             assert!(content.contains("name: peeker"));
             assert!(content.contains(&format!("version: {}", env!("CARGO_PKG_VERSION"))));
+            assert!(content.contains("Always default to Peeker's live MCP workflow"));
             assert!(content.contains("include a direct, clearly labeled answer"));
         }
     }

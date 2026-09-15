@@ -913,8 +913,9 @@ Agent-to-human:
 - `agent.message.sent`: concise answer, investigation result, or implementation note.
 - `agent.progress.updated`: bounded status update for an active message or batch.
 - `agent.changes.ready`: optional repository revision, pending-work flag, explicit changed paths, verification summary, and optional warning.
-- `agent.thread.resolved`: closes one tracked code thread with an optional completion summary.
 - `agent.failed`: actionable failure tied to the triggering event.
+
+Thread state is exclusively reviewer-owned: only `human.thread.state.changed` may minimize, close, or reopen a thread. Agent progress and completion reports never transition thread state.
 
 Do not stream model tokens. Send complete semantic events so replay, accessibility, and failure recovery remain deterministic.
 
@@ -949,7 +950,7 @@ Live interaction preserves the immutable review base while making agent work imm
 
 Store active journals beneath the platform user-state directory with directory mode `0700` and file mode `0600`. Persist only event metadata and feedback by default; source snippets remain bounded inside anchors. The default final output currently lives in that private session directory, so completed sessions remain available to the MCP client for result retrieval. A future retention policy must preserve or relocate final outputs before pruning journals; incomplete-session recovery and attach are also future work.
 
-Maintain the current narrow Tauri capability set and content security policy. Validate repository paths, revisions, anchors, and all protocol frames in Rust. The webview cannot write stdin/stdout directly, execute commands, mutate Git, access arbitrary files, or connect to the network. Agent-provided Markdown is rendered as escaped text in v1.
+Maintain the current narrow Tauri capability set and content security policy. Validate repository paths, revisions, anchors, and all protocol frames in Rust. The webview cannot write stdin/stdout directly, execute commands, mutate Git, access arbitrary files, or connect to the network. Agent-provided text is rendered as sanitized GitHub Flavored Markdown; raw HTML is omitted and remote images are replaced with text labels.
 
 ### Delivery phases
 

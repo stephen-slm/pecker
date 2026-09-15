@@ -37,7 +37,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
 const theme = loadPreferences().theme
 document.documentElement.dataset.theme = theme
 const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
-if (themeColor) themeColor.content = theme === "nord" ? "#2e3440" : "#f7f8fa"
+if (themeColor) themeColor.content = theme === "dark" ? "#23282f" : "#f3f7fc"
 
 const root = document.getElementById("root")
 if (!root) throw new Error("Peeker could not find its root element.")

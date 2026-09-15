@@ -199,7 +199,6 @@ impl LiveSession {
                 | "agent.progress.updated"
                 | "agent.changes.ready"
                 | "agent.failed"
-                | "agent.thread.resolved"
         ) {
             return Err(LiveSessionError::InvalidAgentEvent(event.kind.clone()));
         }
@@ -466,6 +465,32 @@ mod tests {
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].payload["message"], "first");
         assert_eq!(events[2].payload["message"], "second");
+    }
+
+    #[test]
+    fn rejects_agent_attempts_to_resolve_reviewer_threads() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_id = Uuid::now_v7();
+        let session_path = directory.path().join("session");
+        let mut session =
+            LiveSession::create(session_path.clone(), session_id, &snapshot()).unwrap();
+        append_agent_event(
+            &session_path,
+            &AgentInboxEvent {
+                protocol_version: PROTOCOL_VERSION,
+                session_id,
+                event_id: Uuid::now_v7(),
+                kind: "agent.thread.resolved".to_owned(),
+                reply_to: Some(Uuid::now_v7()),
+                payload: json!({ "summary": "done" }),
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            session.events().unwrap_err(),
+            LiveSessionError::InvalidAgentEvent(kind) if kind == "agent.thread.resolved"
+        ));
     }
 
     #[test]

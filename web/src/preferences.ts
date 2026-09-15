@@ -1,4 +1,4 @@
-export type ThemePreference = "nord" | "light"
+export type ThemePreference = "dark" | "light"
 export type DiffViewPreference = "unified" | "split"
 
 export type Preferences = {
@@ -12,7 +12,7 @@ const SEEN_FILES_KEY = "peeker-seen-files"
 const LEGACY_THEME_KEY = "peeker-theme"
 
 const defaults: Preferences = {
-  theme: "nord",
+  theme: "dark",
   diffView: "unified",
   sidebarWidth: 280,
 }
@@ -20,10 +20,10 @@ const defaults: Preferences = {
 export function loadPreferences(): Preferences {
   try {
     const stored = localStorage.getItem(SETTINGS_KEY)
-    const value = stored ? JSON.parse(stored) as Partial<Preferences> : {}
+    const value = stored ? JSON.parse(stored) as { theme?: unknown; diffView?: unknown; sidebarWidth?: unknown } : {}
     const legacyTheme = localStorage.getItem(LEGACY_THEME_KEY)
     return {
-      theme: value.theme === "light" || value.theme === "nord" ? value.theme : legacyTheme === "light" ? "light" : defaults.theme,
+      theme: value.theme === "light" ? "light" : value.theme === "dark" || value.theme === "nord" ? "dark" : legacyTheme === "light" ? "light" : defaults.theme,
       diffView: value.diffView === "split" || value.diffView === "unified" ? value.diffView : defaults.diffView,
       sidebarWidth: typeof value.sidebarWidth === "number" && value.sidebarWidth >= 220 && value.sidebarWidth <= 600 ? value.sidebarWidth : defaults.sidebarWidth,
     }
