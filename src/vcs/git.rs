@@ -1,4 +1,5 @@
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,7 +8,9 @@ use std::time::Duration;
 
 use wait_timeout::ChildExt;
 
-use crate::diff::{parse_unified_patch, ChangeStatus, ChangedFile, FilePatch};
+use crate::diff::{
+    parse_unified_patch, ChangeStatus, ChangedFile, FilePatch, Hunk, PatchLine, PatchLineKind,
+};
 use crate::domain::{ObjectFormat, ObjectId, RepositorySnapshot, RevisionRange, VcsSnapshot};
 use crate::error::{PeekerError, Result};
 use crate::vcs::{CommitSummary, ReviewRequest, Snapshot, VcsBackend};
@@ -65,6 +68,154 @@ impl GitBackend {
         parse_changed_files(&output)
     }
 
+    pub fn changed_files_to_worktree(
+        &self,
+        repository: &Path,
+        base: &ObjectId,
+        paths: &[String],
+    ) -> Result<Vec<ChangedFile>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let arguments = vec![
+            OsString::from("--literal-pathspecs"),
+            OsString::from("diff"),
+            OsString::from("--name-status"),
+            OsString::from("-z"),
+            OsString::from("--find-renames=50%"),
+            OsString::from(base.as_str()),
+        ];
+        let mut files = parse_changed_files(&run_git(repository, arguments)?)?;
+        files.retain(|file| {
+            paths
+                .iter()
+                .any(|path| path == &file.path || file.previous_path.as_ref() == Some(path))
+        });
+
+        let untracked = run_git(
+            repository,
+            ["ls-files", "--others", "--exclude-standard", "-z"],
+        )?;
+        for path in untracked
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+        {
+            let path = parse_text(path, "untracked file path")?.to_owned();
+            if !paths.contains(&path) {
+                continue;
+            }
+            if !files.iter().any(|file| file.path == path) {
+                files.push(ChangedFile {
+                    path,
+                    previous_path: None,
+                    status: ChangeStatus::Added,
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    pub fn diff_file_to_worktree(
+        &self,
+        repository: &Path,
+        base: &ObjectId,
+        path: &Path,
+    ) -> Result<FilePatch> {
+        let arguments = vec![
+            OsString::from("--literal-pathspecs"),
+            OsString::from("diff"),
+            OsString::from("--no-ext-diff"),
+            OsString::from("--no-textconv"),
+            OsString::from("--no-color"),
+            OsString::from("--find-renames=50%"),
+            OsString::from("--unified=3"),
+            OsString::from(base.as_str()),
+            OsString::from("--"),
+            path.as_os_str().to_owned(),
+        ];
+        let output = run_git(repository, arguments)?;
+        if !output.is_empty() {
+            return parse_unified_patch(parse_text(&output, "worktree file patch")?);
+        }
+
+        let Some(full_path) = checked_worktree_file(repository, path)? else {
+            return Ok(FilePatch {
+                binary: false,
+                hunks: Vec::new(),
+            });
+        };
+        let bytes = fs::read(full_path).map_err(PeekerError::GitIo)?;
+        if bytes.contains(&0) {
+            return Ok(FilePatch {
+                binary: true,
+                hunks: Vec::new(),
+            });
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| PeekerError::InvalidUtf8 {
+            operation: "untracked file contents",
+        })?;
+        let lines = text.lines().map(str::to_owned).collect::<Vec<_>>();
+        let line_count =
+            u32::try_from(lines.len()).map_err(|_| PeekerError::MalformedGitOutput {
+                operation: "untracked file contents",
+                detail: "file has more than u32::MAX lines".to_owned(),
+            })?;
+        if line_count == 0 {
+            return Ok(FilePatch {
+                binary: false,
+                hunks: Vec::new(),
+            });
+        }
+        Ok(FilePatch {
+            binary: false,
+            hunks: vec![Hunk {
+                header: format!("@@ -0,0 +1,{line_count} @@"),
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: line_count,
+                lines: lines
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, content)| PatchLine {
+                        kind: PatchLineKind::Addition,
+                        old_line: None,
+                        new_line: u32::try_from(index + 1).ok(),
+                        content,
+                    })
+                    .collect(),
+            }],
+        })
+    }
+
+    pub fn worktree_blob_oid(&self, repository: &Path, path: &Path) -> Result<Option<ObjectId>> {
+        let Some(full_path) = checked_worktree_file(repository, path)? else {
+            return Ok(None);
+        };
+        let output = run_git(
+            repository,
+            [
+                OsStr::new("hash-object"),
+                OsStr::new("--"),
+                full_path.as_os_str(),
+            ],
+        )?;
+        parse_oid(parse_text(&output, "worktree blob resolution")?.trim()).map(Some)
+    }
+
+    pub fn worktree_file_lines(&self, repository: &Path, path: &Path) -> Result<Vec<String>> {
+        let full_path = checked_worktree_file(repository, path)?.ok_or_else(|| {
+            PeekerError::UnsafeWorktreePath {
+                path: path.to_path_buf(),
+            }
+        })?;
+        let bytes = fs::read(full_path).map_err(PeekerError::GitIo)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| PeekerError::InvalidUtf8 {
+            operation: "worktree file contents",
+        })?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
     pub fn first_parent(&self, repository: &Path, oid: &ObjectId) -> Result<Option<ObjectId>> {
         let output = run_git(
             repository,
@@ -91,6 +242,27 @@ impl GitBackend {
             });
         }
         fields.next().map(parse_oid).transpose()
+    }
+}
+
+fn checked_worktree_file(repository: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    let full_path = repository.join(path);
+    match fs::symlink_metadata(&full_path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            let repository = repository.canonicalize().map_err(PeekerError::GitIo)?;
+            let resolved = full_path.canonicalize().map_err(PeekerError::GitIo)?;
+            if !resolved.starts_with(&repository) {
+                return Err(PeekerError::UnsafeWorktreePath {
+                    path: path.to_path_buf(),
+                });
+            }
+            Ok(Some(resolved))
+        }
+        Ok(_) => Err(PeekerError::UnsafeWorktreePath {
+            path: path.to_path_buf(),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(PeekerError::GitIo(error)),
     }
 }
 
@@ -452,5 +624,135 @@ mod tests {
     fn rejects_truncated_changed_file_output() {
         let error = parse_changed_files(b"M\0").unwrap_err();
         assert!(error.to_string().contains("empty changed path"));
+    }
+
+    #[test]
+    fn reads_reported_tracked_and_untracked_worktree_changes() {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), ["init", "-b", "main"]);
+        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(
+            repository.path(),
+            ["config", "user.email", "peeker@example.test"],
+        );
+        fs::write(repository.path().join("tracked.txt"), "before\n").unwrap();
+        git(repository.path(), ["add", "tracked.txt"]);
+        git(repository.path(), ["commit", "-m", "base"]);
+        let base = ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"])).unwrap();
+
+        fs::write(repository.path().join("tracked.txt"), "after\n").unwrap();
+        fs::write(repository.path().join("new.txt"), "one\ntwo\n").unwrap();
+        let backend = GitBackend;
+        let paths = vec!["tracked.txt".to_owned(), "new.txt".to_owned()];
+        let files = backend
+            .changed_files_to_worktree(repository.path(), &base, &paths)
+            .unwrap();
+
+        assert!(files
+            .iter()
+            .any(|file| { file.path == "tracked.txt" && file.status == ChangeStatus::Modified }));
+        assert!(files
+            .iter()
+            .any(|file| file.path == "new.txt" && file.status == ChangeStatus::Added));
+
+        let patch = backend
+            .diff_file_to_worktree(repository.path(), &base, Path::new("new.txt"))
+            .unwrap();
+        assert_eq!(patch.hunks.len(), 1);
+        assert_eq!(patch.hunks[0].header, "@@ -0,0 +1,2 @@");
+        assert_eq!(patch.hunks[0].lines[1].content, "two");
+        assert_eq!(
+            backend
+                .worktree_file_lines(repository.path(), Path::new("tracked.txt"))
+                .unwrap(),
+            ["after"]
+        );
+        assert!(backend
+            .worktree_blob_oid(repository.path(), Path::new("tracked.txt"))
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn keeps_reported_moves_and_later_deletions_visible() {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), ["init", "-b", "main"]);
+        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(
+            repository.path(),
+            ["config", "user.email", "peeker@example.test"],
+        );
+        fs::write(repository.path().join("old.txt"), "one\ntwo\nthree\n").unwrap();
+        git(repository.path(), ["add", "old.txt"]);
+        git(repository.path(), ["commit", "-m", "base"]);
+        let base = ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"])).unwrap();
+        let paths = vec!["old.txt".to_owned(), "new.txt".to_owned()];
+
+        fs::rename(
+            repository.path().join("old.txt"),
+            repository.path().join("new.txt"),
+        )
+        .unwrap();
+        fs::write(repository.path().join("new.txt"), "one\nchanged\nthree\n").unwrap();
+        let renamed = GitBackend
+            .changed_files_to_worktree(repository.path(), &base, &paths)
+            .unwrap();
+        assert!(renamed
+            .iter()
+            .any(|file| file.path == "old.txt" && file.status == ChangeStatus::Deleted));
+        assert!(renamed
+            .iter()
+            .any(|file| file.path == "new.txt" && file.status == ChangeStatus::Added));
+
+        fs::remove_file(repository.path().join("new.txt")).unwrap();
+        let deleted = GitBackend
+            .changed_files_to_worktree(repository.path(), &base, &paths)
+            .unwrap();
+        assert!(deleted
+            .iter()
+            .any(|file| file.path == "old.txt" && file.status == ChangeStatus::Deleted));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_worktree_symlinks_instead_of_following_them() {
+        use std::os::unix::fs::symlink;
+
+        let repository = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), "private\n").unwrap();
+        symlink(outside.path(), repository.path().join("link.txt")).unwrap();
+
+        let error = GitBackend
+            .worktree_file_lines(repository.path(), Path::new("link.txt"))
+            .unwrap_err();
+        assert!(error.to_string().contains("not a regular repository file"));
+
+        let outside_directory = tempfile::tempdir().unwrap();
+        fs::write(outside_directory.path().join("nested.txt"), "private\n").unwrap();
+        symlink(
+            outside_directory.path(),
+            repository.path().join("linked-dir"),
+        )
+        .unwrap();
+        let error = GitBackend
+            .worktree_file_lines(repository.path(), Path::new("linked-dir/nested.txt"))
+            .unwrap_err();
+        assert!(error.to_string().contains("not a regular repository file"));
+    }
+
+    fn git<const N: usize>(repository: &Path, arguments: [&str; N]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 }

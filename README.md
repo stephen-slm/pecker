@@ -75,7 +75,7 @@ Configure an MCP client to launch the desktop executable with the `mcp` subcomma
 }
 ```
 
-The stdio server exposes `start_review`, `wait_for_events`, `acknowledge`, `post_plan`, `ask_question`, `post_message`, `post_update`, `report_failure`, and `changes_ready`. `start_review` opens a child Peeker window. The client long-polls reviewer events by sequence, acknowledges stable event IDs, and posts semantic replies rather than token streams. No HTTP server, WebSocket, callback, or repository-write tool is exposed.
+The stdio server exposes `start_review`, `wait_for_events`, `acknowledge`, `post_plan`, `ask_question`, `post_message`, `post_update`, `report_failure`, `changes_ready`, and `resolve_thread`. `start_review` opens a child Peeker window. The client long-polls reviewer events by sequence, acknowledges stable event IDs, and posts semantic replies rather than token streams. Anchored findings become tracked code threads that can be replied to, minimized, closed, reopened, or resolved. Calling `changes_ready` with explicit repository-relative paths refreshes committed or pending agent changes in the open review without exposing unrelated workspace edits. No HTTP server, WebSocket, callback, or repository-write tool is exposed.
 
 Each child window and broker exchange bounded, versioned events through a session directory under the platform user-state directory. Directories use mode `0700` and files use mode `0600` on Unix. Dispatched structured findings are retained in the final `ReviewResult` v1; cancelling does not revoke feedback already delivered to the agent. If MCP stdio disconnects, the broker reports the transport failure to the timeline and leaves the review window open so the reviewer can preserve or finish their work.
 
@@ -97,4 +97,4 @@ Run `peeker --help` for the complete list of supported agent names. The command 
 
 ## Next build step
 
-Add explicit loading of an `agent.changes_ready` revision as a new immutable snapshot generation, including anchor relocation and re-review in the same live session. See [`DESIGN.md` §16](DESIGN.md#16-live-interactive-agent-sessions).
+Move thread projection into the Rust session actor and add browser-level tests for inline/sidebar correlation, state transitions, and revision refreshes. See [`DESIGN.md` §16](DESIGN.md#16-live-interactive-agent-sessions).

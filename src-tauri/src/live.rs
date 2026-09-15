@@ -199,6 +199,7 @@ impl LiveSession {
                 | "agent.progress.updated"
                 | "agent.changes.ready"
                 | "agent.failed"
+                | "agent.thread.resolved"
         ) {
             return Err(LiveSessionError::InvalidAgentEvent(event.kind.clone()));
         }

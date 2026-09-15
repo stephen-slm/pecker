@@ -42,6 +42,9 @@ pub enum PeekerError {
         detail: String,
     },
 
+    #[error("worktree path {path} is not a regular repository file")]
+    UnsafeWorktreePath { path: PathBuf },
+
     #[error("unsupported Git object format: {0}")]
     UnsupportedObjectFormat(String),
 

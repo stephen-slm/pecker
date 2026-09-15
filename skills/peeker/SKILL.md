@@ -15,15 +15,18 @@ When Peeker is available as an MCP server, use its tools instead of launching a 
 
 1. Call `start_review` with the repository and either an exact `gitbutler_branch` or an ordinary Git `base` plus optional `head`.
 2. Call `wait_for_events` with `after_seq: 0`. After each response, pass its `next_seq` as the next `after_seq`. Keep exactly one long poll active per session and honor cancellation.
-3. For every `human.message.sent`, `human.batch.sent`, or `human.answer.sent` event:
+3. For every `human.message.sent`, `human.batch.sent`, `human.answer.sent`, or `human.thread.message.sent` event:
    - call `acknowledge` with its stable `event_id`;
+   - preserve the tracking ID: use the event's `event_id` for an immediate message and each batch finding's `id` for a batched thread; for thread replies, set `reply_to` to that ID so the conversation remains attached to the same code anchor;
    - investigate the repository before asking discoverable questions;
    - call `post_plan` with ordered actions and all genuinely blocking or non-blocking questions;
    - use `ask_question` only for a focused follow-up that needs the reviewer;
    - report meaningful progress with `post_update`, direct answers or results with `post_message`, and actionable failures with `report_failure`;
-   - use `changes_ready` only with an immutable revision after relevant verification passes.
-4. Treat `session.finished` and `session.cancelled` as terminal. Read the final output path returned by `start_review` when the session finishes. A cancellation does not revoke feedback already delivered and acknowledged.
-5. Reuse an `idempotency_key` when retrying any agent event. Do not stream model tokens or send duplicate semantic updates.
+   - after changing code, always call `changes_ready` with every exact repository-relative file in `changed_paths` (include both old and new paths for moves or renames). Set `pending: true` for uncommitted work, or include the immutable commit OID in `revision` after committing, so Peeker refreshes those paths automatically;
+   - call `resolve_thread` with the tracking ID only when that thread's requested work is complete.
+4. Honor `human.thread.state.changed`: stop posting routine replies to closed threads, and resume if the reviewer reopens one.
+5. Treat `session.finished` and `session.cancelled` as terminal. Read the final output path returned by `start_review` when the session finishes. A cancellation does not revoke feedback already delivered and acknowledged.
+6. Reuse an `idempotency_key` when retrying any agent event. Do not stream model tokens or send duplicate semantic updates.
 
 Peeker's MCP tools never authorize or perform repository mutation. Make edits and run verification through the coding agent's normal local tools, preserving the user's dirty worktree and existing permission rules.
 

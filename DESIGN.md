@@ -899,6 +899,8 @@ Human-to-agent:
 - `human.message.sent`: one-off text with an optional Rust-built anchor and requested outcome.
 - `human.batch.sent`: batch ID, optional summary, and one or more fully validated findings.
 - `human.answer.sent`: answer correlated to one agent question.
+- `human.thread.message.sent`: reviewer reply correlated to a stable anchored thread ID.
+- `human.thread.state.changed`: minimizes, closes, or reopens one tracked thread.
 - `snapshot.refresh.accepted`: reviewer accepted a specific proposed revision.
 - `session.finished`: terminal decision and final delivery summary.
 - `session.cancelled`: session ended without implying that earlier deliveries were revoked.
@@ -910,7 +912,8 @@ Agent-to-human:
 - `agent.question.asked`: one directly answerable question, correlated to a message or batch.
 - `agent.message.sent`: concise answer, investigation result, or implementation note.
 - `agent.progress.updated`: bounded status update for an active message or batch.
-- `agent.changes.ready`: repository revision, changed paths, verification summary, and optional warning.
+- `agent.changes.ready`: optional repository revision, pending-work flag, explicit changed paths, verification summary, and optional warning.
+- `agent.thread.resolved`: closes one tracked code thread with an optional completion summary.
 - `agent.failed`: actionable failure tied to the triggering event.
 
 Do not stream model tokens. Send complete semantic events so replay, accessibility, and failure recovery remain deterministic.
@@ -923,6 +926,7 @@ Session: active → finishing → finished
                   └──────────→ incomplete
 
 Draft finding: draft → staged → dispatched → acknowledged
+Thread:        open ↔ minimized → closed ↔ open
 Message:       pending-durable → dispatched → acknowledged → answered
 Batch:         staged → dispatched → acknowledged → acting → changes-ready
 ```
@@ -931,17 +935,15 @@ Before the UI reports an item as sent, Rust appends and `fsync`s it to the journ
 
 Tauri commands rebuild anchors and structured findings in Rust rather than trusting webview objects. Agent inbox writes are serialized, incomplete NDJSON tails are recovered before the next append, frames are capped at 1 MiB, and each poll returns at most 50 events. Completed broker entries are retained for five minutes for terminal replay unless the terminal event is delivered earlier. Session revision conflict handling, transcript retention limits, and attach-after-disconnect remain resilience work.
 
-### Updated snapshots after agent changes
+### Updated code after agent changes
 
-Live interaction must preserve Peeker's immutable-review guarantee:
+Live interaction preserves the immutable review base while making agent work immediately reviewable:
 
-- The active diff always points to one immutable `snapshot_id` and exact object IDs.
-- `agent.changes.ready` is a proposal, not permission to replace the current snapshot.
-- Rust resolves the proposed ref again and verifies it belongs to the same repository and intended branch or GitButler stack.
-- The UI shows old and proposed OIDs and requires **Load Updated Snapshot**.
-- Loading creates a new snapshot generation in the same session; it does not mutate the prior generation.
-- Findings retain their original object IDs. Context fingerprints and GitButler change IDs relocate them onto the new generation when possible; ambiguous anchors remain attached to the original diff and are visibly marked.
-- Seen-file keys already include blob OIDs, so changed files naturally reopen after refresh.
+- The original snapshot identity, merge base, commit list, and committed per-commit scopes remain immutable.
+- `agent.changes.ready` must name every changed repository-relative path. It may identify an immutable revision or set `pending: true` for uncommitted work.
+- In the aggregate scope only, Rust overlays the reported paths from the current worktree when `pending` is true, or reads them directly from the validated immutable revision after a commit. Unrelated worktree paths are ignored and per-commit views remain immutable.
+- Each accepted event advances the UI refresh generation, reloads the changed-file list and patches, and marks the aggregate diff as **Live Workspace** or with the short agent revision.
+- Updated anchors record either the current worktree blob OID or the reported revision OID and retain their stable thread ID. Exact hunk headers place threads first; overlapping line ranges keep them beside a shifted hunk when code moves.
 
 ### Persistence and security
 
@@ -967,6 +969,6 @@ Phase 3 is the first agent-usable live release. Phase 4 completes the intended r
 - Agent questions can be answered in place and retain correlation through replay.
 - Duplicate delivery never causes duplicate agent work.
 - A disconnected agent does not lose review work and can replay from the last acknowledged sequence.
-- Agent edits never silently replace the immutable diff currently being reviewed.
+- Agent edits refresh only explicitly reported paths in the aggregate live-workspace view; unrelated worktree changes and immutable per-commit diffs are untouched.
 - Finishing still emits a valid `ReviewResult` v1 and preserves existing exit-code behavior.
 - The process performs no repository mutation and exposes no network listener.

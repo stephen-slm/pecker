@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use directories::ProjectDirs;
+use peeker::domain::ObjectId;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{ServerCapabilities, ServerInfo};
 use rmcp::{tool, tool_handler, tool_router, Json, ServiceExt};
@@ -31,6 +32,7 @@ pub struct PeekerMcp {
 
 struct BrokerSession {
     directory: PathBuf,
+    repository: PathBuf,
     child: Mutex<Child>,
     inbox_writer: Mutex<()>,
 }
@@ -164,13 +166,24 @@ pub struct ReportFailureInput {
 pub struct ChangesReadyInput {
     pub session_id: Uuid,
     pub reply_to: Option<Uuid>,
-    /// Immutable Git revision containing the updated work.
-    pub revision: String,
+    /// Immutable Git commit OID containing the updated work. Omit for pending worktree changes.
+    pub revision: Option<String>,
+    /// True when the reported paths include pending, uncommitted worktree changes.
+    #[serde(default)]
+    pub pending: bool,
     #[serde(default)]
     pub changed_paths: Vec<String>,
     #[serde(default)]
     pub verification: Vec<String>,
     pub warning: Option<String>,
+    pub idempotency_key: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResolveThreadInput {
+    pub session_id: Uuid,
+    pub thread_id: Uuid,
+    pub summary: Option<String>,
     pub idempotency_key: Option<Uuid>,
 }
 
@@ -206,6 +219,35 @@ impl PeekerMcp {
         if input.gitbutler_branch.is_none() && input.base.is_none() {
             return Err("base is required for an ordinary Git review".to_owned());
         }
+        let requested_repository =
+            PathBuf::from(&input.repository)
+                .canonicalize()
+                .map_err(|error| {
+                    format!("could not access repository {}: {error}", input.repository)
+                })?;
+        let repository_output = Command::new("git")
+            .arg("-C")
+            .arg(&requested_repository)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .await
+            .map_err(|error| {
+                format!("could not inspect repository {}: {error}", input.repository)
+            })?;
+        if !repository_output.status.success() {
+            return Err(format!(
+                "could not resolve repository {}: {}",
+                input.repository,
+                String::from_utf8_lossy(&repository_output.stderr).trim()
+            ));
+        }
+        let repository = PathBuf::from(
+            String::from_utf8(repository_output.stdout)
+                .map_err(|_| "repository path was not valid UTF-8".to_owned())?
+                .trim(),
+        )
+        .canonicalize()
+        .map_err(|error| format!("could not resolve repository {}: {error}", input.repository))?;
         let session_id = Uuid::now_v7();
         let directory = session_directory(session_id)?;
         create_private_directory(&directory)?;
@@ -221,7 +263,7 @@ impl PeekerMcp {
             .map_err(|error| format!("could not locate the peeker executable: {error}"))?;
         let mut command = Command::new(executable);
         command
-            .arg(&input.repository)
+            .arg(&repository)
             .arg("--head")
             .arg(input.head.as_deref().unwrap_or("HEAD"))
             .arg("--output")
@@ -247,6 +289,7 @@ impl PeekerMcp {
         let first_event_seq = started.first().map_or(0, |event| event.seq);
         let session = Arc::new(BrokerSession {
             directory,
+            repository,
             child: Mutex::new(child),
             inbox_writer: Mutex::new(()),
         });
@@ -478,14 +521,30 @@ impl PeekerMcp {
     }
 
     #[tool(
-        description = "Tell Peeker that an immutable updated revision is ready for reviewer follow-up."
+        description = "Report committed or pending code changes. Peeker automatically refreshes the reported paths in the open review."
     )]
     async fn changes_ready(
         &self,
         Parameters(input): Parameters<ChangesReadyInput>,
     ) -> Result<Json<AcceptedEventOutput>, String> {
-        if input.revision.trim().is_empty() {
-            return Err("revision must not be blank".to_owned());
+        let revision = input
+            .revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|revision| !revision.is_empty());
+        if revision.is_none() && !input.pending {
+            return Err("provide an immutable revision or set pending to true".to_owned());
+        }
+        if input.changed_paths.is_empty() {
+            return Err("changes_ready must include at least one changed path".to_owned());
+        }
+        validate_changed_paths(&input.changed_paths)?;
+        let session = self.session(input.session_id).await?;
+        if input.pending {
+            validate_changed_path_targets(&session.repository, &input.changed_paths)?;
+        }
+        if let Some(revision) = revision {
+            validate_immutable_revision(&session.repository, revision).await?;
         }
         self.write_agent_event(
             input.session_id,
@@ -493,11 +552,29 @@ impl PeekerMcp {
             "agent.changes.ready",
             input.reply_to,
             json!({
-                "revision": input.revision.trim(),
+                "revision": revision,
+                "pending": input.pending,
                 "changed_paths": input.changed_paths,
                 "verification": input.verification,
                 "warning": input.warning,
             }),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Mark one anchored review thread as resolved after its requested work is complete."
+    )]
+    async fn resolve_thread(
+        &self,
+        Parameters(input): Parameters<ResolveThreadInput>,
+    ) -> Result<Json<AcceptedEventOutput>, String> {
+        self.write_agent_event(
+            input.session_id,
+            input.idempotency_key,
+            "agent.thread.resolved",
+            Some(input.thread_id),
+            json!({ "summary": input.summary }),
         )
         .await
     }
@@ -686,6 +763,85 @@ async fn process_exited(session: &BrokerSession) -> Result<bool, String> {
         .map_err(|error| format!("could not inspect the Peeker process: {error}"))
 }
 
+fn validate_changed_paths(paths: &[String]) -> Result<(), String> {
+    for path in paths {
+        let path = Path::new(path);
+        let normalized = path.components().collect::<PathBuf>();
+        if path.as_os_str().is_empty()
+            || normalized.as_os_str() != path.as_os_str()
+            || path.is_absolute()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(format!(
+                "changed path {} must be repository-relative",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_immutable_revision(repository: &Path, revision: &str) -> Result<(), String> {
+    let revision = ObjectId::parse(revision).map_err(|error| error.to_string())?;
+    let expression = format!("{}^{{commit}}", revision.as_str());
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(["cat-file", "-e", &expression])
+        .output()
+        .await
+        .map_err(|error| format!("could not verify revision {revision}: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "revision {revision} is not a commit in this repository: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn validate_changed_path_targets(repository: &Path, paths: &[String]) -> Result<(), String> {
+    let repository = repository
+        .canonicalize()
+        .map_err(|error| format!("could not resolve repository root: {error}"))?;
+    for path in paths {
+        let path = Path::new(path);
+        match std::fs::symlink_metadata(repository.join(path)) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                let resolved = repository.join(path).canonicalize().map_err(|error| {
+                    format!("could not resolve changed path {}: {error}", path.display())
+                })?;
+                if !resolved.starts_with(&repository) {
+                    return Err(format!(
+                        "changed path {} must stay inside the repository",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "changed path {} must identify one regular file",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect changed path {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn plan_question_id(plan_event_id: Uuid, index: usize) -> Uuid {
     Uuid::new_v5(&plan_event_id, &index.to_be_bytes())
 }
@@ -727,5 +883,72 @@ mod tests {
         assert_eq!(DEFAULT_WAIT_MS, 30_000);
         assert_eq!(MAX_WAIT_MS, 300_000);
         assert_eq!(MAX_EVENTS_PER_POLL, 50);
+    }
+
+    #[test]
+    fn changed_paths_must_stay_inside_the_repository() {
+        assert!(validate_changed_paths(&["src/main.rs".to_owned()]).is_ok());
+        assert!(validate_changed_paths(&["../outside.rs".to_owned()]).is_err());
+        assert!(validate_changed_paths(&["/tmp/outside.rs".to_owned()]).is_err());
+        assert!(validate_changed_paths(&[String::new()]).is_err());
+        assert!(validate_changed_paths(&["./src/main.rs".to_owned()]).is_err());
+        assert!(validate_changed_paths(&["src//main.rs".to_owned()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn immutable_revision_must_be_a_commit_in_the_repository() {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), ["init", "-b", "main"]);
+        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(
+            repository.path(),
+            ["config", "user.email", "peeker@example.test"],
+        );
+        std::fs::write(repository.path().join("demo.txt"), "demo\n").unwrap();
+        git(repository.path(), ["add", "demo.txt"]);
+        git(repository.path(), ["commit", "-m", "base"]);
+        let revision = git(repository.path(), ["rev-parse", "HEAD"]);
+
+        assert!(validate_immutable_revision(repository.path(), &revision)
+            .await
+            .is_ok());
+        assert!(
+            validate_immutable_revision(repository.path(), &"0".repeat(40))
+                .await
+                .is_err()
+        );
+        assert!(validate_immutable_revision(repository.path(), "main")
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn changed_paths_must_identify_files_not_directories() {
+        let repository = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repository.path().join("src")).unwrap();
+        std::fs::write(repository.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        assert!(
+            validate_changed_path_targets(repository.path(), &["src/main.rs".to_owned()]).is_ok()
+        );
+        assert!(
+            validate_changed_path_targets(repository.path(), &["deleted.rs".to_owned()]).is_ok()
+        );
+        assert!(validate_changed_path_targets(repository.path(), &["src".to_owned()]).is_err());
+    }
+
+    fn git<const N: usize>(repository: &Path, arguments: [&str; N]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
     }
 }

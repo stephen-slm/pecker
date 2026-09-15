@@ -20,9 +20,9 @@ import "prismjs/components/prism-typescript"
 import "prismjs/components/prism-tsx"
 import "prismjs/components/prism-yaml"
 import {
-  AlertTriangle, Check, CheckCircle2, ChevronRight, ChevronsDown, ChevronsUp,
+  AlertTriangle, Check, CheckCircle2, ChevronRight, ChevronsDown, ChevronsUp, CircleCheck,
   FileCode2, FileDiff, Folder, GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
-  Moon, RefreshCw, Send, Sun, Trash2, X, XCircle,
+  Minus, Moon, RefreshCw, RotateCcw, Send, Sun, Trash2, X, XCircle,
 } from "lucide-react"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -53,8 +53,12 @@ type Intent = (typeof INTENTS)[number]
 type Category = (typeof CATEGORIES)[number]
 type FileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "type_changed" | "unmerged" | "unknown"
 type DiffLineKind = "context" | "addition" | "deletion" | "no_newline_marker"
-type Anchor = { path: string; side: "old" | "new"; start_line: number; end_line: number; hunk_header: string; commit_oid: string | null }
+type Anchor = { path: string; side: "old" | "new"; start_line: number; end_line: number; hunk_header: string; commit_oid: string | null; updated_revision?: string | null; workspace?: boolean }
 type Finding = { key: string; intent: Intent; category: Category; title: string; observation: string; requested_change: string; anchor: Anchor | null }
+type ThreadState = "open" | "minimized" | "closed"
+type ThreadDelivery = "staged" | "sent" | "acknowledged" | "changes_ready" | "failed"
+type ThreadMessage = { id: string; author: "reviewer" | "agent"; text: string; seq: number }
+type ReviewThread = { id: string; anchor: Anchor | null; title: string; intent: Intent | null; category: Category | null; state: ThreadState; delivery: ThreadDelivery; messages: ThreadMessage[]; staged: boolean }
 type FindingDraft = Pick<Finding, "intent" | "category"> & { feedback: string }
 type DiffData = { file: ChangedFile; patch: DiffPatch; commitColorIndexes?: (number | null)[][] }
 type DiffGroup = { commit: Commit | null; colorIndex: number; diffs: DiffData[] }
@@ -128,6 +132,96 @@ const attributeAggregateDiffs = (aggregate: DiffData[], commitGroups: DiffGroup[
   })
 }
 
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+function pathValue(value: unknown) {
+  if (typeof value === "string") return value
+  const record = recordValue(value)
+  return typeof record?.display === "string" ? record.display : null
+}
+
+function eventAnchor(value: unknown): Anchor | null {
+  const anchor = recordValue(value)
+  if (!anchor) return null
+  if (typeof anchor.path === "string" && (anchor.side === "old" || anchor.side === "new") && typeof anchor.start_line === "number" && typeof anchor.end_line === "number" && typeof anchor.hunk_header === "string") {
+    return { path: anchor.path, side: anchor.side, start_line: anchor.start_line, end_line: anchor.end_line, hunk_header: anchor.hunk_header, commit_oid: typeof anchor.commit_oid === "string" ? anchor.commit_oid : null, updated_revision: typeof anchor.updated_revision === "string" ? anchor.updated_revision : null, workspace: Boolean(anchor.workspace) }
+  }
+  const file = recordValue(anchor.file)
+  const path = pathValue(file?.new_path) ?? pathValue(file?.old_path)
+  if (!path || (anchor.side !== "old" && anchor.side !== "new") || typeof anchor.start_line !== "number" || typeof anchor.end_line !== "number" || typeof anchor.hunk_header !== "string") return null
+  return { path, side: anchor.side, start_line: anchor.start_line, end_line: anchor.end_line, hunk_header: anchor.hunk_header, commit_oid: typeof anchor.origin_commit_oid === "string" ? anchor.origin_commit_oid : null }
+}
+
+function threadEventText(event: LiveEvent) {
+  if (event.type === "agent.acknowledged") return "Acknowledged"
+  if (event.type === "agent.plan.proposed") {
+    const actions = Array.isArray(event.payload.actions) ? event.payload.actions.map((action, index) => `${index + 1}. ${String(action)}`) : []
+    return actions.length ? `Action plan\n${actions.join("\n")}` : "Action plan proposed"
+  }
+  if (event.type === "agent.changes.ready") {
+    const revision = typeof event.payload.revision === "string" ? ` at ${event.payload.revision.slice(0, 12)}` : " with pending worktree changes"
+    return `Changes ready${revision}`
+  }
+  if (event.type === "agent.thread.resolved") return typeof event.payload.summary === "string" && event.payload.summary.trim() ? event.payload.summary : "Marked resolved"
+  for (const key of ["message", "question", "answer", "feedback"]) if (typeof event.payload[key] === "string") return event.payload[key] as string
+  return null
+}
+
+function buildReviewThreads(findings: Finding[], events: LiveEvent[]) {
+  const threads = new Map<string, ReviewThread>()
+  const eventThreads = new Map<string, string[]>()
+  const batchThreads = new Map<string, string[]>()
+  for (const finding of findings) threads.set(finding.key, { id: finding.key, anchor: finding.anchor, title: finding.title, intent: finding.intent, category: finding.category, state: "open", delivery: "staged", messages: [{ id: `${finding.key}:draft`, author: "reviewer", text: finding.observation, seq: Number.MAX_SAFE_INTEGER }], staged: true })
+
+  for (const event of events) {
+    if (event.type === "human.message.sent") {
+      const feedback = typeof event.payload.feedback === "string" ? event.payload.feedback : "Review feedback"
+      threads.set(event.event_id, { id: event.event_id, anchor: eventAnchor(event.payload.display_anchor) ?? eventAnchor(event.payload.anchor), title: deriveTitle(feedback), intent: null, category: null, state: "open", delivery: "sent", messages: [{ id: event.event_id, author: "reviewer", text: feedback, seq: event.seq }], staged: false })
+      eventThreads.set(event.event_id, [event.event_id])
+    }
+    if (event.type === "human.batch.sent" && Array.isArray(event.payload.findings)) {
+      const ids: string[] = []
+      for (const item of event.payload.findings) {
+        const finding = recordValue(item)
+        if (!finding || typeof finding.id !== "string") continue
+        const text = typeof finding.observation === "string" ? finding.observation : "Review finding"
+        threads.set(finding.id, { id: finding.id, anchor: eventAnchor(finding.anchor), title: typeof finding.title === "string" ? finding.title : deriveTitle(text), intent: typeof finding.intent === "string" ? finding.intent as Intent : null, category: typeof finding.category === "string" ? finding.category as Category : null, state: "open", delivery: "sent", messages: [{ id: `${event.event_id}:${finding.id}`, author: "reviewer", text, seq: event.seq }], staged: false })
+        eventThreads.set(finding.id, [finding.id])
+        ids.push(finding.id)
+      }
+      batchThreads.set(event.event_id, ids)
+    }
+  }
+
+  for (const event of events) {
+    const parentThreads = event.reply_to ? batchThreads.get(event.reply_to) ?? eventThreads.get(event.reply_to) ?? (threads.has(event.reply_to) ? [event.reply_to] : []) : []
+    if (parentThreads.length > 0) {
+      eventThreads.set(event.event_id, parentThreads)
+      if (event.type === "agent.plan.proposed" && Array.isArray(event.payload.questions)) for (const item of event.payload.questions) {
+        const question = recordValue(item)
+        if (typeof question?.question_id === "string") eventThreads.set(question.question_id, parentThreads)
+      }
+    }
+    for (const parentThread of parentThreads) {
+      const thread = threads.get(parentThread)
+      if (!thread) continue
+      if (event.type === "human.thread.state.changed") {
+        if (event.payload.state === "open" || event.payload.state === "minimized" || event.payload.state === "closed") thread.state = event.payload.state
+        continue
+      }
+      if (event.type === "agent.thread.resolved") thread.state = "closed"
+      if (event.type === "agent.acknowledged") thread.delivery = "acknowledged"
+      if (event.type === "agent.changes.ready") thread.delivery = "changes_ready"
+      if (event.type === "agent.failed") thread.delivery = "failed"
+      const text = threadEventText(event)
+      if (text && event.type !== "human.message.sent" && event.type !== "human.batch.sent") thread.messages.push({ id: `${event.event_id}:${parentThread}`, author: event.type.startsWith("agent.") ? "agent" : "reviewer", text, seq: event.seq })
+    }
+  }
+  return [...threads.values()].sort((left, right) => Math.min(...left.messages.map((message) => message.seq)) - Math.min(...right.messages.map((message) => message.seq)))
+}
+
 function App() {
   const [theme, setTheme] = useState<Theme>(() => document.documentElement.dataset.theme === "light" ? "light" : "nord")
   const [session, setSession] = useState<SessionState>({ status: "loading" })
@@ -146,10 +240,15 @@ function App() {
   const [summary, setSummary] = useState("")
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([])
   const [liveError, setLiveError] = useState<string | null>(null)
-  const [liveSending, setLiveSending] = useState<"message" | "batch" | null>(null)
+  const [liveSending, setLiveSending] = useState<"message" | "batch" | "thread" | "state" | null>(null)
   const [submitting, setSubmitting] = useState<"submit" | "cancel" | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [terminal, setTerminal] = useState<TerminalState>(null)
+  const threads = useMemo(() => buildReviewThreads(findings, liveEvents), [findings, liveEvents])
+  const latestChange = useMemo(() => liveEvents.filter((event) => event.type === "agent.changes.ready").at(-1) ?? null, [liveEvents])
+  const workspacePaths = useMemo(() => latestChange && Array.isArray(latestChange.payload.changed_paths) ? [...new Set(latestChange.payload.changed_paths.filter((path): path is string => typeof path === "string"))] : [], [latestChange])
+  const updatedRevision = latestChange && latestChange.payload.pending !== true && typeof latestChange.payload.revision === "string" ? latestChange.payload.revision : null
+  const workspaceRevision = latestChange?.event_id ?? ""
 
   useEffect(() => {
     let active = true
@@ -182,12 +281,12 @@ function App() {
     if (session.status !== "ready") return
     let active = true
     setFiles({ status: "loading" }); setSelectedPath(null); setDiffs({ status: "idle" }); setLineSelection(null)
-    invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: scopeOid } }).then(({ files: next }) => {
+    invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: scopeOid, updated_revision: scopeOid ? null : updatedRevision, workspace_paths: scopeOid ? [] : workspacePaths } }).then(({ files: next }) => {
       if (!active) return
       setFiles({ status: "ready", data: next }); setSelectedPath(next[0]?.path ?? null)
     }).catch((error) => { if (active) setFiles({ status: "error", message: errorMessage(error, "Unable to load changed files.") }) })
     return () => { active = false }
-  }, [session, scopeOid, filesAttempt])
+  }, [session, scopeOid, filesAttempt, workspaceRevision])
 
   useEffect(() => {
     setLineSelection(null)
@@ -198,13 +297,13 @@ function App() {
     const loadDiffs = async () => {
       const selectedCommit = scopeOid ? session.snapshot.commits.find((commit) => commit.oid === scopeOid) ?? null : null
       if (selectedCommit) {
-        const results = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: selectedCommit.oid } })))
+        const results = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: selectedCommit.oid, updated_revision: null, workspace_paths: [] } })))
         return [{ commit: selectedCommit, colorIndex: session.snapshot.commits.indexOf(selectedCommit) % 3, diffs: results }]
       }
-      const aggregate = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: null } })))
+      const aggregate = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: null, updated_revision: updatedRevision, workspace_paths: workspacePaths } })))
       if (session.snapshot.commits.length === 0) return [{ commit: null, colorIndex: 0, diffs: aggregate }]
       const commitGroups = await Promise.all(session.snapshot.commits.map(async (commit, colorIndex) => {
-        const { files: commitFiles } = await invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: commit.oid } })
+        const { files: commitFiles } = await invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: commit.oid, updated_revision: null, workspace_paths: [] } })
         const results = await Promise.all(commitFiles.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: commit.oid } })))
         return { commit, colorIndex: colorIndex % 3, diffs: results }
       }))
@@ -213,7 +312,7 @@ function App() {
     loadDiffs().then((groups) => { if (active) setDiffs({ status: "ready", data: groups }) })
       .catch((error) => { if (active) setDiffs({ status: "error", message: errorMessage(error, "Unable to load changed-file diffs.") }) })
     return () => { active = false }
-  }, [files, session, scopeOid, diffAttempt])
+  }, [files, session, scopeOid, diffAttempt, workspaceRevision])
 
   function switchTheme() {
     const next: Theme = theme === "nord" ? "light" : "nord"
@@ -273,6 +372,28 @@ function App() {
     } finally { setLiveSending(null) }
   }
 
+  async function sendThreadMessage(threadId: string, message: string) {
+    if (session.status !== "ready" || !session.liveSessionId || liveSending !== null) return false
+    setLiveError(null); setLiveSending("thread")
+    try {
+      const event = await invoke<LiveEvent>("send_live_thread_message", { request: { thread_id: threadId, message } })
+      setLiveEvents((events) => mergeLiveEvents(events, [event]))
+      return true
+    } catch (error) {
+      setLiveError(errorMessage(error, "Unable to send the thread reply.")); return false
+    } finally { setLiveSending(null) }
+  }
+
+  async function changeThreadState(threadId: string, state: ThreadState) {
+    if (session.status !== "ready" || !session.liveSessionId || liveSending !== null) return
+    setLiveError(null); setLiveSending("state")
+    try {
+      const event = await invoke<LiveEvent>("set_thread_state", { request: { thread_id: threadId, state } })
+      setLiveEvents((events) => mergeLiveEvents(events, [event]))
+    } catch (error) { setLiveError(errorMessage(error, "Unable to update the thread.")) }
+    finally { setLiveSending(null) }
+  }
+
   async function sendBatch() {
     if (session.status !== "ready" || !session.liveSessionId || findings.length === 0 || liveSending !== null) return
     setLiveError(null); setLiveSending("batch")
@@ -280,7 +401,7 @@ function App() {
     const sentByKey = new Map(sentFindings.map((finding) => [finding.key, finding]))
     const sentSummary = summary
     try {
-      const event = await invoke<LiveEvent>("send_feedback_batch", { request: { summary: sentSummary.trim() || null, findings: sentFindings.map(({ key: _key, ...item }) => item) } })
+      const event = await invoke<LiveEvent>("send_feedback_batch", { request: { summary: sentSummary.trim() || null, findings: sentFindings.map(({ key, ...item }) => ({ ...item, thread_id: key })) } })
       setLiveEvents((events) => events.some((item) => item.event_id === event.event_id) ? events : [...events, event])
       setFindings((current) => current.filter((finding) => {
         const sent = sentByKey.get(finding.key)
@@ -298,7 +419,7 @@ function App() {
     }
     setSubmitting("submit")
     try {
-      await invoke("finalize_review", { request: { summary: summary.trim() || null, findings: findings.map(({ key: _key, ...item }) => item) } })
+      await invoke("finalize_review", { request: { summary: summary.trim() || null, findings: findings.map(({ key, ...item }) => ({ ...item, thread_id: key })) } })
       setTerminal("submitted")
     } catch (error) { setActionError(errorMessage(error, "Unable to submit feedback. Try again.")) } finally { setSubmitting(null) }
   }
@@ -320,9 +441,9 @@ function App() {
     <Header theme={theme} onTheme={switchTheme} snapshot={snapshot} />
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
       <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
-        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
-        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onSendNow={liveSessionId ? sendLiveMessage : null} liveSending={liveSending === "message"} onRetry={() => setDiffAttempt((n) => n + 1)} />
-        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} liveSessionId={liveSessionId} liveEvents={liveEvents} liveError={liveError} onSendNow={sendLiveMessage} liveSending={liveSending === "message"} />
+        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} threads={threads} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
+        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onSendNow={liveSessionId ? sendLiveMessage : null} threads={threads} workspacePaths={workspacePaths} updatedRevision={updatedRevision} updateGeneration={workspaceRevision} onThreadMessage={sendThreadMessage} onThreadState={changeThreadState} liveSending={liveSending !== null} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} liveSessionId={liveSessionId} liveEvents={liveEvents} threads={threads} liveError={liveError} onSendNow={sendLiveMessage} onThreadMessage={sendThreadMessage} onThreadState={changeThreadState} liveSending={liveSending !== null} />
       </main>}
     <footer className="statusbar">
       {(actionError || liveError) && <span className="status-error" role="alert">{actionError || liveError}</span>}
@@ -355,8 +476,8 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
   </header>
 }
 
-function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onFileChange, onRetryFiles, findings, isFileSeen, width, onWidthChange, onWidthCommit }: {
-  snapshot: Snapshot | null; scopeOid: string | null; onScopeChange: (oid: string | null) => void; files: LoadState<ChangedFile[]>; selectedPath: string | null; onFileChange: (path: string) => void; onRetryFiles: () => void; findings: Finding[]; isFileSeen: (file: ChangedFile) => boolean; width: number; onWidthChange: (width: number) => void; onWidthCommit: (width: number) => void
+function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onFileChange, onRetryFiles, threads, isFileSeen, width, onWidthChange, onWidthCommit }: {
+  snapshot: Snapshot | null; scopeOid: string | null; onScopeChange: (oid: string | null) => void; files: LoadState<ChangedFile[]>; selectedPath: string | null; onFileChange: (path: string) => void; onRetryFiles: () => void; threads: ReviewThread[]; isFileSeen: (file: ChangedFile) => boolean; width: number; onWidthChange: (width: number) => void; onWidthCommit: (width: number) => void
 }) {
   const scopes = [{ oid: null, subject: "All Commits" }, ...(snapshot?.commits ?? []).map((commit) => ({ oid: commit.oid, subject: commit.subject }))]
   return <aside className="sidebar" aria-label="Review scope and changed files">
@@ -368,7 +489,7 @@ function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onF
       {snapshot ? scopes.map((scope, index) => <div className="commit-group" key={scope.oid ?? "all"}>
         <Button type="button" variant="ghost" className={`commit-row ${scopeOid === scope.oid ? "active" : ""}`} onClick={() => onScopeChange(scope.oid)} aria-pressed={scopeOid === scope.oid}>
           {scope.oid ? <GitCommitHorizontal className={`icon commit-${((index - 1) % 3) + 1}`} /> : <GitBranch className="icon" />}<span className={`commit-content ${scope.oid ? `commit-${((index - 1) % 3) + 1}` : ""}`}><span className="commit-title">{scope.subject}</span><span className="commit-meta">{scope.oid && <span className="commit-swatch" />}{scope.oid ? <><span className="mono">{shortOid(scope.oid)}</span><span>{snapshot.commits.find((c) => c.oid === scope.oid)?.author_name}</span></> : <span className="mono">{snapshot.range.head_ref}</span>}</span></span>
-          <span className="comment-count">{findings.filter((f) => f.anchor?.commit_oid === scope.oid).length}</span>
+          <span className="comment-count">{threads.filter((thread) => thread.anchor?.commit_oid === scope.oid).length}</span>
         </Button>
       </div>) : <ListSkeleton rows={4} />}
       <div className="panel-heading files-heading"><span>Changed Files</span>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}</div>
@@ -467,7 +588,7 @@ function selectedRows(selection: LineSelection | null, diff: DiffData | null) {
   return hunk.lines.slice(low, high + 1).filter((line) => line.kind !== "no_newline_marker")
 }
 
-function buildAnchor(selection: LineSelection | null, diff: DiffData | null): Anchor | null {
+function buildAnchor(selection: LineSelection | null, diff: DiffData | null, workspace: boolean, updatedRevision: string | null): Anchor | null {
   if (!selection || !diff || selection.path !== diff.file.path) return null
   const hunk = diff.patch.hunks[selection.hunkIndex]; if (!hunk) return null
   const rows = selectedRows(selection, diff)
@@ -477,7 +598,7 @@ function buildAnchor(selection: LineSelection | null, diff: DiffData | null): An
   const side: Anchor["side"] = selection.preferredSide ?? (origin?.kind === "deletion" || (hasDeletion && !hasAddition) ? "old" : "new")
   const numbers = rows.map((line) => side === "old" ? line.old_line : line.new_line).filter((n): n is number => n !== null)
   if (!numbers.length) return null
-  return { path: diff.file.path, side, start_line: Math.min(...numbers), end_line: Math.max(...numbers), hunk_header: hunk.header, commit_oid: selection.commitOid }
+  return { path: diff.file.path, side, start_line: Math.min(...numbers), end_line: Math.max(...numbers), hunk_header: hunk.header, commit_oid: selection.commitOid, updated_revision: updatedRevision, workspace }
 }
 
 function selectionSideLabel(selection: LineSelection | null, diff: DiffData | null, anchor: Anchor | null) {
@@ -529,8 +650,8 @@ const mayHaveContextAfter = (hunk: DiffHunk) => {
   return contextLines >= 3
 }
 
-function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, onSendNow, liveSending, onRetry }: {
-  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onSendNow: ((feedback: string, anchor: Anchor | null) => Promise<boolean>) | null; liveSending: boolean; onRetry: () => void
+function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, onSendNow, threads, workspacePaths, updatedRevision, updateGeneration, onThreadMessage, onThreadState, liveSending, onRetry }: {
+  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onSendNow: ((feedback: string, anchor: Anchor | null) => Promise<boolean>) | null; threads: ReviewThread[]; workspacePaths: string[]; updatedRevision: string | null; updateGeneration: string; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; liveSending: boolean; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -538,9 +659,13 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
   const [contextGaps, setContextGaps] = useState<Record<string, ContextGap>>({})
   const anchorRef = useRef<LineSelection | null>(null)
   const draggingRef = useRef(false)
+  const contextGenerationRef = useRef(`${scopeOid ?? "all"}:${updateGeneration}`); contextGenerationRef.current = `${scopeOid ?? "all"}:${updateGeneration}`
   const selectionRef = useRef(selection); selectionRef.current = selection
   const selectedDiff = useMemo(() => selection && diffs.status === "ready" ? diffs.data.find((group) => (group.commit?.oid ?? null) === selection.commitOid)?.diffs.find((item) => item.file.path === selection.path) ?? null : null, [selection, diffs])
-  const selectedAnchor = useMemo(() => buildAnchor(selection, selectedDiff), [selection, selectedDiff])
+  const selectedAnchor = useMemo(() => {
+    const reported = scopeOid === null && Boolean(selection && workspacePaths.includes(selection.path))
+    return buildAnchor(selection, selectedDiff, reported && updatedRevision === null, reported ? updatedRevision : null)
+  }, [selection, selectedDiff, scopeOid, workspacePaths, updatedRevision])
   const selectedSideLabel = useMemo(() => selectionSideLabel(selection, selectedDiff, selectedAnchor), [selection, selectedDiff, selectedAnchor])
 
   function closeComposer() { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); setDraftError(""); onSelectionChange(null); anchorRef.current = null }
@@ -591,8 +716,8 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
     }
   }, [])
   useEffect(() => { if (composerOpen) document.getElementById("inline-feedback")?.focus() }, [composerOpen])
-  useEffect(() => { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); onSelectionChange(null) }, [scopeOid, view])
-  useEffect(() => { setContextGaps({}) }, [scopeOid])
+  useEffect(() => { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); onSelectionChange(null) }, [scopeOid, view, updateGeneration])
+  useEffect(() => { setContextGaps({}) }, [scopeOid, updateGeneration])
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && composerOpen) { event.preventDefault(); closeComposer() } }
     window.addEventListener("keydown", escape); return () => window.removeEventListener("keydown", escape)
@@ -607,9 +732,11 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
     if (current.loading || remaining === 0) return
     const sideOffset = direction === "below" ? current.fromStart.length : current.fromEnd.length
     const count = Math.min(CONTEXT_EXPANSION_STEP, remaining)
+    const generation = contextGenerationRef.current
     setContextGaps((gaps) => ({ ...gaps, [key]: { ...current, loading: direction, error: null } }))
     try {
-      const response = await invoke<FileContextResponse>("get_file_context", { request: { path: data.file.path, commit_oid: group.commit?.oid ?? null, hunk_index: hunkIndex, direction, offset: sideOffset, count } })
+      const response = await invoke<FileContextResponse>("get_file_context", { request: { path: data.file.path, commit_oid: group.commit?.oid ?? null, updated_revision: group.commit ? null : updatedRevision, workspace_paths: group.commit ? [] : workspacePaths, hunk_index: hunkIndex, direction, offset: sideOffset, count } })
+      if (generation !== contextGenerationRef.current) return
       setContextGaps((gaps) => {
         const latest = gaps[key] ?? current
         return { ...gaps, [key]: {
@@ -622,6 +749,7 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
         } }
       })
     } catch (error) {
+      if (generation !== contextGenerationRef.current) return
       setContextGaps((gaps) => ({ ...gaps, [key]: { ...(gaps[key] ?? current), loading: null, error: errorMessage(error, "Unable to load more context.") } }))
     }
   }
@@ -651,6 +779,24 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
     const high = Math.max(selection.startIndex, selection.endIndex)
     if (!indices.includes(high)) return null
     return <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, selectedDiff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} onSendNow={onSendNow ? sendDraftNow : null} sending={liveSending} />
+  }
+
+  const threadsAfter = (group: DiffGroup, data: DiffData, hunkIndex: number, indices: number[]) => {
+    const hunk = data.patch.hunks[hunkIndex]
+    const commitOid = group.commit?.oid ?? null
+    const matches = threads.filter((thread) => {
+      const anchor = thread.anchor
+      if (!anchor || !hunk || (anchor.path !== data.file.path && anchor.path !== data.file.previous_path) || anchor.commit_oid !== commitOid) return false
+      const hunkStart = anchor.side === "old" ? hunk.old_start : hunk.new_start
+      const hunkCount = anchor.side === "old" ? hunk.old_lines : hunk.new_lines
+      const hunkEnd = hunkStart + Math.max(hunkCount, 1) - 1
+      if (anchor.hunk_header !== hunk.header && (anchor.start_line > hunkEnd || anchor.end_line < hunkStart)) return false
+      const exactIndex = hunk.lines.findIndex((line) => (anchor.side === "old" ? line.old_line : line.new_line) === anchor.end_line)
+      const targetIndex = exactIndex >= 0 ? exactIndex : hunk.lines.length - 1
+      return indices.includes(targetIndex)
+    })
+    if (!matches.length) return null
+    return <div className="inline-thread-row">{matches.map((thread) => <CodeThread key={thread.id} thread={thread} onMessage={onThreadMessage} onState={onThreadState} sending={liveSending} />)}</div>
   }
 
   const renderExpandedContext = (path: string, lines: DiffLine[], keyPrefix: string) => view === "unified" ?
@@ -689,7 +835,7 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
 
   return <section id="diff-view" className="diff-pane" aria-labelledby="diff-heading" tabIndex={-1}>
     <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
-    <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Scroll all files · Click, drag, or Shift-click a line range</span></div>
+    <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Scroll all files · Click, drag, or Shift-click a line range</span>{scopeOid === null && workspacePaths.length > 0 && <Badge variant="outline" className="live-workspace-badge"><RefreshCw className="icon-sm" />{updatedRevision ? `Agent Revision ${shortOid(updatedRevision)}` : "Live Workspace"}</Badge>}</div>
     <div className="diff-scroll" onScroll={(event) => updateVisibleFile(event.currentTarget)}>
       {(diffs.status === "idle" || diffs.status === "loading") && <DiffSkeleton />}
       {diffs.status === "error" && <div className="center-state"><InlineError message={diffs.message} onRetry={onRetry} /></div>}
@@ -712,8 +858,8 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
               {data.patch.hunks.map((hunk, hunkIndex) => <Fragment key={`${hunk.header}-${hunkIndex}`}>
                 <div role="rowgroup">
                   <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
-                  {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
-                    <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
+                  {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}{threadsAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
+                    <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}{threadsAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
                 </div>
                 {renderContextGap(group, data, hunkIndex + 1)}
               </Fragment>)}
@@ -743,6 +889,27 @@ function ExpandedContextRow({ path, line, side }: { path: string; line: DiffLine
   </div>
 }
 
+function CodeThread({ thread, onMessage, onState, sending }: { thread: ReviewThread; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
+  const [reply, setReply] = useState("")
+  const [error, setError] = useState("")
+  async function sendReply() {
+    const message = reply.trim()
+    if (!message) { setError("Add a reply before sending."); return }
+    if (await onMessage(thread.id, message)) { setReply(""); setError("") }
+  }
+  const collapsed = thread.state !== "open"
+  return <article id={`thread-${thread.id}`} className={`code-thread ${collapsed ? "collapsed" : ""} ${thread.state === "closed" ? "closed" : ""}`}>
+    <header className="code-thread-header"><MessageSquare className="icon-sm" /><Button type="button" variant="ghost" className="thread-toggle" onClick={() => !thread.staged && void onState(thread.id, collapsed ? "open" : "minimized")} disabled={thread.staged}><strong>{thread.title}</strong><span className="mono">#{thread.id.slice(0, 8)}</span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{!thread.staged && <><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={collapsed ? "Expand thread" : "Minimize thread"}>{collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button><Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")} aria-label={thread.state === "closed" ? "Reopen thread" : "Close thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}</Button></>}</header>
+    {!collapsed && <div className="code-thread-body"><div className="thread-messages">{thread.messages.map((message) => <div className={`thread-message ${message.author}`} key={message.id}><span>{message.author === "agent" ? "Agent" : "You"}</span><p>{message.text}</p></div>)}</div>{!thread.staged && <div className="thread-reply"><Label htmlFor={`thread-reply-${thread.id}`}>Reply</Label><Textarea id={`thread-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void sendReply() } }} placeholder="Reply to the agent…" />{error && <span className="form-error" role="alert">{error}</span>}<Button type="button" size="sm" disabled={sending} onClick={() => void sendReply()}>{sending && <LoaderCircle className="icon-sm spin" />}Send Reply</Button></div>}</div>}
+  </article>
+}
+
+function threadDeliveryLabel(thread: ReviewThread) {
+  if (thread.state === "closed") return "Closed"
+  const labels: Record<ThreadDelivery, string> = { staged: "Staged", sent: "Sent", acknowledged: "Acknowledged", changes_ready: "Changes Ready", failed: "Failed" }
+  return labels[thread.delivery]
+}
+
 function InlineComposer({ anchor, sideLabel, count, draft, error, onDraft, onClose, onSave, onSendNow, sending }: { anchor: Anchor; sideLabel: "old" | "new" | "mixed"; count: number; draft: FindingDraft; error: string; onDraft: (draft: FindingDraft) => void; onClose: () => void; onSave: () => void; onSendNow: (() => void) | null; sending: boolean }) {
   return <div className="inline-composer-row"><div className="inline-composer-wrap"><div className="composer">
     <div className="composer-anchor"><MapPin className="icon-sm" /><span>{sideLabel} · {anchorLabel(anchor)}</span><span className="toolbar-spacer" />{anchor.commit_oid && <span>commit {shortOid(anchor.commit_oid)}</span>}<Button type="button" variant="ghost" size="icon" className="composer-close" onClick={onClose} aria-label="Close inline finding"><X className="icon-sm" /></Button></div>
@@ -758,7 +925,7 @@ function FieldSelect({ label, value, values, onValue }: { label: string; value: 
   return <div className="field"><Label>{label}</Label><Select value={value} onValueChange={onValue}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{values.map((item) => <SelectItem key={item} value={item}>{titleCase(item)}</SelectItem>)}</SelectContent></Select></div>
 }
 
-function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove, liveSessionId, liveEvents, liveError, onSendNow, liveSending }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void; liveSessionId: string | null; liveEvents: LiveEvent[]; liveError: string | null; onSendNow: (feedback: string, anchor: Anchor | null) => Promise<boolean>; liveSending: boolean }) {
+function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove, liveSessionId, liveEvents, threads, liveError, onSendNow, onThreadMessage, onThreadState, liveSending }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void; liveSessionId: string | null; liveEvents: LiveEvent[]; threads: ReviewThread[]; liveError: string | null; onSendNow: (feedback: string, anchor: Anchor | null) => Promise<boolean>; onThreadMessage: (threadId: string, message: string) => Promise<boolean>; onThreadState: (threadId: string, state: ThreadState) => Promise<void>; liveSending: boolean }) {
   const [tab, setTab] = useState<PanelTab>("findings")
   const [generalOpen, setGeneralOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -768,14 +935,30 @@ function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, on
   function saveGeneral() { const feedback = draft.feedback.trim(); if (!feedback) return; onAdd({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, requested_change: feedback, anchor: null }); setDraft(emptyDraft()); setGeneralOpen(false) }
   async function sendGeneralNow() { const feedback = draft.feedback.trim(); if (!feedback) return; if (await onSendNow(feedback, null)) { setDraft(emptyDraft()); setGeneralOpen(false); setTab("session") } }
   return <aside className="review-panel" aria-label="Review findings">
-    <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{titleCase(name)}{name === "findings" && <Badge>{findings.length}</Badge>}{name === "session" && <Badge>{liveEvents.filter((event) => event.type !== "session.started").length}</Badge>}</Button>)}</div>
+    <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{name === "findings" && liveSessionId ? "Threads" : titleCase(name)}{name === "findings" && <Badge>{liveSessionId ? threads.length : findings.length}</Badge>}{name === "session" && <Badge>{liveEvents.filter((event) => event.type !== "session.started").length}</Badge>}</Button>)}</div>
     <div className="review-scroll">
-      {tab === "findings" && <><div className="quality-hint"><Check className="icon-sm" /><span>{liveSessionId ? "Saved findings are staged until you send the batch." : "Findings include evidence, requested action, stable code anchors & the attributed commit."}</span></div><section className="review-section"><div className="section-label"><span>{liveSessionId ? "Batch Tray" : "Saved Findings"}</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">{liveSessionId ? "No findings staged for the next batch." : "No saved findings yet."}</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>}
+      {tab === "findings" && (liveSessionId ? <ThreadSidebar threads={threads} onRemove={onRemove} onMessage={onThreadMessage} onState={onThreadState} sending={liveSending} /> : <><div className="quality-hint"><Check className="icon-sm" /><span>Findings include evidence, requested action, stable code anchors & the attributed commit.</span></div><section className="review-section"><div className="section-label"><span>Saved Findings</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">No saved findings yet.</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>)}
       {tab === "session" && liveSessionId && <LiveTimeline sessionId={liveSessionId} events={liveEvents} error={liveError} />}
       {tab === "general" && <><section className="review-section"><div className="section-label"><span>Review Summary</span><span>Selected scope</span></div><div className="field"><Label htmlFor="summary">What should the agent understand overall?</Label><Textarea id="summary" className="summary-editor" value={summary} onChange={(event) => onSummaryChange(event.target.value)} placeholder="Summarize the review outcome…" /><span className="field-help">This becomes the top-level payload summary.</span></div></section><section className="review-section"><div className="section-label"><span>General Finding</span></div>{!generalOpen ? <Button type="button" variant="outline" onClick={() => setGeneralOpen(true)}>Add General Finding</Button> : <div className="composer general-composer"><div className="composer-body"><div className="field-row"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => setDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => setDraft({ ...draft, category: value as Category })} /></div><div className="field"><Label htmlFor="general-feedback">Feedback</Label><Textarea id="general-feedback" value={draft.feedback} onChange={(event) => setDraft({ ...draft, feedback: event.target.value })} placeholder="Describe what you found and what should change…" /><span className="field-help">Include enough context and a clear outcome for the coding agent.</span></div><div className="composer-actions"><Button type="button" variant="ghost" size="sm" onClick={() => { setGeneralOpen(false); setDraft(emptyDraft()) }}>Cancel</Button>{liveSessionId && <Button type="button" variant="outline" size="sm" disabled={liveSending} onClick={() => void sendGeneralNow()}>{liveSending && <LoaderCircle className="icon-sm spin" />}Send Now</Button>}<Button type="button" size="sm" onClick={saveGeneral}>{liveSessionId ? "Add to Batch" : "Save Finding"}</Button></div></div></div>}</section></>}
       {tab === "payload" && <><section className="review-section"><div className="section-label"><span>Payload Readiness</span><Badge className={ready ? "badge-green" : "badge-warning"}>{ready ? "Valid" : "Needs Attention"}</Badge></div><div className="check-list"><ReadinessItem ready={Boolean(snapshot)} title="Stable snapshot" detail="Review range and commit object IDs are captured." /><ReadinessItem ready={ready} title="Actionable requests" detail="Every finding has a requested change." /><ReadinessItem ready={true} title="No drafts" detail="Only saved findings appear in this preview." /></div></section><section className="review-section"><div className="section-label"><span>JSON Draft Preview</span></div><pre className="json-view">{JSON.stringify(payload, null, 2)}</pre></section></>}
     </div>
   </aside>
+}
+
+function ThreadSidebar({ threads, onRemove, onMessage, onState, sending }: { threads: ReviewThread[]; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
+  const open = threads.filter((thread) => thread.state !== "closed")
+  const closed = threads.filter((thread) => thread.state === "closed")
+  return <><div className="quality-hint"><MessageSquare className="icon-sm" /><span>Each anchored action has 1 tracking ID shared by the diff, sidebar & agent.</span></div><section className="review-section thread-sidebar"><div className="section-label"><span>Open Threads</span><span>{open.length}</span></div>{open.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}{open.length === 0 && <p className="empty-copy">Select code to start a review thread.</p>}</section>{closed.length > 0 && <section className="review-section thread-sidebar closed-threads"><div className="section-label"><span>Closed</span><span>{closed.length}</span></div>{closed.map((thread) => <SidebarThreadCard key={thread.id} thread={thread} onRemove={onRemove} onMessage={onMessage} onState={onState} sending={sending} />)}</section>}</>
+}
+
+function SidebarThreadCard({ thread, onRemove, onMessage, onState, sending }: { thread: ReviewThread; onRemove: (key: string) => void; onMessage: (threadId: string, message: string) => Promise<boolean>; onState: (threadId: string, state: ThreadState) => Promise<void>; sending: boolean }) {
+  const [reply, setReply] = useState("")
+  const collapsed = thread.state !== "open"
+  async function sendReply() { const message = reply.trim(); if (message && await onMessage(thread.id, message)) setReply("") }
+  function reveal() {
+    if (thread.anchor) document.getElementById(`thread-${thread.id}`)?.scrollIntoView({ block: "center" })
+  }
+  return <article className={`sidebar-thread-card ${collapsed ? "collapsed" : ""}`}><div className="sidebar-thread-head"><Button type="button" variant="ghost" className="sidebar-thread-main" onClick={reveal}><span className="sidebar-thread-title">{thread.title}</span><span className="sidebar-thread-meta"><span className="mono">#{thread.id.slice(0, 8)}</span><span>{thread.anchor ? anchorLabel(thread.anchor) : "General"}</span></span></Button><Badge variant="outline">{threadDeliveryLabel(thread)}</Badge>{thread.staged ? <Button type="button" variant="ghost" size="icon" onClick={() => onRemove(thread.id)} aria-label="Remove staged thread"><Trash2 className="icon-sm" /></Button> : <Button type="button" variant="ghost" size="icon" onClick={() => void onState(thread.id, collapsed ? "open" : "minimized")} aria-label={thread.state === "closed" ? "Reopen thread" : collapsed ? "Expand thread" : "Minimize thread"}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : collapsed ? <ChevronRight className="icon-sm" /> : <Minus className="icon-sm" />}</Button>}</div>{!collapsed && <div className="sidebar-thread-body"><p>{thread.messages.at(-1)?.text}</p>{!thread.staged && <div className="sidebar-thread-reply"><Label htmlFor={`sidebar-reply-${thread.id}`}>Reply</Label><Textarea id={`sidebar-reply-${thread.id}`} value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Reply to the agent…" /><Button type="button" size="sm" disabled={sending || !reply.trim()} onClick={() => void sendReply()}>Send</Button></div>}<div className="sidebar-thread-actions">{!thread.staged && <Button type="button" variant="ghost" size="sm" onClick={() => void onState(thread.id, thread.state === "closed" ? "open" : "closed")}>{thread.state === "closed" ? <RotateCcw className="icon-sm" /> : <CircleCheck className="icon-sm" />}{thread.state === "closed" ? "Reopen" : "Close"}</Button>}</div></div>}</article>
 }
 
 function LiveTimeline({ sessionId, events, error }: { sessionId: string; events: LiveEvent[]; error: string | null }) {

@@ -43,6 +43,9 @@ struct SessionResponse {
 #[derive(Debug, Deserialize)]
 struct DiffScopeRequest {
     commit_oid: Option<String>,
+    updated_revision: Option<String>,
+    #[serde(default)]
+    workspace_paths: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +64,9 @@ struct ChangedFilesResponse {
 struct FileDiffRequest {
     path: String,
     commit_oid: Option<String>,
+    updated_revision: Option<String>,
+    #[serde(default)]
+    workspace_paths: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -80,6 +86,9 @@ enum ContextDirection {
 struct FileContextRequest {
     path: String,
     commit_oid: Option<String>,
+    updated_revision: Option<String>,
+    #[serde(default)]
+    workspace_paths: Vec<String>,
     hunk_index: usize,
     direction: ContextDirection,
     offset: u32,
@@ -110,6 +119,26 @@ struct LiveAnswerRequest {
     answer: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct LiveThreadMessageRequest {
+    thread_id: Uuid,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ThreadState {
+    Open,
+    Minimized,
+    Closed,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetThreadStateRequest {
+    thread_id: Uuid,
+    state: ThreadState,
+}
+
 #[derive(Serialize)]
 struct LiveTimelineResponse {
     session_id: Uuid,
@@ -118,6 +147,7 @@ struct LiveTimelineResponse {
 
 #[derive(Debug, Deserialize)]
 struct DraftFinding {
+    thread_id: Option<Uuid>,
     intent: FindingIntent,
     category: FindingCategory,
     title: String,
@@ -126,7 +156,7 @@ struct DraftFinding {
     anchor: Option<DraftAnchor>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct DraftAnchor {
     path: String,
     side: DiffSide,
@@ -134,6 +164,9 @@ struct DraftAnchor {
     end_line: u32,
     hunk_header: String,
     commit_oid: Option<String>,
+    updated_revision: Option<String>,
+    #[serde(default)]
+    workspace: bool,
 }
 
 struct AppState {
@@ -237,6 +270,8 @@ fn run() -> Result<i32, Box<dyn Error>> {
             get_live_timeline,
             send_live_message,
             send_live_answer,
+            send_live_thread_message,
+            set_thread_state,
             send_feedback_batch,
             finalize_review,
             cancel_review
@@ -311,19 +346,143 @@ fn changed_file_response(
     Ok(ChangedFileResponse { file, revision_oid })
 }
 
+fn worktree_changed_file_response(
+    repository: &Path,
+    base: &ObjectId,
+    file: ChangedFile,
+) -> Result<ChangedFileResponse, String> {
+    let revision_oid = if file.status == ChangeStatus::Deleted {
+        let path = file.previous_path.as_deref().unwrap_or(&file.path);
+        GitBackend
+            .blob_oid(repository, base, path)
+            .map_err(|error| error.to_string())?
+    } else {
+        GitBackend
+            .worktree_blob_oid(repository, Path::new(&file.path))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("{} no longer exists in the worktree", file.path))?
+    };
+    Ok(ChangedFileResponse { file, revision_oid })
+}
+
+fn validate_workspace_paths(
+    repository: &Path,
+    paths: &[String],
+    require_worktree_files: bool,
+) -> Result<(), String> {
+    let repository = repository
+        .canonicalize()
+        .map_err(|error| format!("could not resolve repository root: {error}"))?;
+    for path in paths {
+        let path = Path::new(path);
+        let normalized = path.components().collect::<PathBuf>();
+        if path.as_os_str().is_empty()
+            || normalized.as_os_str() != path.as_os_str()
+            || path.is_absolute()
+            || path.components().any(|component| {
+                matches!(
+                    component,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+        {
+            return Err(format!(
+                "workspace path {} must be repository-relative",
+                path.display()
+            ));
+        }
+        if !require_worktree_files {
+            continue;
+        }
+        match fs::symlink_metadata(repository.join(path)) {
+            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+                let resolved = repository.join(path).canonicalize().map_err(|error| {
+                    format!(
+                        "could not resolve workspace path {}: {error}",
+                        path.display()
+                    )
+                })?;
+                if !resolved.starts_with(&repository) {
+                    return Err(format!(
+                        "workspace path {} must stay inside the repository",
+                        path.display()
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "workspace path {} must identify one regular file",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "could not inspect workspace path {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn list_changed_files(
     state: State<'_, AppState>,
     request: DiffScopeRequest,
 ) -> Result<ChangedFilesResponse, String> {
     let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let updated_head = updated_revision_for_scope(
+        request.commit_oid.as_deref(),
+        request.updated_revision.as_deref(),
+    )?;
     let repository = Path::new(&state.snapshot.repository.worktree);
-    let files = GitBackend
+    validate_workspace_paths(repository, &request.workspace_paths, updated_head.is_none())?;
+    let mut files = GitBackend
         .changed_files(repository, &base, &head)
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|file| changed_file_response(repository, &base, &head, file))
         .collect::<Result<Vec<_>, _>>()?;
+    if request.commit_oid.is_none() && !request.workspace_paths.is_empty() {
+        files.retain(|file| {
+            !request.workspace_paths.iter().any(|path| {
+                path == &file.file.path || file.file.previous_path.as_ref() == Some(path)
+            })
+        });
+        let workspace_files = if let Some(updated_head) = &updated_head {
+            GitBackend
+                .changed_files(repository, &base, updated_head)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|file| {
+                    request
+                        .workspace_paths
+                        .iter()
+                        .any(|path| path == &file.path || file.previous_path.as_ref() == Some(path))
+                })
+                .map(|file| changed_file_response(repository, &base, updated_head, file))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            GitBackend
+                .changed_files_to_worktree(repository, &base, &request.workspace_paths)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|file| worktree_changed_file_response(repository, &base, file))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for workspace_file in workspace_files {
+            if let Some(index) = files
+                .iter()
+                .position(|file| file.file.path == workspace_file.file.path)
+            {
+                files[index] = workspace_file;
+            } else {
+                files.push(workspace_file);
+            }
+        }
+    }
     Ok(ChangedFilesResponse { files })
 }
 
@@ -333,11 +492,39 @@ fn get_file_diff(
     request: FileDiffRequest,
 ) -> Result<FileDiffResponse, String> {
     let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let updated_head = updated_revision_for_scope(
+        request.commit_oid.as_deref(),
+        request.updated_revision.as_deref(),
+    )?;
     let repository = Path::new(&state.snapshot.repository.worktree);
-    let files = GitBackend
-        .changed_files(repository, &base, &head)
-        .map_err(|error| error.to_string())?;
-    let file = files
+    validate_workspace_paths(repository, &request.workspace_paths, updated_head.is_none())?;
+    let is_reported = request.commit_oid.is_none()
+        && request
+            .workspace_paths
+            .iter()
+            .any(|path| path == &request.path);
+    let use_worktree = is_reported && updated_head.is_none();
+    if use_worktree {
+        let file = GitBackend
+            .changed_files_to_worktree(repository, &base, &request.workspace_paths)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|file| file.path == request.path)
+            .ok_or_else(|| format!("{} is not changed in the live worktree", request.path))?;
+        let patch = GitBackend
+            .diff_file_to_worktree(repository, &base, Path::new(&file.path))
+            .map_err(|error| error.to_string())?;
+        let file = worktree_changed_file_response(repository, &base, file)?;
+        return Ok(FileDiffResponse { file, patch });
+    }
+
+    let immutable_head = updated_head
+        .as_ref()
+        .filter(|_| is_reported)
+        .unwrap_or(&head);
+    let file = GitBackend
+        .changed_files(repository, &base, immutable_head)
+        .map_err(|error| error.to_string())?
         .into_iter()
         .find(|file| file.path == request.path)
         .ok_or_else(|| {
@@ -347,9 +534,9 @@ fn get_file_diff(
             )
         })?;
     let patch = GitBackend
-        .diff_file(repository, &base, &head, Path::new(&file.path))
+        .diff_file(repository, &base, immutable_head, Path::new(&file.path))
         .map_err(|error| error.to_string())?;
-    let file = changed_file_response(repository, &base, &head, file)?;
+    let file = changed_file_response(repository, &base, immutable_head, file)?;
     Ok(FileDiffResponse { file, patch })
 }
 
@@ -363,28 +550,58 @@ fn get_file_context(
     }
 
     let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let updated_head = updated_revision_for_scope(
+        request.commit_oid.as_deref(),
+        request.updated_revision.as_deref(),
+    )?;
     let repository = Path::new(&state.snapshot.repository.worktree);
-    let file = GitBackend
-        .changed_files(repository, &base, &head)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|file| file.path == request.path)
-        .ok_or_else(|| {
-            format!(
-                "{} is not changed in the selected review scope",
-                request.path
-            )
-        })?;
-    let patch = GitBackend
-        .diff_file(repository, &base, &head, Path::new(&file.path))
-        .map_err(|error| error.to_string())?;
+    validate_workspace_paths(repository, &request.workspace_paths, updated_head.is_none())?;
+    let is_reported = request.commit_oid.is_none()
+        && request
+            .workspace_paths
+            .iter()
+            .any(|path| path == &request.path);
+    let use_worktree = is_reported && updated_head.is_none();
+    let immutable_head = updated_head
+        .as_ref()
+        .filter(|_| is_reported)
+        .unwrap_or(&head);
+    let (file, patch) = if use_worktree {
+        let file = GitBackend
+            .changed_files_to_worktree(repository, &base, &request.workspace_paths)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|file| file.path == request.path)
+            .ok_or_else(|| format!("{} is not changed in the live worktree", request.path))?;
+        let patch = GitBackend
+            .diff_file_to_worktree(repository, &base, Path::new(&file.path))
+            .map_err(|error| error.to_string())?;
+        (file, patch)
+    } else {
+        let file = GitBackend
+            .changed_files(repository, &base, immutable_head)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|file| file.path == request.path)
+            .ok_or_else(|| {
+                format!(
+                    "{} is not changed in the selected review scope",
+                    request.path
+                )
+            })?;
+        let patch = GitBackend
+            .diff_file(repository, &base, immutable_head, Path::new(&file.path))
+            .map_err(|error| error.to_string())?;
+        (file, patch)
+    };
 
     expand_file_context(
         repository,
         &base,
-        &head,
+        immutable_head,
         &file,
         &patch,
+        use_worktree,
         request.hunk_index,
         request.direction,
         request.offset,
@@ -399,6 +616,7 @@ fn expand_file_context(
     head: &ObjectId,
     file: &ChangedFile,
     patch: &FilePatch,
+    use_worktree: bool,
     hunk_index: usize,
     direction: ContextDirection,
     offset: u32,
@@ -418,6 +636,10 @@ fn expand_file_context(
     };
     let new_lines = if file.status == ChangeStatus::Deleted {
         Vec::new()
+    } else if use_worktree {
+        GitBackend
+            .worktree_file_lines(repository, Path::new(&file.path))
+            .map_err(|error| error.to_string())?
     } else {
         GitBackend
             .file_lines(repository, head, &file.path)
@@ -511,6 +733,19 @@ fn expand_file_context(
     })
 }
 
+fn updated_revision_for_scope(
+    commit_oid: Option<&str>,
+    updated_revision: Option<&str>,
+) -> Result<Option<ObjectId>, String> {
+    if commit_oid.is_some() && updated_revision.is_some() {
+        return Err("updated revisions are only valid in the all-commit scope".to_owned());
+    }
+    updated_revision
+        .map(ObjectId::parse)
+        .transpose()
+        .map_err(|error| error.to_string())
+}
+
 fn revisions_for_scope(
     state: &AppState,
     commit_oid: Option<&str>,
@@ -540,22 +775,58 @@ fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, String> 
         return Err("the selected line range is invalid".to_owned());
     }
 
-    let (diff_base_oid, diff_head_oid) = revisions_for_scope(state, draft.commit_oid.as_deref())?;
     let repository = Path::new(&state.snapshot.repository.worktree);
-    let file = GitBackend
-        .changed_files(repository, &diff_base_oid, &diff_head_oid)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|file| file.path == draft.path)
-        .ok_or_else(|| format!("{} is not changed in the selected review scope", draft.path))?;
-    let patch = GitBackend
-        .diff_file(
-            repository,
-            &diff_base_oid,
-            &diff_head_oid,
-            Path::new(&file.path),
-        )
-        .map_err(|error| error.to_string())?;
+    validate_workspace_paths(
+        repository,
+        std::slice::from_ref(&draft.path),
+        draft.workspace,
+    )?;
+    if draft.workspace && draft.commit_oid.is_some() {
+        return Err("worktree anchors are only valid in the all-commit scope".to_owned());
+    }
+    if draft.workspace && draft.updated_revision.is_some() {
+        return Err(
+            "an anchor cannot use the worktree and an immutable update revision".to_owned(),
+        );
+    }
+    let (diff_base_oid, scope_head_oid) = revisions_for_scope(state, draft.commit_oid.as_deref())?;
+    let updated_head = updated_revision_for_scope(
+        draft.commit_oid.as_deref(),
+        draft.updated_revision.as_deref(),
+    )?;
+    let diff_head_oid = updated_head.unwrap_or(scope_head_oid);
+    let (file, patch) = if draft.workspace {
+        let file = GitBackend
+            .changed_files_to_worktree(
+                repository,
+                &diff_base_oid,
+                std::slice::from_ref(&draft.path),
+            )
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|file| file.path == draft.path)
+            .ok_or_else(|| format!("{} is not changed in the live worktree", draft.path))?;
+        let patch = GitBackend
+            .diff_file_to_worktree(repository, &diff_base_oid, Path::new(&file.path))
+            .map_err(|error| error.to_string())?;
+        (file, patch)
+    } else {
+        let file = GitBackend
+            .changed_files(repository, &diff_base_oid, &diff_head_oid)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|file| file.path == draft.path)
+            .ok_or_else(|| format!("{} is not changed in the selected review scope", draft.path))?;
+        let patch = GitBackend
+            .diff_file(
+                repository,
+                &diff_base_oid,
+                &diff_head_oid,
+                Path::new(&file.path),
+            )
+            .map_err(|error| error.to_string())?;
+        (file, patch)
+    };
 
     let (hunk_header, context) = patch
         .hunks
@@ -642,10 +913,18 @@ fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, String> 
         .map(|path| GitBackend.blob_oid(repository, &diff_base_oid, path))
         .transpose()
         .map_err(|error| error.to_string())?;
-    let new_blob_oid = new_path
-        .map(|path| GitBackend.blob_oid(repository, &diff_head_oid, path))
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let new_blob_oid = if draft.workspace {
+        new_path
+            .map(|path| GitBackend.worktree_blob_oid(repository, Path::new(path)))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten()
+    } else {
+        new_path
+            .map(|path| GitBackend.blob_oid(repository, &diff_head_oid, path))
+            .transpose()
+            .map_err(|error| error.to_string())?
+    };
 
     let origin = draft.commit_oid.as_deref().and_then(|oid| {
         state
@@ -702,6 +981,7 @@ fn send_live_message(
     if feedback.is_empty() {
         return Err("feedback must not be blank".to_owned());
     }
+    let display_anchor = request.anchor.clone();
     let anchor = request
         .anchor
         .map(|anchor| build_anchor(&state, anchor))
@@ -716,7 +996,7 @@ fn send_live_message(
         .append_human(
             "human.message.sent",
             None,
-            json!({ "feedback": feedback, "anchor": anchor }),
+            json!({ "feedback": feedback, "anchor": anchor, "display_anchor": display_anchor }),
         )
         .map_err(|error| error.to_string())
 }
@@ -741,6 +1021,50 @@ fn send_live_answer(
             "human.answer.sent",
             Some(request.reply_to),
             json!({ "answer": answer }),
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn send_live_thread_message(
+    state: State<'_, AppState>,
+    request: LiveThreadMessageRequest,
+) -> Result<live::LiveEvent, String> {
+    let message = request.message.trim();
+    if message.is_empty() {
+        return Err("thread message must not be blank".to_owned());
+    }
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?
+        .append_human(
+            "human.thread.message.sent",
+            Some(request.thread_id),
+            json!({ "message": message }),
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_thread_state(
+    state: State<'_, AppState>,
+    request: SetThreadStateRequest,
+) -> Result<live::LiveEvent, String> {
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?
+        .append_human(
+            "human.thread.state.changed",
+            Some(request.thread_id),
+            json!({ "state": request.state }),
         )
         .map_err(|error| error.to_string())
 }
@@ -792,7 +1116,7 @@ fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec<Fin
                 None => FindingKind::General,
             };
             Ok(Finding {
-                id: Uuid::now_v7(),
+                id: draft.thread_id.unwrap_or_else(Uuid::now_v7),
                 kind,
                 intent: draft.intent,
                 category: draft.category,
@@ -997,6 +1321,21 @@ mod tests {
     use std::process::Command as ProcessCommand;
 
     #[test]
+    fn workspace_paths_must_identify_files_not_directories() {
+        let repository = tempfile::tempdir().unwrap();
+        fs::create_dir(repository.path().join("src")).unwrap();
+        fs::write(repository.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        assert!(
+            validate_workspace_paths(repository.path(), &["src/main.rs".to_owned()], true).is_ok()
+        );
+        assert!(
+            validate_workspace_paths(repository.path(), &["deleted.rs".to_owned()], true).is_ok()
+        );
+        assert!(validate_workspace_paths(repository.path(), &["src".to_owned()], true).is_err());
+    }
+
+    #[test]
     fn expands_context_independently_above_and_below_a_hunk() {
         let repository = tempfile::tempdir().unwrap();
         git(repository.path(), ["init", "-b", "main"]);
@@ -1039,6 +1378,7 @@ mod tests {
             &head,
             &file,
             &patch,
+            false,
             0,
             ContextDirection::Above,
             0,
@@ -1051,6 +1391,7 @@ mod tests {
             &head,
             &file,
             &patch,
+            false,
             0,
             ContextDirection::Below,
             0,
@@ -1125,6 +1466,8 @@ mod tests {
                 end_line: 2,
                 hunk_header: patch.hunks[0].header.clone(),
                 commit_oid: Some(commit_oid.to_string()),
+                updated_revision: None,
+                workspace: false,
             },
         )
         .unwrap();
