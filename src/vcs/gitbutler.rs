@@ -94,7 +94,7 @@ impl GitButlerBackend {
             .filter(|(_, parent)| {
                 parent
                     .as_ref()
-                    .map_or(true, |parent| !selected_oids.contains(parent))
+                    .is_none_or(|parent| !selected_oids.contains(parent))
             })
             .collect();
         if tips.len() != 1 || roots.len() != 1 {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, useEffect, useMemo, useRef, useState } from "react"
 import { invoke } from "@tauri-apps/api/core"
 import Prism from "prismjs"
 import "prismjs/components/prism-bash"
@@ -20,8 +20,8 @@ import "prismjs/components/prism-typescript"
 import "prismjs/components/prism-tsx"
 import "prismjs/components/prism-yaml"
 import {
-  AlertTriangle, Check, CheckCircle2, ChevronRight, FileCode2, FileDiff, Folder,
-  GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
+  AlertTriangle, Check, CheckCircle2, ChevronRight, ChevronsDown, ChevronsUp,
+  FileCode2, FileDiff, Folder, GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
   Moon, RefreshCw, Send, Sun, Trash2, X, XCircle,
 } from "lucide-react"
 import {
@@ -34,11 +34,14 @@ import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
-import { loadPreferences, savePreferences } from "@/preferences"
+import { loadPreferences, loadSeenFiles, savePreferences, saveSeenFiles } from "@/preferences"
 
 const INTENTS = ["must_fix", "should_fix", "question", "suggestion", "nit"] as const
 const CATEGORIES = ["correctness", "security", "reliability", "performance", "maintainability", "tests", "documentation", "style", "other"] as const
 const THEME_COLORS = { nord: "#2e3440", light: "#f7f8fa" } as const
+const SIDEBAR_WIDTH = { min: 220, default: 280, max: 600 } as const
+const CONTEXT_EXPANSION_STEP = 20
+const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, Math.round(width)))
 const STATUS_CODES: Record<FileStatus, string> = { added: "A", modified: "M", deleted: "D", renamed: "R", copied: "C", type_changed: "T", unmerged: "U", unknown: "?" }
 const SYNTAX_BY_EXTENSION: Record<string, string> = {
   bash: "bash", c: "c", cc: "cpp", cpp: "cpp", css: "css", go: "go", h: "c", hpp: "cpp", html: "markup", java: "java", js: "javascript", json: "json", jsx: "jsx", md: "markdown", py: "python", rb: "ruby", rs: "rust", sh: "bash", sql: "sql", toml: "toml", ts: "typescript", tsx: "tsx", yaml: "yaml", yml: "yaml",
@@ -66,13 +69,18 @@ type Snapshot = {
   commits: Commit[]
   warnings: Array<{ code: string; message: string }>
 }
-type ChangedFile = { path: string; previous_path: string | null; status: FileStatus }
+type ChangedFile = { path: string; previous_path: string | null; status: FileStatus; revision_oid: string }
 type DiffLine = { kind: DiffLineKind; old_line: number | null; new_line: number | null; content: string }
-type DiffPatch = { binary: boolean; hunks: Array<{ header: string; old_start: number; old_lines: number; new_start: number; new_lines: number; lines: DiffLine[] }> }
+type DiffHunk = { header: string; old_start: number; old_lines: number; new_start: number; new_lines: number; lines: DiffLine[] }
+type DiffPatch = { binary: boolean; hunks: DiffHunk[] }
+type ContextDirection = "above" | "below"
+type ContextGap = { fromStart: DiffLine[]; fromEnd: DiffLine[]; totalAvailable: number | null; loading: ContextDirection | null; error: string | null }
+type FileContextResponse = { lines: DiffLine[]; total_available: number }
 type LoadState<T> = { status: "idle" | "loading" } | { status: "ready"; data: T } | { status: "error"; message: string }
-type SessionState = { status: "loading" } | { status: "ready"; snapshot: Snapshot } | { status: "error"; message: string }
+type LiveEvent = { protocol_version: number; session_id: string; seq: number; event_id: string; created_at_ms: number; type: string; reply_to: string | null; payload: Record<string, unknown> }
+type SessionState = { status: "loading" } | { status: "ready"; snapshot: Snapshot; liveSessionId: string | null } | { status: "error"; message: string }
 type TerminalState = "submitted" | "cancelled" | null
-type PanelTab = "findings" | "general" | "payload"
+type PanelTab = "findings" | "session" | "general" | "payload"
 
 let findingSequence = 0
 const emptyDraft = (): FindingDraft => ({ intent: "should_fix", category: "correctness", feedback: "" })
@@ -131,9 +139,14 @@ function App() {
   const [diffs, setDiffs] = useState<LoadState<DiffGroup[]>>({ status: "idle" })
   const [diffAttempt, setDiffAttempt] = useState(0)
   const [diffView, setDiffView] = useState<DiffView>(() => loadPreferences().diffView)
+  const [sidebarWidth, setSidebarWidth] = useState(() => loadPreferences().sidebarWidth)
+  const [seenFiles, setSeenFiles] = useState(() => loadSeenFiles())
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null)
   const [findings, setFindings] = useState<Finding[]>([])
   const [summary, setSummary] = useState("")
+  const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([])
+  const [liveError, setLiveError] = useState<string | null>(null)
+  const [liveSending, setLiveSending] = useState<"message" | "batch" | null>(null)
   const [submitting, setSubmitting] = useState<"submit" | "cancel" | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [terminal, setTerminal] = useState<TerminalState>(null)
@@ -141,11 +154,29 @@ function App() {
   useEffect(() => {
     let active = true
     setSession({ status: "loading" })
-    invoke<{ snapshot: Snapshot }>("get_session").then(({ snapshot }) => { if (active) setSession({ status: "ready", snapshot }) }).catch((error) => {
+    invoke<{ snapshot: Snapshot; live_session_id?: string | null }>("get_session").then(({ snapshot, live_session_id }) => { if (active) setSession({ status: "ready", snapshot, liveSessionId: live_session_id ?? null }) }).catch((error) => {
       if (active) setSession({ status: "error", message: errorMessage(error, "Unable to load the review session.") })
     })
     return () => { active = false }
   }, [sessionAttempt])
+
+  useEffect(() => {
+    if (session.status !== "ready" || !session.liveSessionId) { setLiveEvents([]); setLiveError(null); return }
+    let active = true
+    let timer: number | null = null
+    const refresh = async () => {
+      try {
+        const { events } = await invoke<{ events: LiveEvent[] }>("get_live_timeline")
+        if (active) { setLiveEvents((current) => mergeLiveEvents(current, events)); setLiveError(null) }
+      } catch (error) {
+        if (active) setLiveError(errorMessage(error, "Unable to refresh the live session."))
+      } finally {
+        if (active) timer = window.setTimeout(() => void refresh(), 750)
+      }
+    }
+    void refresh()
+    return () => { active = false; if (timer !== null) window.clearTimeout(timer) }
+  }, [session])
 
   useEffect(() => {
     if (session.status !== "ready") return
@@ -195,10 +226,69 @@ function App() {
     savePreferences({ diffView: next })
   }
 
+  function resizeSidebar(width: number) {
+    setSidebarWidth(clampSidebarWidth(width))
+  }
+
+  function saveSidebarWidth(width: number) {
+    const next = clampSidebarWidth(width)
+    setSidebarWidth(next)
+    savePreferences({ sidebarWidth: next })
+  }
+
+  function fileSeenKey(file: ChangedFile) {
+    const worktree = session.status === "ready" ? session.snapshot.repository.worktree : ""
+    return `${worktree}\0${file.revision_oid}\0${file.path}`
+  }
+
+  function isFileSeen(file: ChangedFile) {
+    return seenFiles.has(fileSeenKey(file))
+  }
+
+  function changeFileSeen(file: ChangedFile, seen: boolean) {
+    const next = new Set(seenFiles)
+    if (seen) next.add(fileSeenKey(file)); else next.delete(fileSeenKey(file))
+    if (seen && lineSelection?.path === file.path) setLineSelection(null)
+    setSeenFiles(next)
+    saveSeenFiles(next)
+  }
+
   function jumpToFile(path: string) {
+    const file = files.status === "ready" ? files.data.find((item) => item.path === path) : null
+    if (file && isFileSeen(file)) changeFileSeen(file, false)
     setSelectedPath(path)
     const section = [...document.querySelectorAll<HTMLElement>("[data-file-path]")].find((item) => item.dataset.filePath === path)
     section?.scrollIntoView({ block: "start" })
+  }
+
+  async function sendLiveMessage(feedback: string, anchor: Anchor | null) {
+    if (session.status !== "ready" || !session.liveSessionId || liveSending !== null) return false
+    setLiveError(null); setLiveSending("message")
+    try {
+      const event = await invoke<LiveEvent>("send_live_message", { request: { feedback, anchor } })
+      setLiveEvents((events) => events.some((item) => item.event_id === event.event_id) ? events : [...events, event])
+      return true
+    } catch (error) {
+      setLiveError(errorMessage(error, "Unable to send feedback to the agent.")); return false
+    } finally { setLiveSending(null) }
+  }
+
+  async function sendBatch() {
+    if (session.status !== "ready" || !session.liveSessionId || findings.length === 0 || liveSending !== null) return
+    setLiveError(null); setLiveSending("batch")
+    const sentFindings = findings
+    const sentByKey = new Map(sentFindings.map((finding) => [finding.key, finding]))
+    const sentSummary = summary
+    try {
+      const event = await invoke<LiveEvent>("send_feedback_batch", { request: { summary: sentSummary.trim() || null, findings: sentFindings.map(({ key: _key, ...item }) => item) } })
+      setLiveEvents((events) => events.some((item) => item.event_id === event.event_id) ? events : [...events, event])
+      setFindings((current) => current.filter((finding) => {
+        const sent = sentByKey.get(finding.key)
+        return !sent || JSON.stringify(finding) !== JSON.stringify(sent)
+      }))
+      setSummary((current) => current === sentSummary ? "" : current)
+    } catch (error) { setLiveError(errorMessage(error, "Unable to send the feedback batch.")) }
+    finally { setLiveSending(null) }
   }
 
   async function finalize() {
@@ -222,29 +312,31 @@ function App() {
 
   if (terminal) return <TerminalView state={terminal} theme={theme} onTheme={switchTheme} />
   const snapshot = session.status === "ready" ? session.snapshot : null
+  const liveSessionId = session.status === "ready" ? session.liveSessionId : null
   const selectedCommit = scopeOid ? snapshot?.commits.find((commit) => commit.oid === scopeOid) : null
 
   return <div className="app-shell">
     <a href="#diff-view" className="skip-link">Skip to Diff</a>
     <Header theme={theme} onTheme={switchTheme} snapshot={snapshot} />
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
-      <main className="workspace" aria-label="Code review workspace">
-        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} />
-        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onRetry={() => setDiffAttempt((n) => n + 1)} />
-        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
+      <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
+        <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
+        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} onSendNow={liveSessionId ? sendLiveMessage : null} liveSending={liveSending === "message"} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} liveSessionId={liveSessionId} liveEvents={liveEvents} liveError={liveError} onSendNow={sendLiveMessage} liveSending={liveSending === "message"} />
       </main>}
     <footer className="statusbar">
-      {actionError && <span className="status-error" role="alert">{actionError}</span>}
+      {(actionError || liveError) && <span className="status-error" role="alert">{actionError || liveError}</span>}
       <span className="status-item"><strong>{files.status === "ready" ? files.data.length : 0}</strong> changed files</span>
       <span className="status-item"><span className="dot dot-red" /><strong>{findings.filter((f) => f.intent === "must_fix").length}</strong> must fix</span>
       <span className="status-item"><strong>{findings.length}</strong> findings</span>
       <span className="status-spacer" />
       <Badge variant="outline">{findings.every((f) => f.observation.trim() && f.requested_change.trim()) ? "Payload Valid" : "Drafts Open"}</Badge>
+      {liveSessionId && <Button type="button" variant="outline" size="sm" onClick={() => void sendBatch()} disabled={findings.length === 0 || liveSending !== null || submitting !== null}>{liveSending === "batch" && <LoaderCircle className="icon-sm spin" />}Send Batch ({findings.length})</Button>}
       <AlertDialog>
         <AlertDialogTrigger asChild><Button type="button" variant="ghost" size="sm" disabled={submitting !== null}>Cancel Review</Button></AlertDialogTrigger>
-        <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Cancel This Review?</AlertDialogTitle><AlertDialogDescription>Your findings will not be submitted. This ends the review session.</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep Reviewing</AlertDialogCancel><AlertDialogAction onClick={() => void cancelReview()}>Cancel Review</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
+        <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>Cancel This Review?</AlertDialogTitle><AlertDialogDescription>{liveSessionId ? "This ends the live session. Feedback already sent to the agent remains delivered; staged findings will not be sent." : "Your findings will not be submitted. This ends the review session."}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>Keep Reviewing</AlertDialogCancel><AlertDialogAction onClick={() => void cancelReview()}>Cancel Review</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
       </AlertDialog>
-      <Button type="button" size="sm" onClick={() => void finalize()} disabled={submitting !== null || session.status !== "ready"}>{submitting === "submit" ? <LoaderCircle className="icon-sm spin" /> : <Send className="icon-sm" />}Submit Feedback <ChevronRight className="icon-sm" /></Button>
+      <Button type="button" size="sm" onClick={() => void finalize()} disabled={submitting !== null || liveSending !== null || session.status !== "ready"}>{submitting === "submit" ? <LoaderCircle className="icon-sm spin" /> : <Send className="icon-sm" />}{liveSessionId ? "Finish Session" : "Submit Feedback"} <ChevronRight className="icon-sm" /></Button>
     </footer>
   </div>
 }
@@ -263,8 +355,8 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
   </header>
 }
 
-function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onFileChange, onRetryFiles, findings }: {
-  snapshot: Snapshot | null; scopeOid: string | null; onScopeChange: (oid: string | null) => void; files: LoadState<ChangedFile[]>; selectedPath: string | null; onFileChange: (path: string) => void; onRetryFiles: () => void; findings: Finding[]
+function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onFileChange, onRetryFiles, findings, isFileSeen, width, onWidthChange, onWidthCommit }: {
+  snapshot: Snapshot | null; scopeOid: string | null; onScopeChange: (oid: string | null) => void; files: LoadState<ChangedFile[]>; selectedPath: string | null; onFileChange: (path: string) => void; onRetryFiles: () => void; findings: Finding[]; isFileSeen: (file: ChangedFile) => boolean; width: number; onWidthChange: (width: number) => void; onWidthCommit: (width: number) => void
 }) {
   const scopes = [{ oid: null, subject: "All Commits" }, ...(snapshot?.commits ?? []).map((commit) => ({ oid: commit.oid, subject: commit.subject }))]
   return <aside className="sidebar" aria-label="Review scope and changed files">
@@ -282,9 +374,43 @@ function ScopePane({ snapshot, scopeOid, onScopeChange, files, selectedPath, onF
       <div className="panel-heading files-heading"><span>Changed Files</span>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}</div>
       {(files.status === "idle" || files.status === "loading") && <div className="file-tree"><ListSkeleton rows={6} /></div>}
       {files.status === "error" && <div className="file-tree"><InlineError message={files.message} onRetry={onRetryFiles} /></div>}
-      {files.status === "ready" && <ChangedFileTree files={files.data} selectedPath={selectedPath} onFileChange={onFileChange} />}
+      {files.status === "ready" && <ChangedFileTree files={files.data} selectedPath={selectedPath} isFileSeen={isFileSeen} onFileChange={onFileChange} />}
     </div>
+    <SidebarResizeHandle width={width} onWidthChange={onWidthChange} onWidthCommit={onWidthCommit} />
   </aside>
+}
+
+function SidebarResizeHandle({ width, onWidthChange, onWidthCommit }: { width: number; onWidthChange: (width: number) => void; onWidthCommit: (width: number) => void }) {
+  function beginResize(event: React.PointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const startX = event.clientX
+    const startWidth = event.currentTarget.parentElement?.getBoundingClientRect().width ?? width
+    let nextWidth = startWidth
+    const move = (moveEvent: PointerEvent) => {
+      nextWidth = clampSidebarWidth(startWidth + moveEvent.clientX - startX)
+      onWidthChange(nextWidth)
+    }
+    const finish = () => {
+      document.body.classList.remove("resizing-sidebar")
+      window.removeEventListener("pointermove", move)
+      window.removeEventListener("pointerup", finish)
+      window.removeEventListener("pointercancel", finish)
+      onWidthCommit(nextWidth)
+    }
+    document.body.classList.add("resizing-sidebar")
+    window.addEventListener("pointermove", move)
+    window.addEventListener("pointerup", finish)
+    window.addEventListener("pointercancel", finish)
+  }
+  function resizeWithKeyboard(event: React.KeyboardEvent<HTMLDivElement>) {
+    const step = event.shiftKey ? 48 : 16
+    const next = event.key === "ArrowLeft" ? width - step : event.key === "ArrowRight" ? width + step : event.key === "Home" ? SIDEBAR_WIDTH.min : event.key === "End" ? SIDEBAR_WIDTH.max : null
+    if (next === null) return
+    event.preventDefault()
+    onWidthCommit(next)
+  }
+  return <div className="sidebar-resize-handle" role="separator" aria-label="Resize changed-files sidebar" aria-orientation="vertical" aria-valuemin={SIDEBAR_WIDTH.min} aria-valuemax={SIDEBAR_WIDTH.max} aria-valuenow={width} tabIndex={0} onPointerDown={beginResize} onKeyDown={resizeWithKeyboard} onDoubleClick={() => onWidthCommit(SIDEBAR_WIDTH.default)} />
 }
 
 function buildFileTree(files: ChangedFile[]) {
@@ -306,7 +432,7 @@ function buildFileTree(files: ChangedFile[]) {
   return root
 }
 
-function ChangedFileTree({ files, selectedPath, onFileChange }: { files: ChangedFile[]; selectedPath: string | null; onFileChange: (path: string) => void }) {
+function ChangedFileTree({ files, selectedPath, isFileSeen, onFileChange }: { files: ChangedFile[]; selectedPath: string | null; isFileSeen: (file: ChangedFile) => boolean; onFileChange: (path: string) => void }) {
   const tree = useMemo(() => buildFileTree(files), [files])
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set())
   const toggleDirectory = (path: string) => setCollapsed((current) => {
@@ -314,19 +440,22 @@ function ChangedFileTree({ files, selectedPath, onFileChange }: { files: Changed
     if (next.has(path)) next.delete(path); else next.add(path)
     return next
   })
-  return <div className="file-tree" role="tree" aria-label="Changed files"><FileTreeEntries directory={tree} collapsed={collapsed} selectedPath={selectedPath} onToggle={toggleDirectory} onFileChange={onFileChange} /></div>
+  return <div className="file-tree" role="tree" aria-label="Changed files"><FileTreeEntries directory={tree} collapsed={collapsed} selectedPath={selectedPath} isFileSeen={isFileSeen} onToggle={toggleDirectory} onFileChange={onFileChange} /></div>
 }
 
-function FileTreeEntries({ directory, collapsed, selectedPath, onToggle, onFileChange }: { directory: FileTreeDirectory; collapsed: Set<string>; selectedPath: string | null; onToggle: (path: string) => void; onFileChange: (path: string) => void }) {
+function FileTreeEntries({ directory, collapsed, selectedPath, isFileSeen, onToggle, onFileChange }: { directory: FileTreeDirectory; collapsed: Set<string>; selectedPath: string | null; isFileSeen: (file: ChangedFile) => boolean; onToggle: (path: string) => void; onFileChange: (path: string) => void }) {
   const directories = [...directory.directories.values()].sort((left, right) => left.name.localeCompare(right.name))
   const files = [...directory.files].sort((left, right) => left.path.localeCompare(right.path))
   return <>{directories.map((child) => {
     const expanded = !collapsed.has(child.path)
     return <div className="file-tree-directory" key={child.path}>
       <Button type="button" variant="ghost" className="file-folder-row" role="treeitem" aria-expanded={expanded} onClick={() => onToggle(child.path)} title={`${expanded ? "Collapse" : "Expand"} ${child.path}`}><ChevronRight className="icon-sm folder-chevron" /><Folder className="icon-sm" /><span className="mono truncate">{child.name}</span></Button>
-      {expanded && <div className="file-tree-children" role="group"><FileTreeEntries directory={child} collapsed={collapsed} selectedPath={selectedPath} onToggle={onToggle} onFileChange={onFileChange} /></div>}
+      {expanded && <div className="file-tree-children" role="group"><FileTreeEntries directory={child} collapsed={collapsed} selectedPath={selectedPath} isFileSeen={isFileSeen} onToggle={onToggle} onFileChange={onFileChange} /></div>}
     </div>
-  })}{files.map((file) => <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span></Button>)}</>
+  })}{files.map((file) => {
+    const seen = isFileSeen(file)
+    return <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""} ${seen ? "seen" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={`${file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}${seen ? " — Seen; click to show" : ""}`}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span>{seen && <Check className="icon-sm seen-check" aria-label="Seen" />}</Button>
+  })}</>
 }
 
 function selectedRows(selection: LineSelection | null, diff: DiffData | null) {
@@ -383,12 +512,30 @@ function splitRows(lines: DiffLine[]): SplitRow[] {
   return rows
 }
 
-function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, selection, onSelectionChange, onFileVisible, onSave, onRetry }: {
-  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onRetry: () => void
+const emptyContextGap = (): ContextGap => ({ fromStart: [], fromEnd: [], totalAvailable: null, loading: null, error: null })
+const contextGapKey = (commitOid: string | null, path: string, gapIndex: number) => `${commitOid ?? "range"}\0${path}\0${gapIndex}`
+const contextBeforeHunk = (hunk: DiffHunk, previous?: DiffHunk) => {
+  const oldLower = previous ? previous.old_start + previous.old_lines : 1
+  const newLower = previous ? previous.new_start + previous.new_lines : 1
+  return Math.min(Math.max(0, hunk.old_start - oldLower), Math.max(0, hunk.new_start - newLower))
+}
+const mayHaveContextAfter = (hunk: DiffHunk) => {
+  let contextLines = 0
+  for (let index = hunk.lines.length - 1; index >= 0; index -= 1) {
+    if (hunk.lines[index].kind === "no_newline_marker") continue
+    if (hunk.lines[index].kind !== "context") break
+    contextLines += 1
+  }
+  return contextLines >= 3
+}
+
+function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, onSendNow, liveSending, onRetry }: {
+  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; onSendNow: ((feedback: string, anchor: Anchor | null) => Promise<boolean>) | null; liveSending: boolean; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
   const [draftError, setDraftError] = useState("")
+  const [contextGaps, setContextGaps] = useState<Record<string, ContextGap>>({})
   const anchorRef = useRef<LineSelection | null>(null)
   const draggingRef = useRef(false)
   const selectionRef = useRef(selection); selectionRef.current = selection
@@ -401,6 +548,11 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, sele
     const feedback = draft.feedback.trim()
     if (!selectedAnchor || !feedback) { setDraftError("Add feedback before saving."); return }
     onSave({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, requested_change: feedback, anchor: selectedAnchor }); closeComposer()
+  }
+  async function sendDraftNow() {
+    const feedback = draft.feedback.trim()
+    if (!selectedAnchor || !feedback || !onSendNow) { setDraftError("Add feedback before sending."); return }
+    if (await onSendNow(feedback, selectedAnchor)) closeComposer()
   }
   function beginSelection(path: string, commitOid: string | null, hunkIndex: number, lineIndex: number, shiftKey: boolean, preferredSide?: "old" | "new") {
     const current = selectionRef.current
@@ -440,10 +592,39 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, sele
   }, [])
   useEffect(() => { if (composerOpen) document.getElementById("inline-feedback")?.focus() }, [composerOpen])
   useEffect(() => { draggingRef.current = false; document.body.classList.remove("selecting-lines"); setComposerOpen(false); setDraft(emptyDraft()); onSelectionChange(null) }, [scopeOid, view])
+  useEffect(() => { setContextGaps({}) }, [scopeOid])
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && composerOpen) { event.preventDefault(); closeComposer() } }
     window.addEventListener("keydown", escape); return () => window.removeEventListener("keydown", escape)
   })
+
+  async function expandContext(group: DiffGroup, data: DiffData, hunkIndex: number, direction: ContextDirection) {
+    const gapIndex = direction === "above" ? hunkIndex : hunkIndex + 1
+    const key = contextGapKey(group.commit?.oid ?? null, data.file.path, gapIndex)
+    const current = contextGaps[key] ?? emptyContextGap()
+    const revealed = current.fromStart.length + current.fromEnd.length
+    const remaining = current.totalAvailable === null ? CONTEXT_EXPANSION_STEP : Math.max(0, current.totalAvailable - revealed)
+    if (current.loading || remaining === 0) return
+    const sideOffset = direction === "below" ? current.fromStart.length : current.fromEnd.length
+    const count = Math.min(CONTEXT_EXPANSION_STEP, remaining)
+    setContextGaps((gaps) => ({ ...gaps, [key]: { ...current, loading: direction, error: null } }))
+    try {
+      const response = await invoke<FileContextResponse>("get_file_context", { request: { path: data.file.path, commit_oid: group.commit?.oid ?? null, hunk_index: hunkIndex, direction, offset: sideOffset, count } })
+      setContextGaps((gaps) => {
+        const latest = gaps[key] ?? current
+        return { ...gaps, [key]: {
+          ...latest,
+          fromStart: direction === "below" ? [...latest.fromStart, ...response.lines] : latest.fromStart,
+          fromEnd: direction === "above" ? [...response.lines, ...latest.fromEnd] : latest.fromEnd,
+          totalAvailable: response.total_available,
+          loading: null,
+          error: null,
+        } }
+      })
+    } catch (error) {
+      setContextGaps((gaps) => ({ ...gaps, [key]: { ...(gaps[key] ?? current), loading: null, error: errorMessage(error, "Unable to load more context.") } }))
+    }
+  }
 
   function updateVisibleFile(container: HTMLDivElement) {
     const sections = [...container.querySelectorAll<HTMLElement>("[data-file-path]")]
@@ -469,7 +650,41 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, sele
     if (!composerOpen || selection?.path !== data.file.path || selection.commitOid !== (group.commit?.oid ?? null) || selection.hunkIndex !== hunkIndex || !selectedAnchor) return null
     const high = Math.max(selection.startIndex, selection.endIndex)
     if (!indices.includes(high)) return null
-    return <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, selectedDiff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} />
+    return <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, selectedDiff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} onSendNow={onSendNow ? sendDraftNow : null} sending={liveSending} />
+  }
+
+  const renderExpandedContext = (path: string, lines: DiffLine[], keyPrefix: string) => view === "unified" ?
+    <div className="diff-table expanded-context-lines">{lines.map((line) => <ExpandedContextRow key={`${keyPrefix}:${line.old_line}:${line.new_line}`} path={path} line={line} />)}</div> :
+    <div className="split-diff-table expanded-context-lines">{lines.map((line) => <div className="split-diff-row" key={`${keyPrefix}:${line.old_line}:${line.new_line}`}><div className="split-diff-cell"><ExpandedContextRow path={path} line={line} side="old" /></div><div className="split-diff-cell"><ExpandedContextRow path={path} line={line} side="new" /></div></div>)}</div>
+
+  const renderContextGap = (group: DiffGroup, data: DiffData, gapIndex: number) => {
+    const beforeHunkIndex = gapIndex > 0 ? gapIndex - 1 : null
+    const afterHunkIndex = gapIndex < data.patch.hunks.length ? gapIndex : null
+    const beforeHunk = beforeHunkIndex === null ? undefined : data.patch.hunks[beforeHunkIndex]
+    const afterHunk = afterHunkIndex === null ? undefined : data.patch.hunks[afterHunkIndex]
+    const exactAvailable = afterHunk ? contextBeforeHunk(afterHunk, beforeHunk) : null
+    const key = contextGapKey(group.commit?.oid ?? null, data.file.path, gapIndex)
+    const gap = contextGaps[key] ?? emptyContextGap()
+    const totalAvailable = gap.totalAvailable ?? exactAvailable
+    const remaining = totalAvailable === null ? null : Math.max(0, totalAvailable - gap.fromStart.length - gap.fromEnd.length)
+    const canRevealAbove = afterHunkIndex !== null && (remaining === null || remaining > 0) && (exactAvailable === null || exactAvailable > 0)
+    const canRevealBelow = beforeHunkIndex !== null && (remaining === null || remaining > 0) && (afterHunk ? (exactAvailable ?? 0) > 0 : mayHaveContextAfter(beforeHunk!))
+    if (!gap.fromStart.length && !gap.fromEnd.length && !canRevealAbove && !canRevealBelow && !gap.error) return null
+    const lineCount = Math.min(CONTEXT_EXPANSION_STEP, remaining ?? CONTEXT_EXPANSION_STEP)
+    return <div className="context-gap" role="rowgroup" aria-label="Collapsed unchanged lines">
+      {gap.fromStart.length > 0 && renderExpandedContext(data.file.path, gap.fromStart, `${key}:start`)}
+      {(canRevealAbove || canRevealBelow || gap.error) && <div className="context-expander" role="row">
+        <div className="context-expander-cell" role="cell">
+          <div className="context-expander-actions">
+            {canRevealBelow && <Button type="button" variant="ghost" size="sm" disabled={gap.loading !== null} onClick={() => void expandContext(group, data, beforeHunkIndex!, "below")} aria-label={`Show ${lineCount} lines below`}><ChevronsDown className="icon-sm" />{gap.loading === "below" && <LoaderCircle className="icon-sm spin" />}Show {lineCount} Lines Below</Button>}
+            <span className="context-hidden-count">{remaining === null ? "More context" : `${remaining} hidden ${remaining === 1 ? "line" : "lines"}`}</span>
+            {canRevealAbove && <Button type="button" variant="ghost" size="sm" disabled={gap.loading !== null} onClick={() => void expandContext(group, data, afterHunkIndex!, "above")} aria-label={`Show ${lineCount} lines above`}><ChevronsUp className="icon-sm" />{gap.loading === "above" && <LoaderCircle className="icon-sm spin" />}Show {lineCount} Lines Above</Button>}
+          </div>
+          {gap.error && <span className="context-error" role="alert">{gap.error}</span>}
+        </div>
+      </div>}
+      {gap.fromEnd.length > 0 && renderExpandedContext(data.file.path, gap.fromEnd, `${key}:end`)}
+    </div>
   }
 
   return <section id="diff-view" className="diff-pane" aria-labelledby="diff-heading" tabIndex={-1}>
@@ -486,17 +701,22 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, sele
         {group.diffs.map((data) => {
           const commitOid = group.commit?.oid ?? null
           const sectionId = fileSectionId(data.file.path, commitOid)
-          return <section id={sectionId} data-file-path={data.file.path} className="diff-file-section" key={`${commitOid ?? "range"}:${data.file.path}`} aria-labelledby={`${sectionId}-heading`}>
-            <div className={`diff-file-heading commit-${group.colorIndex + 1}`}><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" /><Badge variant="outline">{titleCase(data.file.status)}</Badge></div>
-            {data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
-            {!data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
-            {!data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
+          const seen = isFileSeen(data.file)
+          return <section id={sectionId} data-file-path={data.file.path} className={`diff-file-section ${seen ? "seen" : ""}`} key={`${commitOid ?? "range"}:${data.file.path}`} aria-labelledby={`${sectionId}-heading`}>
+            <div className={`diff-file-heading commit-${group.colorIndex + 1}`}><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" />{seen ? <Badge variant="outline" className="seen-badge"><Check className="icon-sm" />Seen</Badge> : <Badge variant="outline">{titleCase(data.file.status)}</Badge>}<Button type="button" variant="ghost" size="sm" onClick={() => onFileSeenChange(data.file, !seen)}>{seen ? "Show File" : "Mark Seen"}</Button></div>
+            {!seen && data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
+            {!seen && !data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
+            {!seen && !data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
               {view === "split" && <div className="split-column-headings" role="row"><span role="columnheader">Before</span><span role="columnheader">After</span></div>}
-              {data.patch.hunks.map((hunk, hunkIndex) => <div key={`${hunk.header}-${hunkIndex}`} role="rowgroup">
-                <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
-                {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
-                  <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
-              </div>)}
+              {renderContextGap(group, data, 0)}
+              {data.patch.hunks.map((hunk, hunkIndex) => <Fragment key={`${hunk.header}-${hunkIndex}`}>
+                <div role="rowgroup">
+                  <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
+                  {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
+                    <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
+                </div>
+                {renderContextGap(group, data, hunkIndex + 1)}
+              </Fragment>)}
             </div>}
           </section>
         })}
@@ -515,13 +735,21 @@ function DiffRow({ path, line, side, colorIndex, selected, rangeStart, rangeEnd,
   </div>
 }
 
-function InlineComposer({ anchor, sideLabel, count, draft, error, onDraft, onClose, onSave }: { anchor: Anchor; sideLabel: "old" | "new" | "mixed"; count: number; draft: FindingDraft; error: string; onDraft: (draft: FindingDraft) => void; onClose: () => void; onSave: () => void }) {
+function ExpandedContextRow({ path, line, side }: { path: string; line: DiffLine; side?: "old" | "new" }) {
+  const displayLine = side === "old" ? line.old_line : line.new_line ?? line.old_line
+  const highlighted = highlightCode(path, line.content)
+  return <div className={`diff-row expanded-context-row ${side ? "split-side" : ""} context`} role="row" aria-label={`${side ? `${titleCase(side)} side, ` : ""}expanded context line ${displayLine}`}>
+    {side ? <span className="line-no" role="cell">{displayLine}</span> : <><span className="line-no" role="cell">{line.old_line}</span><span className="line-no" role="cell">{line.new_line}</span></>}<span className="sign" aria-hidden="true"> </span><span className="code-cell" role="cell">{highlighted === null ? line.content || " " : <span className={`syntax language-${syntaxForPath(path)}`} dangerouslySetInnerHTML={{ __html: highlighted }} />}</span>
+  </div>
+}
+
+function InlineComposer({ anchor, sideLabel, count, draft, error, onDraft, onClose, onSave, onSendNow, sending }: { anchor: Anchor; sideLabel: "old" | "new" | "mixed"; count: number; draft: FindingDraft; error: string; onDraft: (draft: FindingDraft) => void; onClose: () => void; onSave: () => void; onSendNow: (() => void) | null; sending: boolean }) {
   return <div className="inline-composer-row"><div className="inline-composer-wrap"><div className="composer">
     <div className="composer-anchor"><MapPin className="icon-sm" /><span>{sideLabel} · {anchorLabel(anchor)}</span><span className="toolbar-spacer" />{anchor.commit_oid && <span>commit {shortOid(anchor.commit_oid)}</span>}<Button type="button" variant="ghost" size="icon" className="composer-close" onClick={onClose} aria-label="Close inline finding"><X className="icon-sm" /></Button></div>
     <div className="inline-composer-body" onKeyDown={(event) => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); onSave() } }}>
       <div className="inline-meta-fields"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => onDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => onDraft({ ...draft, category: value as Category })} /></div>
       <div className="field inline-feedback-field"><Label htmlFor="inline-feedback">Feedback</Label><Textarea id="inline-feedback" value={draft.feedback} onChange={(event) => onDraft({ ...draft, feedback: event.target.value })} placeholder="Describe what you found and what should change…" /><span className="field-help">Include enough context and a clear outcome for the coding agent.</span></div>
-      <div className="composer-actions">{error ? <span className="form-error" role="alert">{error}</span> : <span className="muted">Anchored to {count} selected {count === 1 ? "row" : "rows"}</span>}<span className="muted"><kbd>Esc</kbd> close</span><span className="muted"><kbd>⌘/Ctrl ↵</kbd> save</span><Button type="button" size="sm" onClick={onSave}>Save Finding</Button></div>
+      <div className="composer-actions">{error ? <span className="form-error" role="alert">{error}</span> : <span className="muted">Anchored to {count} selected {count === 1 ? "row" : "rows"}</span>}<span className="muted"><kbd>Esc</kbd> close</span><span className="muted"><kbd>⌘/Ctrl ↵</kbd> save</span>{onSendNow && <Button type="button" variant="outline" size="sm" disabled={sending} onClick={onSendNow}>{sending && <LoaderCircle className="icon-sm spin" />}Send Now</Button>}<Button type="button" size="sm" onClick={onSave}>{onSendNow ? "Add to Batch" : "Save Finding"}</Button></div>
     </div>
   </div></div></div>
 }
@@ -530,21 +758,98 @@ function FieldSelect({ label, value, values, onValue }: { label: string; value: 
   return <div className="field"><Label>{label}</Label><Select value={value} onValueChange={onValue}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{values.map((item) => <SelectItem key={item} value={item}>{titleCase(item)}</SelectItem>)}</SelectContent></Select></div>
 }
 
-function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void }) {
+function ReviewPane({ snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove, liveSessionId, liveEvents, liveError, onSendNow, liveSending }: { snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void; liveSessionId: string | null; liveEvents: LiveEvent[]; liveError: string | null; onSendNow: (feedback: string, anchor: Anchor | null) => Promise<boolean>; liveSending: boolean }) {
   const [tab, setTab] = useState<PanelTab>("findings")
   const [generalOpen, setGeneralOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
   const payload = useMemo(() => ({ summary: summary.trim() || null, snapshot: snapshot ? { worktree: snapshot.repository.worktree, range: snapshot.range, commit_oid: scopeOid } : null, findings: findings.map(({ key: _key, ...finding }) => finding) }), [summary, snapshot, scopeOid, findings])
   const ready = findings.every((item) => item.observation.trim() && item.requested_change.trim())
+  const tabs: PanelTab[] = liveSessionId ? ["findings", "session", "general", "payload"] : ["findings", "general", "payload"]
   function saveGeneral() { const feedback = draft.feedback.trim(); if (!feedback) return; onAdd({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, requested_change: feedback, anchor: null }); setDraft(emptyDraft()); setGeneralOpen(false) }
+  async function sendGeneralNow() { const feedback = draft.feedback.trim(); if (!feedback) return; if (await onSendNow(feedback, null)) { setDraft(emptyDraft()); setGeneralOpen(false); setTab("session") } }
   return <aside className="review-panel" aria-label="Review findings">
-    <div className="panel-tabs" role="tablist" aria-label="Review panel">{(["findings", "general", "payload"] as const).map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{titleCase(name)}{name === "findings" && <Badge>{findings.length}</Badge>}</Button>)}</div>
+    <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{titleCase(name)}{name === "findings" && <Badge>{findings.length}</Badge>}{name === "session" && <Badge>{liveEvents.filter((event) => event.type !== "session.started").length}</Badge>}</Button>)}</div>
     <div className="review-scroll">
-      {tab === "findings" && <><div className="quality-hint"><Check className="icon-sm" /><span>Findings include evidence, requested action, stable code anchors & the attributed commit.</span></div><section className="review-section"><div className="section-label"><span>Saved Findings</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">No saved findings yet.</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>}
-      {tab === "general" && <><section className="review-section"><div className="section-label"><span>Review Summary</span><span>Selected scope</span></div><div className="field"><Label htmlFor="summary">What should the agent understand overall?</Label><Textarea id="summary" className="summary-editor" value={summary} onChange={(event) => onSummaryChange(event.target.value)} placeholder="Summarize the review outcome…" /><span className="field-help">This becomes the top-level payload summary.</span></div></section><section className="review-section"><div className="section-label"><span>General Finding</span></div>{!generalOpen ? <Button type="button" variant="outline" onClick={() => setGeneralOpen(true)}>Add General Finding</Button> : <div className="composer general-composer"><div className="composer-body"><div className="field-row"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => setDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => setDraft({ ...draft, category: value as Category })} /></div><div className="field"><Label htmlFor="general-feedback">Feedback</Label><Textarea id="general-feedback" value={draft.feedback} onChange={(event) => setDraft({ ...draft, feedback: event.target.value })} placeholder="Describe what you found and what should change…" /><span className="field-help">Include enough context and a clear outcome for the coding agent.</span></div><div className="composer-actions"><Button type="button" variant="ghost" size="sm" onClick={() => { setGeneralOpen(false); setDraft(emptyDraft()) }}>Cancel</Button><Button type="button" size="sm" onClick={saveGeneral}>Save Finding</Button></div></div></div>}</section></>}
+      {tab === "findings" && <><div className="quality-hint"><Check className="icon-sm" /><span>{liveSessionId ? "Saved findings are staged until you send the batch." : "Findings include evidence, requested action, stable code anchors & the attributed commit."}</span></div><section className="review-section"><div className="section-label"><span>{liveSessionId ? "Batch Tray" : "Saved Findings"}</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div></article>)}{findings.length === 0 && <p className="empty-copy">{liveSessionId ? "No findings staged for the next batch." : "No saved findings yet."}</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>}
+      {tab === "session" && liveSessionId && <LiveTimeline sessionId={liveSessionId} events={liveEvents} error={liveError} />}
+      {tab === "general" && <><section className="review-section"><div className="section-label"><span>Review Summary</span><span>Selected scope</span></div><div className="field"><Label htmlFor="summary">What should the agent understand overall?</Label><Textarea id="summary" className="summary-editor" value={summary} onChange={(event) => onSummaryChange(event.target.value)} placeholder="Summarize the review outcome…" /><span className="field-help">This becomes the top-level payload summary.</span></div></section><section className="review-section"><div className="section-label"><span>General Finding</span></div>{!generalOpen ? <Button type="button" variant="outline" onClick={() => setGeneralOpen(true)}>Add General Finding</Button> : <div className="composer general-composer"><div className="composer-body"><div className="field-row"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => setDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => setDraft({ ...draft, category: value as Category })} /></div><div className="field"><Label htmlFor="general-feedback">Feedback</Label><Textarea id="general-feedback" value={draft.feedback} onChange={(event) => setDraft({ ...draft, feedback: event.target.value })} placeholder="Describe what you found and what should change…" /><span className="field-help">Include enough context and a clear outcome for the coding agent.</span></div><div className="composer-actions"><Button type="button" variant="ghost" size="sm" onClick={() => { setGeneralOpen(false); setDraft(emptyDraft()) }}>Cancel</Button>{liveSessionId && <Button type="button" variant="outline" size="sm" disabled={liveSending} onClick={() => void sendGeneralNow()}>{liveSending && <LoaderCircle className="icon-sm spin" />}Send Now</Button>}<Button type="button" size="sm" onClick={saveGeneral}>{liveSessionId ? "Add to Batch" : "Save Finding"}</Button></div></div></div>}</section></>}
       {tab === "payload" && <><section className="review-section"><div className="section-label"><span>Payload Readiness</span><Badge className={ready ? "badge-green" : "badge-warning"}>{ready ? "Valid" : "Needs Attention"}</Badge></div><div className="check-list"><ReadinessItem ready={Boolean(snapshot)} title="Stable snapshot" detail="Review range and commit object IDs are captured." /><ReadinessItem ready={ready} title="Actionable requests" detail="Every finding has a requested change." /><ReadinessItem ready={true} title="No drafts" detail="Only saved findings appear in this preview." /></div></section><section className="review-section"><div className="section-label"><span>JSON Draft Preview</span></div><pre className="json-view">{JSON.stringify(payload, null, 2)}</pre></section></>}
     </div>
   </aside>
+}
+
+function LiveTimeline({ sessionId, events, error }: { sessionId: string; events: LiveEvent[]; error: string | null }) {
+  const [answers, setAnswers] = useState<Record<string, string>>({})
+  const [sending, setSending] = useState<string | null>(null)
+  const [answerError, setAnswerError] = useState<string | null>(null)
+  async function sendAnswer(eventId: string) {
+    const answer = answers[eventId]?.trim()
+    if (!answer) { setAnswerError("Add an answer before sending."); return }
+    setSending(eventId); setAnswerError(null)
+    try {
+      await invoke("send_live_answer", { request: { reply_to: eventId, answer } })
+      setAnswers((current) => ({ ...current, [eventId]: "" }))
+    } catch (sendError) { setAnswerError(errorMessage(sendError, "Unable to send the answer.")) }
+    finally { setSending(null) }
+  }
+  const visible = events.filter((event) => event.type !== "session.started")
+  return <><div className="quality-hint live-session-hint"><span className="live-dot" /><span>Live MCP session <span className="mono">{sessionId.slice(0, 8)}</span></span></div><section className="review-section live-timeline" aria-label="Live agent timeline">
+    <div className="section-label"><span>Session Timeline</span><span>{visible.length}</span></div>
+    {(error || answerError) && <span className="form-error live-timeline-error" role="alert">{answerError || error}</span>}
+    {visible.map((event) => {
+      const fromAgent = event.type.startsWith("agent.")
+      const question = event.type === "agent.question.asked"
+      const answered = question && events.some((candidate) => candidate.type === "human.answer.sent" && candidate.reply_to === event.event_id)
+      const actions = Array.isArray(event.payload.actions) ? event.payload.actions.filter((item): item is string => typeof item === "string") : []
+      const questions = Array.isArray(event.payload.questions) ? event.payload.questions : []
+      const findings = Array.isArray(event.payload.findings) ? event.payload.findings.length : 0
+      const text = typeof event.payload.feedback === "string" ? event.payload.feedback : typeof event.payload.message === "string" ? event.payload.message : typeof event.payload.question === "string" ? event.payload.question : typeof event.payload.answer === "string" ? event.payload.answer : null
+      return <article className={`timeline-event ${fromAgent ? "from-agent" : "from-reviewer"}`} key={event.event_id}>
+        <div className="timeline-event-head"><Badge variant="outline">{fromAgent ? "Agent" : "Reviewer"}</Badge><strong>{liveEventTitle(event.type)}</strong><span className="toolbar-spacer" /><span className="timeline-seq mono">#{event.seq}</span></div>
+        {text && <p>{text}</p>}
+        {findings > 0 && <p>{findings} structured {findings === 1 ? "finding" : "findings"} sent.</p>}
+        {typeof event.payload.revision === "string" && <p>Revision <span className="mono">{event.payload.revision}</span> is ready for a follow-up review.</p>}
+        {Array.isArray(event.payload.changed_paths) && event.payload.changed_paths.length > 0 && <p>{event.payload.changed_paths.length} changed {event.payload.changed_paths.length === 1 ? "path" : "paths"} reported.</p>}
+        {Array.isArray(event.payload.verification) && event.payload.verification.length > 0 && <ul className="timeline-list">{event.payload.verification.map((item, index) => <li key={`${event.event_id}:verification:${index}`}>{String(item)}</li>)}</ul>}
+        {typeof event.payload.warning === "string" && event.payload.warning && <p className="timeline-warning">Warning: {event.payload.warning}</p>}
+        {actions.length > 0 && <ol className="timeline-list">{actions.map((action, index) => <li key={`${event.event_id}:action:${index}`}>{action}</li>)}</ol>}
+        {questions.length > 0 && <div className="timeline-questions">{questions.map((item, index) => {
+          const question = typeof item === "object" && item && "question" in item ? String(item.question) : String(item)
+          const blocking = typeof item === "object" && item && "blocking" in item && Boolean(item.blocking)
+          const questionId = typeof item === "object" && item && "question_id" in item && typeof item.question_id === "string" ? item.question_id : null
+          const planQuestionAnswered = questionId !== null && events.some((candidate) => candidate.type === "human.answer.sent" && candidate.reply_to === questionId)
+          return <div className="timeline-plan-question" key={questionId ?? `${event.event_id}:question:${index}`}><p>{blocking ? "Blocking: " : ""}{question}</p>{questionId && !planQuestionAnswered && <div className="timeline-answer"><Label htmlFor={`answer-${questionId}`}>Reply to Agent</Label><Textarea id={`answer-${questionId}`} value={answers[questionId] ?? ""} onChange={(change) => setAnswers((current) => ({ ...current, [questionId]: change.target.value }))} placeholder="Answer this question…" /><Button type="button" size="sm" disabled={sending !== null} onClick={() => void sendAnswer(questionId)}>{sending === questionId && <LoaderCircle className="icon-sm spin" />}Send Answer</Button></div>}{planQuestionAnswered && <Badge className="badge-green"><Check className="icon-sm" />Answered</Badge>}</div>
+        })}</div>}
+        {question && !answered && <div className="timeline-answer"><Label htmlFor={`answer-${event.event_id}`}>Reply to Agent</Label><Textarea id={`answer-${event.event_id}`} value={answers[event.event_id] ?? ""} onChange={(change) => setAnswers((current) => ({ ...current, [event.event_id]: change.target.value }))} placeholder="Answer this question…" /><Button type="button" size="sm" disabled={sending !== null} onClick={() => void sendAnswer(event.event_id)}>{sending === event.event_id && <LoaderCircle className="icon-sm spin" />}Send Answer</Button></div>}
+        {answered && <Badge className="badge-green"><Check className="icon-sm" />Answered</Badge>}
+      </article>
+    })}
+    {visible.length === 0 && <p className="empty-copy">Waiting for feedback or agent updates.</p>}
+  </section></>
+}
+
+function mergeLiveEvents(current: LiveEvent[], incoming: LiveEvent[]) {
+  const byId = new Map(current.map((event) => [event.event_id, event]))
+  for (const event of incoming) byId.set(event.event_id, event)
+  return [...byId.values()].sort((left, right) => left.seq - right.seq)
+}
+
+function liveEventTitle(kind: string) {
+  const titles: Record<string, string> = {
+    "human.message.sent": "Message Sent",
+    "human.batch.sent": "Batch Sent",
+    "human.answer.sent": "Answer Sent",
+    "agent.acknowledged": "Acknowledged",
+    "agent.plan.proposed": "Action Plan",
+    "agent.question.asked": "Question",
+    "agent.message.sent": "Message",
+    "agent.progress.updated": "Progress Update",
+    "agent.changes.ready": "Changes Ready",
+    "agent.failed": "Agent Error",
+    "session.finished": "Session Finished",
+    "session.cancelled": "Session Cancelled",
+  }
+  return titles[kind] ?? titleCase(kind.replaceAll(".", "_"))
 }
 
 function ReadinessItem({ ready, title, detail }: { ready: boolean; title: string; detail: string }) { return <div className="check-item"><span className={`check-icon ${ready ? "" : "not-ready"}`}>{ready ? "✓" : "!"}</span><span className="check-copy"><strong>{title}</strong><span>{detail}</span></span></div> }

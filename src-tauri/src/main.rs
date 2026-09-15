@@ -1,13 +1,17 @@
+mod live;
+mod mcp;
+
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
 use peeker::cli::{Cli, Command};
-use peeker::diff::{ChangeStatus, ChangedFile, FilePatch};
+use peeker::diff::{ChangeStatus, ChangedFile, FilePatch, PatchLine, PatchLineKind};
 use peeker::domain::{
     Anchor, AnchorContext, AnchorSource, Decision, DiffSide, FileIdentity, Finding,
     FindingCategory, FindingIntent, FindingKind, GitPath, ObjectId, ReviewResult, ReviewScope,
@@ -18,6 +22,7 @@ use peeker::vcs::git::GitBackend;
 use peeker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
 use peeker::vcs::{ReviewRequest, Snapshot, VcsBackend};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use uuid::Uuid;
@@ -32,6 +37,7 @@ struct SnapshotOutput<T> {
 #[derive(Serialize)]
 struct SessionResponse {
     snapshot: Snapshot,
+    live_session_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,8 +46,15 @@ struct DiffScopeRequest {
 }
 
 #[derive(Serialize)]
+struct ChangedFileResponse {
+    #[serde(flatten)]
+    file: ChangedFile,
+    revision_oid: ObjectId,
+}
+
+#[derive(Serialize)]
 struct ChangedFilesResponse {
-    files: Vec<ChangedFile>,
+    files: Vec<ChangedFileResponse>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,14 +65,55 @@ struct FileDiffRequest {
 
 #[derive(Serialize)]
 struct FileDiffResponse {
-    file: ChangedFile,
+    file: ChangedFileResponse,
     patch: FilePatch,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ContextDirection {
+    Above,
+    Below,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileContextRequest {
+    path: String,
+    commit_oid: Option<String>,
+    hunk_index: usize,
+    direction: ContextDirection,
+    offset: u32,
+    count: u32,
+}
+
+#[derive(Serialize)]
+struct FileContextResponse {
+    lines: Vec<PatchLine>,
+    total_available: u32,
 }
 
 #[derive(Debug, Deserialize)]
 struct FinalizeRequest {
     summary: Option<String>,
     findings: Vec<DraftFinding>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveMessageRequest {
+    feedback: String,
+    anchor: Option<DraftAnchor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveAnswerRequest {
+    reply_to: Uuid,
+    answer: String,
+}
+
+#[derive(Serialize)]
+struct LiveTimelineResponse {
+    session_id: Uuid,
+    events: Vec<live::LiveEvent>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +141,7 @@ struct AppState {
     review_id: Uuid,
     output: PathBuf,
     completed: AtomicBool,
+    live_session: Option<Mutex<live::LiveSession>>,
 }
 
 fn main() {
@@ -109,6 +164,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
         return Ok(0);
     }
     match cli.command {
+        Some(Command::Mcp) => {
+            mcp::run_stdio_server()?;
+            return Ok(0);
+        }
         Some(Command::Snapshot {
             repo,
             base,
@@ -154,11 +213,19 @@ fn run() -> Result<i32, Box<dyn Error>> {
         return Ok(0);
     }
 
+    let review_id = cli.live_session_id.unwrap_or_else(Uuid::now_v7);
+    let live_session = match cli.live_session_dir {
+        Some(directory) => Some(Mutex::new(live::LiveSession::create(
+            directory, review_id, &snapshot,
+        )?)),
+        None => None,
+    };
     let state = AppState {
         snapshot,
-        review_id: Uuid::now_v7(),
+        review_id,
         output: cli.output,
         completed: AtomicBool::new(false),
+        live_session,
     };
     tauri::Builder::default()
         .manage(state)
@@ -166,6 +233,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
             get_session,
             list_changed_files,
             get_file_diff,
+            get_file_context,
+            get_live_timeline,
+            send_live_message,
+            send_live_answer,
+            send_feedback_batch,
             finalize_review,
             cancel_review
         ])
@@ -177,13 +249,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    if let Err(error) = write_result(
-                        &state.output,
-                        &build_result(&state, Decision::Cancel, None, vec![]),
-                    ) {
+                    let result = build_result(&state, Decision::Cancel, None, vec![]);
+                    if let Err(error) = write_result(&state.output, &result) {
                         eprintln!("peeker: could not write cancellation result: {error}");
                         window.app_handle().exit(1);
                     } else {
+                        append_live_terminal(
+                            &state,
+                            "session.cancelled",
+                            json!({ "decision": "cancel", "findings": result.findings.len() }),
+                        );
                         window.app_handle().exit(2);
                     }
                 }
@@ -212,7 +287,28 @@ fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeekerError> {
 fn get_session(state: State<'_, AppState>) -> SessionResponse {
     SessionResponse {
         snapshot: state.snapshot.clone(),
+        live_session_id: state
+            .live_session
+            .as_ref()
+            .and_then(|session| session.lock().ok().map(|session| session.session_id())),
     }
+}
+
+fn changed_file_response(
+    repository: &Path,
+    base: &ObjectId,
+    head: &ObjectId,
+    file: ChangedFile,
+) -> Result<ChangedFileResponse, String> {
+    let (revision, path) = if file.status == ChangeStatus::Deleted {
+        (base, file.previous_path.as_deref().unwrap_or(&file.path))
+    } else {
+        (head, file.path.as_str())
+    };
+    let revision_oid = GitBackend
+        .blob_oid(repository, revision, path)
+        .map_err(|error| error.to_string())?;
+    Ok(ChangedFileResponse { file, revision_oid })
 }
 
 #[tauri::command]
@@ -221,9 +317,13 @@ fn list_changed_files(
     request: DiffScopeRequest,
 ) -> Result<ChangedFilesResponse, String> {
     let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let repository = Path::new(&state.snapshot.repository.worktree);
     let files = GitBackend
-        .changed_files(Path::new(&state.snapshot.repository.worktree), &base, &head)
-        .map_err(|error| error.to_string())?;
+        .changed_files(repository, &base, &head)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|file| changed_file_response(repository, &base, &head, file))
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ChangedFilesResponse { files })
 }
 
@@ -249,7 +349,166 @@ fn get_file_diff(
     let patch = GitBackend
         .diff_file(repository, &base, &head, Path::new(&file.path))
         .map_err(|error| error.to_string())?;
+    let file = changed_file_response(repository, &base, &head, file)?;
     Ok(FileDiffResponse { file, patch })
+}
+
+#[tauri::command]
+fn get_file_context(
+    state: State<'_, AppState>,
+    request: FileContextRequest,
+) -> Result<FileContextResponse, String> {
+    if request.count == 0 || request.count > 200 {
+        return Err("context expansion count must be between 1 and 200".to_owned());
+    }
+
+    let (base, head) = revisions_for_scope(&state, request.commit_oid.as_deref())?;
+    let repository = Path::new(&state.snapshot.repository.worktree);
+    let file = GitBackend
+        .changed_files(repository, &base, &head)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|file| file.path == request.path)
+        .ok_or_else(|| {
+            format!(
+                "{} is not changed in the selected review scope",
+                request.path
+            )
+        })?;
+    let patch = GitBackend
+        .diff_file(repository, &base, &head, Path::new(&file.path))
+        .map_err(|error| error.to_string())?;
+
+    expand_file_context(
+        repository,
+        &base,
+        &head,
+        &file,
+        &patch,
+        request.hunk_index,
+        request.direction,
+        request.offset,
+        request.count,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_file_context(
+    repository: &Path,
+    base: &ObjectId,
+    head: &ObjectId,
+    file: &ChangedFile,
+    patch: &FilePatch,
+    hunk_index: usize,
+    direction: ContextDirection,
+    offset: u32,
+    count: u32,
+) -> Result<FileContextResponse, String> {
+    let hunk = patch
+        .hunks
+        .get(hunk_index)
+        .ok_or_else(|| format!("hunk {hunk_index} does not exist for {}", file.path))?;
+    let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
+    let old_lines = if file.status == ChangeStatus::Added {
+        Vec::new()
+    } else {
+        GitBackend
+            .file_lines(repository, base, old_path)
+            .map_err(|error| error.to_string())?
+    };
+    let new_lines = if file.status == ChangeStatus::Deleted {
+        Vec::new()
+    } else {
+        GitBackend
+            .file_lines(repository, head, &file.path)
+            .map_err(|error| error.to_string())?
+    };
+
+    let old_file_end = u32::try_from(old_lines.len())
+        .map_err(|_| format!("{} has too many lines to expand", file.path))?
+        .saturating_add(1);
+    let new_file_end = u32::try_from(new_lines.len())
+        .map_err(|_| format!("{} has too many lines to expand", file.path))?
+        .saturating_add(1);
+    let (old_boundary, new_boundary, total_available) = match direction {
+        ContextDirection::Above => {
+            let old_lower = hunk_index
+                .checked_sub(1)
+                .and_then(|index| patch.hunks.get(index))
+                .map_or(1, |previous| previous.old_start + previous.old_lines);
+            let new_lower = hunk_index
+                .checked_sub(1)
+                .and_then(|index| patch.hunks.get(index))
+                .map_or(1, |previous| previous.new_start + previous.new_lines);
+            (
+                hunk.old_start,
+                hunk.new_start,
+                hunk.old_start
+                    .saturating_sub(old_lower)
+                    .min(hunk.new_start.saturating_sub(new_lower)),
+            )
+        }
+        ContextDirection::Below => {
+            let old_upper = patch
+                .hunks
+                .get(hunk_index + 1)
+                .map_or(old_file_end, |next| next.old_start);
+            let new_upper = patch
+                .hunks
+                .get(hunk_index + 1)
+                .map_or(new_file_end, |next| next.new_start);
+            let old_boundary = hunk.old_start + hunk.old_lines;
+            let new_boundary = hunk.new_start + hunk.new_lines;
+            (
+                old_boundary,
+                new_boundary,
+                old_upper
+                    .saturating_sub(old_boundary)
+                    .min(new_upper.saturating_sub(new_boundary)),
+            )
+        }
+    };
+
+    let take = count.min(total_available.saturating_sub(offset));
+    let (old_start, new_start) = match direction {
+        ContextDirection::Above => (
+            old_boundary.saturating_sub(offset + take),
+            new_boundary.saturating_sub(offset + take),
+        ),
+        ContextDirection::Below => (old_boundary + offset, new_boundary + offset),
+    };
+    let mut lines = Vec::with_capacity(take as usize);
+    for line_offset in 0..take {
+        let old_line = old_start + line_offset;
+        let new_line = new_start + line_offset;
+        let old_content = old_line
+            .checked_sub(1)
+            .and_then(|index| old_lines.get(index as usize));
+        let new_content = new_line
+            .checked_sub(1)
+            .and_then(|index| new_lines.get(index as usize));
+        if let (Some(old_content), Some(new_content)) = (old_content, new_content) {
+            if old_content != new_content {
+                return Err(format!(
+                    "expanded context differs between revisions at -{old_line},+{new_line}"
+                ));
+            }
+        }
+        let content = new_content.or(old_content).ok_or_else(|| {
+            format!("expanded context line -{old_line},+{new_line} is outside the file")
+        })?;
+        lines.push(PatchLine {
+            kind: PatchLineKind::Context,
+            old_line: Some(old_line),
+            new_line: Some(new_line),
+            content: content.clone(),
+        });
+    }
+
+    Ok(FileContextResponse {
+        lines,
+        total_available,
+    })
 }
 
 fn revisions_for_scope(
@@ -420,18 +679,112 @@ fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, String> 
 }
 
 #[tauri::command]
-fn finalize_review(
-    app: AppHandle,
+fn get_live_timeline(state: State<'_, AppState>) -> Result<LiveTimelineResponse, String> {
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    let mut session = session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?;
+    Ok(LiveTimelineResponse {
+        session_id: session.session_id(),
+        events: session.events().map_err(|error| error.to_string())?,
+    })
+}
+
+#[tauri::command]
+fn send_live_message(
+    state: State<'_, AppState>,
+    request: LiveMessageRequest,
+) -> Result<live::LiveEvent, String> {
+    let feedback = request.feedback.trim();
+    if feedback.is_empty() {
+        return Err("feedback must not be blank".to_owned());
+    }
+    let anchor = request
+        .anchor
+        .map(|anchor| build_anchor(&state, anchor))
+        .transpose()?;
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?
+        .append_human(
+            "human.message.sent",
+            None,
+            json!({ "feedback": feedback, "anchor": anchor }),
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn send_live_answer(
+    state: State<'_, AppState>,
+    request: LiveAnswerRequest,
+) -> Result<live::LiveEvent, String> {
+    let answer = request.answer.trim();
+    if answer.is_empty() {
+        return Err("answer must not be blank".to_owned());
+    }
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?
+        .append_human(
+            "human.answer.sent",
+            Some(request.reply_to),
+            json!({ "answer": answer }),
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn send_feedback_batch(
     state: State<'_, AppState>,
     request: FinalizeRequest,
-) -> Result<(), String> {
-    let findings = request
-        .findings
+) -> Result<live::LiveEvent, String> {
+    let findings = build_findings(&state, request.findings)?;
+    if findings.is_empty() {
+        return Err("add at least one finding before sending a batch".to_owned());
+    }
+    let summary = normalized_summary(request.summary);
+    let candidate = build_result(&state, Decision::Submit, summary.clone(), findings.clone());
+    let issues = candidate.validate();
+    if !issues.is_empty() {
+        return Err(validation_message(issues));
+    }
+    let session = state
+        .live_session
+        .as_ref()
+        .ok_or_else(|| "this review was not opened through the Peeker MCP server".to_owned())?;
+    let mut session = session
+        .lock()
+        .map_err(|_| "the live-session state is unavailable".to_owned())?;
+    let event = session
+        .append_human(
+            "human.batch.sent",
+            None,
+            json!({ "summary": summary, "findings": findings }),
+        )
+        .map_err(|error| error.to_string())?;
+    session.remember_sent_findings(&findings);
+    Ok(event)
+}
+
+fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec<Finding>, String> {
+    drafts
         .into_iter()
         .map(|draft| {
             let anchor = draft
                 .anchor
-                .map(|anchor| build_anchor(&state, anchor))
+                .map(|anchor| build_anchor(state, anchor))
                 .transpose()?;
             let kind = match &anchor {
                 Some(anchor) if anchor.start_line == anchor.end_line => FindingKind::Line,
@@ -452,12 +805,38 @@ fn finalize_review(
                 suggested_replacement: None,
             })
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    let summary = request
-        .summary
+        .collect()
+}
+
+fn normalized_summary(summary: Option<String>) -> Option<String> {
+    summary
         .map(|summary| summary.trim().to_owned())
-        .filter(|summary| !summary.is_empty());
-    complete(&app, &state, Decision::Submit, summary, findings, 0)
+        .filter(|summary| !summary.is_empty())
+}
+
+fn validation_message(issues: Vec<peeker::domain::ValidationIssue>) -> String {
+    issues
+        .into_iter()
+        .map(|issue| format!("{}: {}", issue.path, issue.message))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tauri::command]
+fn finalize_review(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: FinalizeRequest,
+) -> Result<(), String> {
+    let findings = build_findings(&state, request.findings)?;
+    complete(
+        &app,
+        &state,
+        Decision::Submit,
+        normalized_summary(request.summary),
+        findings,
+        0,
+    )
 }
 
 #[tauri::command]
@@ -485,16 +864,21 @@ fn complete(
     let issues = result.validate();
     if !issues.is_empty() {
         state.completed.store(false, Ordering::SeqCst);
-        return Err(issues
-            .into_iter()
-            .map(|issue| format!("{}: {}", issue.path, issue.message))
-            .collect::<Vec<_>>()
-            .join("\n"));
+        return Err(validation_message(issues));
     }
     if let Err(error) = write_result(&state.output, &result) {
         state.completed.store(false, Ordering::SeqCst);
         return Err(error.to_string());
     }
+    let terminal_kind = match decision {
+        Decision::Submit => "session.finished",
+        Decision::Cancel | Decision::Incomplete => "session.cancelled",
+    };
+    append_live_terminal(
+        state,
+        terminal_kind,
+        json!({ "decision": decision, "findings": result.findings.len(), "output": state.output }),
+    );
 
     let app = app.clone();
     std::thread::spawn(move || {
@@ -504,12 +888,33 @@ fn complete(
     Ok(())
 }
 
+fn append_live_terminal(state: &AppState, kind: &str, payload: serde_json::Value) {
+    let Some(session) = &state.live_session else {
+        return;
+    };
+    match session.lock() {
+        Ok(mut session) => {
+            if let Err(error) = session.append_terminal(kind, payload) {
+                eprintln!("peeker: could not journal {kind}: {error}");
+            }
+        }
+        Err(_) => eprintln!("peeker: could not journal {kind}: live-session state is unavailable"),
+    }
+}
+
 fn build_result(
     state: &AppState,
     decision: Decision,
     summary: Option<String>,
-    findings: Vec<Finding>,
+    mut findings: Vec<Finding>,
 ) -> ReviewResult {
+    if let Some(session) = &state.live_session {
+        if let Ok(session) = session.lock() {
+            let mut all_findings = session.sent_findings().to_vec();
+            all_findings.append(&mut findings);
+            findings = all_findings;
+        }
+    }
     ReviewResult {
         schema_version: 1,
         review_id: state.review_id,
@@ -592,6 +997,76 @@ mod tests {
     use std::process::Command as ProcessCommand;
 
     #[test]
+    fn expands_context_independently_above_and_below_a_hunk() {
+        let repository = tempfile::tempdir().unwrap();
+        git(repository.path(), ["init", "-b", "main"]);
+        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(
+            repository.path(),
+            ["config", "user.email", "peeker@example.test"],
+        );
+        let original = (1..=80)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        fs::write(repository.path().join("demo.txt"), original).unwrap();
+        git(repository.path(), ["add", "demo.txt"]);
+        git(repository.path(), ["commit", "-m", "base"]);
+        let base = ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"])).unwrap();
+        let changed = (1..=80)
+            .map(|line| {
+                if line == 40 {
+                    "changed line 40\n".to_owned()
+                } else {
+                    format!("line {line}\n")
+                }
+            })
+            .collect::<String>();
+        fs::write(repository.path().join("demo.txt"), changed).unwrap();
+        git(repository.path(), ["add", "demo.txt"]);
+        git(repository.path(), ["commit", "-m", "change"]);
+        let head = ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"])).unwrap();
+        let file = GitBackend
+            .changed_files(repository.path(), &base, &head)
+            .unwrap()
+            .remove(0);
+        let patch = GitBackend
+            .diff_file(repository.path(), &base, &head, Path::new("demo.txt"))
+            .unwrap();
+
+        let above = expand_file_context(
+            repository.path(),
+            &base,
+            &head,
+            &file,
+            &patch,
+            0,
+            ContextDirection::Above,
+            0,
+            20,
+        )
+        .unwrap();
+        let below = expand_file_context(
+            repository.path(),
+            &base,
+            &head,
+            &file,
+            &patch,
+            0,
+            ContextDirection::Below,
+            0,
+            20,
+        )
+        .unwrap();
+
+        assert_eq!(above.total_available, 36);
+        assert_eq!(above.lines.first().unwrap().old_line, Some(17));
+        assert_eq!(above.lines.last().unwrap().new_line, Some(36));
+        assert_eq!(below.total_available, 37);
+        assert_eq!(below.lines.first().unwrap().old_line, Some(44));
+        assert_eq!(below.lines.last().unwrap().new_line, Some(63));
+    }
+
+    #[test]
     fn rebuilds_a_gitbutler_line_anchor_from_the_reviewed_diff() {
         let repository = tempfile::tempdir().unwrap();
         git(repository.path(), ["init", "-b", "main"]);
@@ -638,6 +1113,7 @@ mod tests {
             review_id: Uuid::now_v7(),
             output: repository.path().join("result.json"),
             completed: AtomicBool::new(false),
+            live_session: None,
         };
 
         let anchor = build_anchor(

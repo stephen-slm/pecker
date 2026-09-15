@@ -31,6 +31,20 @@ impl GitBackend {
         parse_oid(parse_text(&output, "blob resolution")?.trim())
     }
 
+    pub fn file_lines(
+        &self,
+        repository: &Path,
+        revision: &ObjectId,
+        path: &str,
+    ) -> Result<Vec<String>> {
+        let expression = format!("{}:{path}", revision.as_str());
+        let output = run_git(repository, [OsStr::new("show"), OsStr::new(&expression)])?;
+        Ok(parse_text(&output, "file contents")?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub fn changed_files(
         &self,
         repository: &Path,

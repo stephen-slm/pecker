@@ -277,7 +277,7 @@ impl ReviewResult {
             && self
                 .summary
                 .as_ref()
-                .map_or(true, |summary| summary.trim().is_empty())
+                .is_none_or(|summary| summary.trim().is_empty())
         {
             issues.push(ValidationIssue::new(
                 "summary",

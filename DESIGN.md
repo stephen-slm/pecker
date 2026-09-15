@@ -23,7 +23,7 @@ Peeker is not a Git host, branch editor, or general IDE. The first version is re
 - **Fast:** first useful UI should appear from metadata; patches load lazily.
 - **Stable:** review immutable object IDs, not moving refs or working-tree files.
 - **Keyboard-first:** a full review is possible without a mouse.
-- **One-shot integration:** the caller waits for a deterministic JSON result on completion.
+- **Progressive integration:** preserve deterministic one-shot output by default, with an opt-in live session for repeated human↔agent exchanges.
 
 ### Explicit non-goals for v1
 
@@ -169,13 +169,9 @@ Diagnostics always go to stderr. Suggested exits:
 
 Writing to an explicit file is safer for agent integrations because browser-launch diagnostics cannot corrupt stdout. Writes should be atomic: temporary file, `fsync`, rename.
 
-### Later integration modes
+### Live session mode
 
-Do not add these until the blocking process contract proves insufficient:
-
-- `--callback http://127.0.0.1:…` with an idempotency key.
-- `peeker session resume <id>` for persisted drafts.
-- stdin JSON launch envelope for richer orchestration.
+The one-shot contract remains the default. An opt-in `--session` mode adds a duplex NDJSON stream over stdin/stdout for immediate messages, repeatable feedback batches, acknowledgements, questions, and agent status. Session mode requires an explicit file for `--output`, so protocol frames can own stdout without conflicting with the final review-result payload. See [§16](#16-live-interactive-agent-sessions).
 
 ## 5. VCS and revision model
 
@@ -793,3 +789,184 @@ These are product tests, not reasons to block Phase 0:
 - Payload validation failure rate.
 - Review completion time by branch size.
 - Zero repository mutations and zero content transfer outside the local Tauri process.
+
+## 16. Live interactive agent sessions
+
+### Goal
+
+Evolve Peeker from a terminal review artifact into a durable conversation between the reviewer and the invoking agent without turning the webview into an agent runtime. The agent still owns repository edits and command execution; Peeker owns review state, precise anchors, delivery state, and the human-facing timeline.
+
+A single session supports both feedback speeds:
+
+- **Send Now:** dispatch one anchored or general message immediately, without ending the review.
+- **Add to Batch:** stage structured findings, edit and reorder them, then dispatch the batch together.
+- **Finish Session:** produce the existing terminal review result after any number of immediate messages and batches.
+
+The review window remains open while the agent acknowledges feedback, asks questions, applies changes, and reports that an updated revision is ready.
+
+The current MCP-first slice implements live launch, immediate and batched feedback, acknowledgement, plans, questions and correlated answers, messages, progress, failures, changes-ready handoff, and finish/cancel events. Loading a changes-ready revision into a new immutable snapshot generation is the next phase; v1 displays the revision for a follow-up review rather than silently replacing the open diff.
+
+### UX flow
+
+Use one composer with 2 explicit actions rather than separate ad hoc and batch forms:
+
+1. The reviewer selects optional diff lines and writes feedback.
+2. **Send Now** creates a durable message and places it in the timeline with a delivery state.
+3. **Add to Batch** creates a staged finding in the batch tray without notifying the agent.
+4. **Send Batch** validates all staged findings, dispatches one ordered unit, and clears only the successfully dispatched items.
+5. The agent replies with an acknowledgement, an ordered action plan, and any numbered questions.
+6. The reviewer answers a question in place; the reply retains the question's correlation ID.
+7. The agent reports progress and emits **Changes Ready** with the new Git or GitButler revision identity.
+8. Peeker offers **Load Updated Snapshot**. Refresh is explicit so the diff never changes underneath an active review.
+9. The loop repeats until the reviewer selects **Finish Session**.
+
+The right pane becomes a timeline plus a collapsible batch tray. Timeline entries show `Pending`, `Delivered`, `Acknowledged`, `Answered`, `Changes Ready`, or `Failed`; status never depends on color alone. Closing with staged findings offers **Keep Drafts**, **Discard Drafts**, or **Continue Reviewing**. Already dispatched feedback cannot be withdrawn by closing the window.
+
+### Process shape
+
+```text
+coding agent / MCP client
+  │ MCP JSON-RPC over stdio
+  ▼
+┌────────────────────────── peeker mcp ──────────────────────────┐
+│ official rmcp server                                           │
+│ typed tools ──► broker session registry ──► agent inbox journal│
+│                         │                              │         │
+│                         │ launches child              │ private │
+│                         ▼                              ▼ files   │
+│                  ┌──────────── Peeker window ────────────────┐  │
+│                  │ Rust LiveSession ── append-only timeline  │  │
+│                  │ typed Tauri commands ◄────► React UI      │  │
+│                  └────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+The broker is a thin MCP adapter built on the official Rust `rmcp` SDK. It validates typed tool inputs, launches one child window per review, long-polls durable human events, and writes idempotent agent events. The child process owns the authoritative timeline sequence and final-result retention. React owns unsent composer drafts and renders the Rust timeline projection; dispatched messages, batches, answers, agent replies, and terminal state are durable Rust events.
+
+Use MCP over stdio because the invoking agent already owns the broker process and Peeker remains local. The broker and child exchange events only through a permission-restricted per-session directory; they do not expose a second protocol endpoint. Do not add HTTP, WebSockets, callbacks, shell execution, or a browser-accessible listener. A protected Unix socket is reserved for a later attach/resume feature.
+
+### CLI contract and compatibility
+
+Existing one-shot behavior does not change:
+
+```bash
+peeker . --but my-branch --output /tmp/review.json
+```
+
+It blocks, writes one `ReviewResult` v1, and exits `0` for submit or `2` for cancel.
+
+Live mode is exposed through an MCP server:
+
+```bash
+peeker mcp
+```
+
+Rules:
+
+- The coding agent configures `peeker mcp` as a local stdio MCP server and calls `start_review`; users do not pass internal session-directory arguments.
+- MCP stdout is protocol-only and diagnostics remain on stderr.
+- `start_review` rejects `-` as an output because the final artifact must not share MCP stdout.
+- The final output remains a valid `ReviewResult` v1 containing all dispatched structured findings, preserving existing downstream consumers.
+- Immediate free-form messages and agent replies live in the session journal, not in `ReviewResult` v1.
+- Tool discovery and JSON Schema are provided by standard MCP `tools/list` rather than Peeker-specific schema subcommands.
+- If an agent cannot use MCP stdio and long polling, the skill falls back to the existing one-shot command.
+
+### Protocol envelope
+
+MCP framing and capability negotiation are owned by `rmcp`. Across the broker/child boundary, use the following versioned, newline-delimited durable event envelope. Frames are bounded to 1 MiB and contain no literal newlines outside JSON string escaping.
+
+```json
+{"protocol_version":1,"session_id":"019…","seq":7,"event_id":"019…","type":"human.batch.sent","reply_to":null,"payload":{}}
+```
+
+Fields:
+
+- `protocol_version`: protocol compatibility gate, independent from review-result schema versions.
+- `session_id`: UUIDv7 assigned once by Rust.
+- `seq`: monotonic journal sequence assigned by Rust; establishes display and replay order.
+- `event_id`: stable UUIDv7 idempotency key.
+- `type`: closed, versioned event discriminator.
+- `reply_to`: optional event or question ID being answered.
+- `payload`: event-specific typed data.
+
+The MCP broker constructs agent input from typed tool arguments, including `protocol_version`, `session_id`, an idempotent `event_id`, `type`, `reply_to`, and `payload`. The child validates it, assigns the canonical `seq`, journals it, and exposes it to React. The MCP tool result reports whether the event was durably accepted into the inbox; `agent.acknowledged` separately acknowledges reviewer work. Unknown event types or versions produce an error without ending the review.
+
+### Event set for v1
+
+Human-to-agent:
+
+- `session.started`: immutable snapshot identity and negotiated capabilities.
+- `human.message.sent`: one-off text with an optional Rust-built anchor and requested outcome.
+- `human.batch.sent`: batch ID, optional summary, and one or more fully validated findings.
+- `human.answer.sent`: answer correlated to one agent question.
+- `snapshot.refresh.accepted`: reviewer accepted a specific proposed revision.
+- `session.finished`: terminal decision and final delivery summary.
+- `session.cancelled`: session ended without implying that earlier deliveries were revoked.
+
+Agent-to-human:
+
+- `agent.acknowledged`: acknowledges one event ID and makes retries idempotent.
+- `agent.plan.proposed`: ordered action items plus numbered blocking/non-blocking questions.
+- `agent.question.asked`: one directly answerable question, correlated to a message or batch.
+- `agent.message.sent`: concise answer, investigation result, or implementation note.
+- `agent.progress.updated`: bounded status update for an active message or batch.
+- `agent.changes.ready`: repository revision, changed paths, verification summary, and optional warning.
+- `agent.failed`: actionable failure tied to the triggering event.
+
+Do not stream model tokens. Send complete semantic events so replay, accessibility, and failure recovery remain deterministic.
+
+### State and delivery model
+
+```text
+Session: active → finishing → finished
+                  ├──────────→ cancelled
+                  └──────────→ incomplete
+
+Draft finding: draft → staged → dispatched → acknowledged
+Message:       pending-durable → dispatched → acknowledged → answered
+Batch:         staged → dispatched → acknowledged → acting → changes-ready
+```
+
+Before the UI reports an item as sent, Rust appends and `fsync`s it to the journal. Delivery is at-least-once: `wait_for_events` replays events after the caller's sequence cursor, while agent event retries reuse an MCP `idempotency_key` and are deduplicated by the child. The explicit `acknowledge` tool correlates agent acceptance to a reviewer event ID.
+
+Tauri commands rebuild anchors and structured findings in Rust rather than trusting webview objects. Agent inbox writes are serialized, incomplete NDJSON tails are recovered before the next append, frames are capped at 1 MiB, and each poll returns at most 50 events. Completed broker entries are retained for five minutes for terminal replay unless the terminal event is delivered earlier. Session revision conflict handling, transcript retention limits, and attach-after-disconnect remain resilience work.
+
+### Updated snapshots after agent changes
+
+Live interaction must preserve Peeker's immutable-review guarantee:
+
+- The active diff always points to one immutable `snapshot_id` and exact object IDs.
+- `agent.changes.ready` is a proposal, not permission to replace the current snapshot.
+- Rust resolves the proposed ref again and verifies it belongs to the same repository and intended branch or GitButler stack.
+- The UI shows old and proposed OIDs and requires **Load Updated Snapshot**.
+- Loading creates a new snapshot generation in the same session; it does not mutate the prior generation.
+- Findings retain their original object IDs. Context fingerprints and GitButler change IDs relocate them onto the new generation when possible; ambiguous anchors remain attached to the original diff and are visibly marked.
+- Seen-file keys already include blob OIDs, so changed files naturally reopen after refresh.
+
+### Persistence and security
+
+Store active journals beneath the platform user-state directory with directory mode `0700` and file mode `0600`. Persist only event metadata and feedback by default; source snippets remain bounded inside anchors. The default final output currently lives in that private session directory, so completed sessions remain available to the MCP client for result retrieval. A future retention policy must preserve or relocate final outputs before pruning journals; incomplete-session recovery and attach are also future work.
+
+Maintain the current narrow Tauri capability set and content security policy. Validate repository paths, revisions, anchors, and all protocol frames in Rust. The webview cannot write stdin/stdout directly, execute commands, mutate Git, access arbitrary files, or connect to the network. Agent-provided Markdown is rendered as escaped text in v1.
+
+### Delivery phases
+
+1. **Authoritative local session:** move findings and summary from React-only state into a Rust session actor; add revisioned create/update/delete commands, draft recovery, and concurrency tests.
+2. **Immediate and batch outbox:** add the unified composer, batch tray, timeline, journal, `Send Now`, repeated `Send Batch`, and delivery states while using a loopback test agent.
+3. **Duplex agent protocol:** add `--session`, stdin validation, stdout NDJSON, acknowledgements, replies, capability negotiation, protocol schema/golden tests, and skill fallback behavior.
+4. **Iteration loop:** add `agent.changes.ready`, explicit snapshot refresh, anchor relocation, revision-aware timeline links, and end-to-end tests with real Git and GitButler fixtures.
+5. **Resilience:** add replay, crash recovery, optional attach/resume over a protected Unix socket, bounded retention, accessibility audit, and large-session performance tests.
+
+Phase 3 is the first agent-usable live release. Phase 4 completes the intended review/change/re-review loop.
+
+### Acceptance criteria
+
+- A reviewer can send 1 immediate anchored message and receive an acknowledgement without closing Peeker.
+- The same session can stage, edit, reorder, and send multiple findings as 1 batch.
+- Immediate messages and batches appear in one ordered timeline with explicit delivery state.
+- Agent questions can be answered in place and retain correlation through replay.
+- Duplicate delivery never causes duplicate agent work.
+- A disconnected agent does not lose review work and can replay from the last acknowledged sequence.
+- Agent edits never silently replace the immutable diff currently being reviewed.
+- Finishing still emits a valid `ReviewResult` v1 and preserves existing exit-code behavior.
+- The process performs no repository mutation and exposes no network listener.

@@ -11,7 +11,7 @@ use crate::skills::SkillAgent;
     about,
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
-    after_help = "Examples:\n  peeker . --but my-feature\n  peeker ../repo --base main --head HEAD\n  peeker . --but my-feature --dry-run\n  peeker --skills --install\n  peeker --skills --install --agent codex --agent claude-code"
+    after_help = "Examples:\n  peeker . --but my-feature\n  peeker ../repo --base main --head HEAD\n  peeker mcp\n  peeker . --but my-feature --dry-run\n  peeker --skills --install\n  peeker --skills --install --agent codex --agent claude-code"
 )]
 pub struct Cli {
     /// Repository or worktree to review.
@@ -54,12 +54,23 @@ pub struct Cli {
     #[arg(long)]
     pub dry_run: bool,
 
+    /// Internal live-session event directory created by the MCP broker.
+    #[arg(long, hide = true, requires = "live_session_id")]
+    pub live_session_dir: Option<PathBuf>,
+
+    /// Internal live-session identifier created by the MCP broker.
+    #[arg(long, hide = true, requires = "live_session_dir")]
+    pub live_session_id: Option<uuid::Uuid>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run Peeker's local stdio MCP server for live review sessions.
+    Mcp,
+
     /// Inspect an immutable Git revision range (legacy Phase 0 diagnostic).
     Snapshot {
         /// Repository or worktree to inspect.
