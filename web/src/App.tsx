@@ -39,7 +39,7 @@ import { buildReviewThreads } from "@/reviewThreads"
 
 const INTENTS = ["must_fix", "should_fix", "question", "suggestion", "nit"] as const
 const CATEGORIES = ["correctness", "security", "reliability", "performance", "maintainability", "tests", "documentation", "style", "other"] as const
-const THEME_COLORS = { dark: "#23282f", light: "#f3f7fc" } as const
+const THEME_COLORS = { dark: "#303446", light: "#e6e9ef" } as const
 const SIDEBAR_WIDTH = { min: 220, default: 280, max: 600 } as const
 const CONTEXT_EXPANSION_STEP = 20
 const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, Math.round(width)))
@@ -437,7 +437,7 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
     <div className="topbar-actions">
       {snapshot?.vcs.backend === "gitbutler" && <Badge className="badge-gitbutler"><span className="gb-mark">GB</span>{snapshot.vcs.stack_name} · {snapshot.commits.length} commits</Badge>}
       {snapshot && <Badge className="badge-green"><span className="dot" />Snapshot stable</Badge>}
-      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to GitHub ${theme === "dark" ? "Light" : "Dark"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Dark" : "Light"}</Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to Catppuccin ${theme === "dark" ? "Latte" : "Frappé"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Frappé" : "Latte"}</Button>
     </div>
   </header>
 }
