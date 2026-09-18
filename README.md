@@ -15,11 +15,11 @@ The first runnable Tauri vertical slice provides:
 - Temporary real-repository and fixture-backed GitButler integration tests.
 - A native three-pane Tauri 2 review window with React, Vite, Tailwind CSS v4, and shadcn/ui patterns.
 - Visible GitButler commit history and stable change IDs, an expandable changed-file tree with a draggable persisted sidebar width, revision-aware seen files, independently expandable diff context above and below each hunk, selectable diff lines/ranges, anchored inline findings, persisted theme/diff preferences, submit/cancel, and atomic result output.
-- An MCP-first live review broker built on the official Rust `rmcp` SDK, using stdio only, private durable event journals, idempotent agent events, immediate feedback, repeatable batches, in-place answers, action plans, progress, failures, and terminal session events.
+- A deterministic blocking one-shot review workflow that writes the final structured result to JSON.
 
 ## Project artifacts
 
-- [`DESIGN.md`](DESIGN.md) — product boundaries, Rust architecture, Git/GitButler semantics, API, payload v1, live interactive agent sessions, security, testing, and delivery phases.
+- [`DESIGN.md`](DESIGN.md) — product boundaries, Rust architecture, Git/GitButler semantics, API, payload v1, security, testing, and delivery phases.
 - [`mockups/workspace.html`](mockups/workspace.html) — dense commit/file/diff/finding workspace with Light/Nord themes and GitButler provenance.
 - [`mockups/payload.html`](mockups/payload.html) — final payload summary, quality gates, exact JSON view, and agent handoff.
 
@@ -64,21 +64,6 @@ peeker . --base main --head HEAD --dry-run
 
 Direct launches block while the native window is open. Submit writes a valid `decision: "submit"` result and exits 0; cancel writes `decision: "cancel"` and exits 2. Diagnostics remain on stderr, leaving stdout safe for agent consumption.
 
-## Live MCP reviews
-
-Configure an MCP client to launch the desktop executable with the `mcp` subcommand:
-
-```json
-{
-  "command": "/absolute/path/to/peeker",
-  "args": ["mcp"]
-}
-```
-
-The stdio server exposes `start_review`, `wait_for_events`, `acknowledge`, `post_plan`, `ask_question`, `post_message`, `post_update`, `report_failure`, and `changes_ready`. `start_review` opens a child Peeker window and returns the startup cursor used for the first poll, preventing startup metadata from ending the wait for actionable feedback. The client long-polls reviewer events by sequence, treats empty timeouts as heartbeats, immediately resumes polling after every non-terminal response or agent event, acknowledges stable event IDs, and posts semantic replies rather than token streams. Anchored findings become tracked code threads that the reviewer can reply to, minimize, close, or reopen; agents can report work but cannot change thread state. Reviewer thread-reply drafts can be sent with new findings in one batch. A multi-thread batch is acknowledged once, while every thread-facing agent event targets one thread's unique ID so replies cannot leak across threads. Agents post progress to each originating thread at meaningful phase boundaries during long-running work. Thread messages render safe GitHub Flavored Markdown, including inline code, fenced snippets, lists, links, and tables; raw HTML and remote images are not loaded. Calling `changes_ready` with explicit repository-relative paths refreshes committed or pending agent changes in the open review without exposing unrelated workspace edits. No HTTP server, WebSocket, callback, or repository-write tool is exposed.
-
-Each child window and broker exchange bounded, versioned events through a session directory under the platform user-state directory. Directories use mode `0700` and files use mode `0600` on Unix. Dispatched structured findings are retained in the final `ReviewResult` v1; cancelling does not revoke feedback already delivered to the agent. If MCP stdio disconnects, the broker reports the transport failure to the timeline and leaves the review window open so the reviewer can preserve or finish their work.
-
 ## Coding-agent skill
 
 Install Peeker's embedded, versioned skill using the shared Agent Skills format:
@@ -94,7 +79,3 @@ peeker --skills --install --agent codex --agent claude-code
 ```
 
 Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately. The skill requires agents to investigate and directly answer every finding marked as a question.
-
-## Next build step
-
-Move thread projection into the Rust session actor and add browser-level tests for inline/sidebar correlation, state transitions, and revision refreshes. See [`DESIGN.md` §16](DESIGN.md#16-live-interactive-agent-sessions).

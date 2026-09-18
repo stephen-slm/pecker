@@ -190,10 +190,8 @@ mod tests {
             let content = fs::read_to_string(installation.path.join("SKILL.md")).unwrap();
             assert!(content.contains("name: peeker"));
             assert!(content.contains(&format!("version: {}", env!("CARGO_PKG_VERSION"))));
-            assert!(content.contains("Always default to Peeker's live MCP workflow"));
-            assert!(content.contains("`first_event_seq` returned by `start_review`, not `0`"));
-            assert!(content.contains("Treat an empty `timed_out: true` response as a heartbeat"));
-            assert!(content.contains("For long-running work, post concise progress updates"));
+            assert!(content.contains("Use Peeker's blocking one-shot workflow"));
+            assert!(content.contains("Exit code `0` means the user submitted the review"));
             assert!(content.contains("include a direct, clearly labeled answer"));
         }
     }

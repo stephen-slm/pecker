@@ -32,13 +32,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
     match cli.command {
-        Some(Command::Mcp) => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "the MCP server is available from the peeker desktop executable",
-            )
-            .into());
-        }
         Some(Command::Snapshot {
             repo,
             base,
