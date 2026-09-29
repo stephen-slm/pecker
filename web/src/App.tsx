@@ -22,7 +22,7 @@ import "prismjs/components/prism-yaml"
 import {
   AlertTriangle, Check, CheckCircle2, ChevronRight, ChevronsDown, ChevronsUp,
   FileCode2, FileDiff, Folder, GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
-  Moon, RefreshCw, Send, Sun, Trash2, X, XCircle,
+  Moon, RefreshCw, Send, Sun, Trash2, WrapText, X, XCircle,
 } from "lucide-react"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -38,7 +38,7 @@ import { loadPreferences, loadSeenFiles, savePreferences, saveSeenFiles } from "
 
 const INTENTS = ["must_fix", "should_fix", "question", "suggestion", "nit"] as const
 const CATEGORIES = ["correctness", "security", "reliability", "performance", "maintainability", "tests", "documentation", "style", "other"] as const
-const THEME_COLORS = { dark: "#303446", light: "#e6e9ef" } as const
+const THEME_COLORS = { dark: "#2e3440", light: "#eceff4" } as const
 const SIDEBAR_WIDTH = { min: 220, default: 280, max: 600 } as const
 const CONTEXT_EXPANSION_STEP = 20
 const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, Math.round(width)))
@@ -138,6 +138,7 @@ function App() {
   const [diffs, setDiffs] = useState<LoadState<DiffGroup[]>>({ status: "idle" })
   const [diffAttempt, setDiffAttempt] = useState(0)
   const [diffView, setDiffView] = useState<DiffView>(() => loadPreferences().diffView)
+  const [wrapLines, setWrapLines] = useState(() => loadPreferences().wrapLines)
   const [sidebarWidth, setSidebarWidth] = useState(() => loadPreferences().sidebarWidth)
   const [seenFiles, setSeenFiles] = useState(() => loadSeenFiles())
   const [lineSelection, setLineSelection] = useState<LineSelection | null>(null)
@@ -204,6 +205,14 @@ function App() {
     savePreferences({ diffView: next })
   }
 
+  function changeWrapLines() {
+    setWrapLines((current) => {
+      const next = !current
+      savePreferences({ wrapLines: next })
+      return next
+    })
+  }
+
   function resizeSidebar(width: number) {
     setSidebarWidth(clampSidebarWidth(width))
   }
@@ -268,7 +277,7 @@ function App() {
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
       <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
         <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
-        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} onSave={(finding) => setFindings((items) => [...items, finding])} diffGeneration={diffAttempt} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <DiffPane scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} wrapLines={wrapLines} onWrapLinesChange={changeWrapLines} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={setSelectedPath} findings={findings} onSave={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} diffGeneration={diffAttempt} onRetry={() => setDiffAttempt((n) => n + 1)} />
         <ReviewPane snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
       </main>}
     <footer className="statusbar">
@@ -296,7 +305,7 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
     <div className="topbar-actions">
       {snapshot?.vcs.backend === "gitbutler" && <Badge className="badge-gitbutler"><span className="gb-mark">GB</span>{snapshot.vcs.stack_name} · {snapshot.commits.length} commits</Badge>}
       {snapshot && <Badge className="badge-green"><span className="dot" />Snapshot stable</Badge>}
-      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to Catppuccin ${theme === "dark" ? "Latte" : "Frappé"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Frappé" : "Latte"}</Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to ${theme === "dark" ? "Nord Light" : "Nord Dark"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Nord" : "Light"}</Button>
     </div>
   </header>
 }
@@ -475,8 +484,8 @@ const mayHaveContextAfter = (hunk: DiffHunk) => {
   return contextLines >= 3
 }
 
-function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, onSave, diffGeneration, onRetry }: {
-  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; onSave: (finding: Finding) => void; diffGeneration: number; onRetry: () => void
+function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, wrapLines, onWrapLinesChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, findings, onSave, onRemove, diffGeneration, onRetry }: {
+  scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; wrapLines: boolean; onWrapLinesChange: () => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; findings: Finding[]; onSave: (finding: Finding) => void; onRemove: (key: string) => void; diffGeneration: number; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState<FindingDraft>(emptyDraft)
@@ -598,6 +607,21 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
     return <InlineComposer anchor={selectedAnchor} sideLabel={selectedSideLabel} count={selectedRows(selection, selectedDiff).length} draft={draft} error={draftError} onDraft={setDraft} onClose={closeComposer} onSave={saveDraft} />
   }
 
+  const findingsAfter = (group: DiffGroup, data: DiffData, hunk: DiffHunk, indices: number[], preferredSide?: "old" | "new") => {
+    const commitOid = group.commit?.oid ?? null
+    const anchored = findings.filter((finding) => {
+      const anchor = finding.anchor
+      if (!anchor || anchor.path !== data.file.path || anchor.commit_oid !== commitOid || anchor.hunk_header !== hunk.header) return false
+      if (preferredSide && anchor.side !== preferredSide) return false
+      return indices.some((index) => {
+        const line = hunk.lines[index]
+        return line && (anchor.side === "old" ? line.old_line : line.new_line) === anchor.end_line
+      })
+    })
+    if (anchored.length === 0) return null
+    return <div className="inline-thread-row" role="row"><div className="inline-thread-list" role="cell">{anchored.map((finding) => <SavedFindingThread key={finding.key} finding={finding} onRemove={() => onRemove(finding.key)} />)}</div></div>
+  }
+
   const renderExpandedContext = (path: string, lines: DiffLine[], keyPrefix: string) => view === "unified" ?
     <div className="diff-table expanded-context-lines">{lines.map((line) => <ExpandedContextRow key={`${keyPrefix}:${line.old_line}:${line.new_line}`} path={path} line={line} />)}</div> :
     <div className="split-diff-table expanded-context-lines">{lines.map((line) => <div className="split-diff-row" key={`${keyPrefix}:${line.old_line}:${line.new_line}`}><div className="split-diff-cell"><ExpandedContextRow path={path} line={line} side="old" /></div><div className="split-diff-cell"><ExpandedContextRow path={path} line={line} side="new" /></div></div>)}</div>
@@ -632,8 +656,8 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
     </div>
   }
 
-  return <section id="diff-view" className="diff-pane" aria-labelledby="diff-heading" tabIndex={-1}>
-    <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
+  return <section id="diff-view" className={`diff-pane ${wrapLines ? "wrap-lines" : ""}`} aria-labelledby="diff-heading" tabIndex={-1}>
+    <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><Button type="button" size="sm" variant={wrapLines ? "secondary" : "ghost"} aria-pressed={wrapLines} onClick={onWrapLinesChange} title={wrapLines ? "Disable line wrapping" : "Enable line wrapping"}><WrapText className="icon-sm" />Wrap Lines</Button><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
     <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Scroll all files · Click, drag, or Shift-click a line range</span></div>
     <div className="diff-scroll" onScroll={(event) => updateVisibleFile(event.currentTarget)}>
       {(diffs.status === "idle" || diffs.status === "loading") && <DiffSkeleton />}
@@ -657,8 +681,8 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, isFi
               {data.patch.hunks.map((hunk, hunkIndex) => <Fragment key={`${hunk.header}-${hunkIndex}`}>
                 <div role="rowgroup">
                   <div className="hunk-header" role="row"><span role="cell">{hunk.header}</span></div>
-                  {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}</div>)}</div> :
-                    <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}</div>)}</div>}
+                  {view === "unified" ? <div className="diff-table">{hunk.lines.map((line, lineIndex) => <div key={`${hunkIndex}-${lineIndex}`}>{renderRow(group, data, hunkIndex, { line, index: lineIndex })}{composerAfter(group, data, hunkIndex, [lineIndex])}{findingsAfter(group, data, hunk, [lineIndex])}</div>)}</div> :
+                    <div className="split-diff-table">{splitRows(hunk.lines).map((row, rowIndex) => <div key={`${hunkIndex}-${rowIndex}`}><div className="split-diff-row"><div className="split-diff-cell">{row.old ? renderRow(group, data, hunkIndex, row.old, "old") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div><div className="split-diff-cell">{row.new ? renderRow(group, data, hunkIndex, row.new, "new") : <div className="diff-row split-side empty" aria-hidden="true"><span className="line-no" /><span className="sign" /><span className="code-cell"> </span></div>}</div></div>{composerAfter(group, data, hunkIndex, [row.old?.index ?? -1, row.new?.index ?? -1])}{row.old && findingsAfter(group, data, hunk, [row.old.index], "old")}{row.new && findingsAfter(group, data, hunk, [row.new.index], "new")}</div>)}</div>}
                 </div>
                 {renderContextGap(group, data, hunkIndex + 1)}
               </Fragment>)}
@@ -697,6 +721,14 @@ function InlineComposer({ anchor, sideLabel, count, draft, error, onDraft, onClo
       <div className="composer-actions">{error ? <span className="form-error" role="alert">{error}</span> : <span className="muted">Anchored to {count} selected {count === 1 ? "row" : "rows"}</span>}<span className="muted"><kbd>Esc</kbd> close</span><span className="muted"><kbd>⌘/Ctrl ↵</kbd> save</span><Button type="button" size="sm" onClick={onSave}>Save Finding</Button></div>
     </div>
   </div></div></div>
+}
+
+function SavedFindingThread({ finding, onRemove }: { finding: Finding; onRemove: () => void }) {
+  return <article className="inline-thread-card" aria-label={`Saved finding: ${finding.title}`}>
+    <div className="thread-head"><MessageSquare className="icon-sm" /><strong>{finding.title}</strong><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="thread-location mono">{finding.anchor && `${finding.anchor.side} · ${anchorLabel(finding.anchor)}`}</span><Button type="button" variant="ghost" size="icon" className="thread-remove" onClick={onRemove} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div>
+    <div className="thread-body">{finding.observation}</div>
+    {finding.requested_change !== finding.observation && <div className="thread-request"><strong>Requested:</strong> {finding.requested_change}</div>}
+  </article>
 }
 
 function FieldSelect({ label, value, values, onValue }: { label: string; value: string; values: readonly string[]; onValue: (value: string) => void }) {
