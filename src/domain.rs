@@ -185,6 +185,59 @@ pub struct Finding {
     pub acceptance_criteria: Vec<String>,
     pub anchor: Option<Anchor>,
     pub suggested_replacement: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<FindingEvidence>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingConfidence {
+    Confirmed,
+    Likely,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingEvidence {
+    pub confidence: FindingConfidence,
+    pub failure_scenario: String,
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewContext {
+    pub request: String,
+    pub acceptance_criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CoverageFile {
+    pub path: String,
+    pub revision_oid: ObjectId,
+    pub commit_oid: Option<ObjectId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    NotRun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewCheck {
+    pub description: String,
+    pub outcome: CheckOutcome,
+    pub evidence: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewCoverage {
+    pub viewed_files: Vec<CoverageFile>,
+    pub reviewed_files: Vec<CoverageFile>,
+    pub checks: Vec<ReviewCheck>,
+    pub uncertainties: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -214,6 +267,10 @@ pub struct ReviewResult {
     pub findings: Vec<Finding>,
     pub stats: ReviewStats,
     pub warnings: Vec<Warning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ReviewContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ReviewCoverage>,
 }
 
 impl ReviewResult {
@@ -226,6 +283,25 @@ impl ReviewResult {
 
         for (index, finding) in self.findings.iter().enumerate() {
             let prefix = format!("findings[{index}]");
+            if let Some(evidence) = &finding.evidence {
+                if evidence.failure_scenario.trim().is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.evidence.failure_scenario"),
+                        "describe the concrete failure scenario",
+                    ));
+                }
+                if evidence.confidence == FindingConfidence::Confirmed
+                    && !evidence
+                        .sources
+                        .iter()
+                        .any(|source| !source.trim().is_empty())
+                {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.evidence.sources"),
+                        "confirmed findings require supporting evidence",
+                    ));
+                }
+            }
             for (field, value) in [
                 ("title", &finding.title),
                 ("observation", &finding.observation),
@@ -290,6 +366,23 @@ impl ReviewResult {
                 "stats.findings",
                 "must equal the number of findings",
             ));
+        }
+
+        if let Some(coverage) = &self.coverage {
+            for (index, check) in coverage.checks.iter().enumerate() {
+                if check.description.trim().is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("coverage.checks[{index}].description"),
+                        "must not be blank",
+                    ));
+                }
+                if check.outcome != CheckOutcome::NotRun && check.evidence.trim().is_empty() {
+                    issues.push(ValidationIssue::new(
+                        format!("coverage.checks[{index}].evidence"),
+                        "record the result supporting this outcome",
+                    ));
+                }
+            }
         }
 
         issues

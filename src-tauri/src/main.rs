@@ -11,8 +11,8 @@ use peeker::cli::{Cli, Command};
 use peeker::diff::{ChangeStatus, ChangedFile, FilePatch, PatchLine, PatchLineKind};
 use peeker::domain::{
     Anchor, AnchorContext, AnchorSource, Decision, DiffSide, FileIdentity, Finding,
-    FindingCategory, FindingIntent, FindingKind, GitPath, ObjectId, ReviewResult, ReviewScope,
-    ReviewStats,
+    FindingCategory, FindingEvidence, FindingIntent, FindingKind, GitPath, ObjectId, ReviewContext,
+    ReviewCoverage, ReviewResult, ReviewScope, ReviewStats,
 };
 use peeker::error::PeekerError;
 use peeker::vcs::git::GitBackend;
@@ -33,6 +33,8 @@ struct SnapshotOutput<T> {
 #[derive(Serialize)]
 struct SessionResponse {
     snapshot: Snapshot,
+    context: Option<ReviewContext>,
+    persist_drafts: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +93,10 @@ struct FileContextResponse {
 struct FinalizeRequest {
     summary: Option<String>,
     findings: Vec<DraftFinding>,
+    #[serde(default)]
+    context: Option<ReviewContext>,
+    #[serde(default)]
+    coverage: Option<ReviewCoverage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +108,10 @@ struct DraftFinding {
     observation: String,
     requested_change: String,
     anchor: Option<DraftAnchor>,
+    #[serde(default)]
+    acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    evidence: Option<FindingEvidence>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +129,8 @@ struct AppState {
     review_id: Uuid,
     output: PathBuf,
     completed: AtomicBool,
+    context: Option<ReviewContext>,
+    persist_drafts: bool,
 }
 
 fn main() {
@@ -191,6 +203,24 @@ fn run() -> Result<i32, Box<dyn Error>> {
         review_id: Uuid::now_v7(),
         output: cli.output,
         completed: AtomicBool::new(false),
+        context: cli
+            .context
+            .as_ref()
+            .map(|path| {
+                fs::read_to_string(path)
+                    .map_err(|error| {
+                        io::Error::new(
+                            error.kind(),
+                            format!("could not read task context {}: {error}", path.display()),
+                        )
+                    })
+                    .map(|request| ReviewContext {
+                        request,
+                        acceptance_criteria: Vec::new(),
+                    })
+            })
+            .transpose()?,
+        persist_drafts: cli.persist_drafts,
     };
     tauri::Builder::default()
         .manage(state)
@@ -243,6 +273,8 @@ fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeekerError> {
 fn get_session(state: State<'_, AppState>) -> SessionResponse {
     SessionResponse {
         snapshot: state.snapshot.clone(),
+        context: state.context.clone(),
+        persist_drafts: state.persist_drafts,
     }
 }
 
@@ -658,9 +690,15 @@ fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec<Fin
                 observation: draft.observation.trim().to_owned(),
                 requested_change: draft.requested_change.trim().to_owned(),
                 rationale: None,
-                acceptance_criteria: Vec::new(),
+                acceptance_criteria: draft
+                    .acceptance_criteria
+                    .into_iter()
+                    .map(|criterion| criterion.trim().to_owned())
+                    .filter(|criterion| !criterion.is_empty())
+                    .collect(),
                 anchor,
                 suggested_replacement: None,
+                evidence: draft.evidence,
             })
         })
         .collect()
@@ -686,28 +724,91 @@ fn finalize_review(
     state: State<'_, AppState>,
     request: FinalizeRequest,
 ) -> Result<(), String> {
-    let findings = build_findings(&state, request.findings)?;
-    complete(
-        &app,
-        &state,
+    let result = submission_result(&state, request)?;
+    complete(&app, &state, result, 0)
+}
+
+fn submission_result(state: &AppState, request: FinalizeRequest) -> Result<ReviewResult, String> {
+    let findings = build_findings(state, request.findings)?;
+    let mut result = build_result(
+        state,
         Decision::Submit,
         normalized_summary(request.summary),
         findings,
-        0,
-    )
+    );
+    result.context = request.context.or_else(|| state.context.clone());
+    let repository = Path::new(&state.snapshot.repository.worktree);
+    let aggregate_files = GitBackend
+        .changed_files(
+            repository,
+            &state.snapshot.range.merge_base_oid,
+            &state.snapshot.range.tip_oid,
+        )
+        .map_err(|error| error.to_string())?;
+    result.stats.files_in_scope = aggregate_files.len() as u32;
+    if let Some(coverage) = request.coverage {
+        let mut scopes = std::collections::HashMap::new();
+        for entry in coverage.viewed_files.iter().chain(&coverage.reviewed_files) {
+            let scope = entry.commit_oid.as_ref().map(ToString::to_string);
+            if !scopes.contains_key(&scope) {
+                let (base, head) = revisions_for_scope(state, scope.as_deref())?;
+                let files = GitBackend
+                    .changed_files(repository, &base, &head)
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .map(|file| changed_file_response(repository, &base, &head, file))
+                    .collect::<Result<Vec<_>, _>>()?;
+                scopes.insert(scope.clone(), files);
+            }
+            if !scopes[&scope]
+                .iter()
+                .any(|file| file.file.path == entry.path && file.revision_oid == entry.revision_oid)
+            {
+                return Err(format!(
+                    "coverage for {} does not match the reviewed snapshot",
+                    entry.path
+                ));
+            }
+        }
+        result.stats.files_viewed = coverage
+            .viewed_files
+            .iter()
+            .map(|file| &file.path)
+            .collect::<HashSet<_>>()
+            .len() as u32;
+        result.stats.commits_reviewed = state
+            .snapshot
+            .commits
+            .iter()
+            .filter(|commit| {
+                let scope = Some(commit.oid.to_string());
+                scopes.get(&scope).is_some_and(|files| {
+                    !files.is_empty()
+                        && files.iter().all(|file| {
+                            coverage.reviewed_files.iter().any(|entry| {
+                                entry.commit_oid.as_ref() == Some(&commit.oid)
+                                    && entry.path == file.file.path
+                                    && entry.revision_oid == file.revision_oid
+                            })
+                        })
+                })
+            })
+            .count() as u32;
+        result.coverage = Some(coverage);
+    }
+    Ok(result)
 }
 
 #[tauri::command]
 fn cancel_review(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    complete(&app, &state, Decision::Cancel, None, vec![], 2)
+    let result = build_result(&state, Decision::Cancel, None, vec![]);
+    complete(&app, &state, result, 2)
 }
 
 fn complete(
     app: &AppHandle,
     state: &AppState,
-    decision: Decision,
-    summary: Option<String>,
-    findings: Vec<Finding>,
+    result: ReviewResult,
     exit_code: i32,
 ) -> Result<(), String> {
     if state
@@ -718,7 +819,6 @@ fn complete(
         return Ok(());
     }
 
-    let result = build_result(state, decision, summary, findings);
     let issues = result.validate();
     if !issues.is_empty() {
         state.completed.store(false, Ordering::SeqCst);
@@ -752,13 +852,15 @@ fn build_result(
         scope: ReviewScope::AllCommits,
         summary,
         stats: ReviewStats {
-            commits_reviewed: state.snapshot.commits.len() as u32,
+            commits_reviewed: 0,
             files_viewed: 0,
             files_in_scope: 0,
             findings: findings.len() as u32,
         },
         findings,
         warnings: state.snapshot.warnings.clone(),
+        context: None,
+        coverage: None,
     }
 }
 
@@ -940,6 +1042,8 @@ mod tests {
             review_id: Uuid::now_v7(),
             output: repository.path().join("result.json"),
             completed: AtomicBool::new(false),
+            context: None,
+            persist_drafts: false,
         };
 
         let anchor = build_anchor(
@@ -963,6 +1067,66 @@ mod tests {
         assert_eq!(anchor.context.fingerprint.len(), 71);
         assert!(anchor.file.old_blob_oid.is_some());
         assert!(anchor.file.new_blob_oid.is_some());
+
+        let revision_oid = anchor.file.new_blob_oid.clone().unwrap();
+        let coverage_file = peeker::domain::CoverageFile {
+            path: "demo.txt".to_owned(),
+            revision_oid,
+            commit_oid: anchor.origin_commit_oid.clone(),
+        };
+        let context = ReviewContext {
+            request: "Rename the second line".to_owned(),
+            acceptance_criteria: vec!["The second line is updated".to_owned()],
+        };
+        let request = FinalizeRequest {
+            summary: None,
+            findings: vec![DraftFinding {
+                id: Some(Uuid::now_v7()),
+                intent: FindingIntent::ShouldFix,
+                category: FindingCategory::Correctness,
+                title: "Check wording".to_owned(),
+                observation: "Second line changed".to_owned(),
+                requested_change: "Use the requested wording".to_owned(),
+                anchor: None,
+                acceptance_criteria: vec![" Keep the intended wording ".to_owned()],
+                evidence: Some(FindingEvidence {
+                    confidence: peeker::domain::FindingConfidence::Likely,
+                    failure_scenario: "The requested wording differs".to_owned(),
+                    sources: vec!["Original task".to_owned()],
+                }),
+            }],
+            context: Some(context.clone()),
+            coverage: Some(ReviewCoverage {
+                viewed_files: vec![coverage_file.clone(), coverage_file.clone()],
+                reviewed_files: vec![coverage_file],
+                ..ReviewCoverage::default()
+            }),
+        };
+        let result = submission_result(&state, request).unwrap();
+        assert_eq!(result.context, Some(context));
+        assert_eq!(result.stats.files_in_scope, 1);
+        assert_eq!(result.stats.files_viewed, 1);
+        assert_eq!(result.stats.commits_reviewed, 1);
+        assert_eq!(
+            result.findings[0].acceptance_criteria,
+            ["Keep the intended wording"]
+        );
+        assert!(result.findings[0].evidence.is_some());
+        assert!(result.validate().is_empty());
+
+        let mut stale = result.coverage.unwrap();
+        stale.viewed_files[0].revision_oid = ObjectId::parse("f".repeat(40)).unwrap();
+        let error = submission_result(
+            &state,
+            FinalizeRequest {
+                summary: None,
+                findings: vec![],
+                context: None,
+                coverage: Some(stale),
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match the reviewed snapshot"));
     }
 
     fn git<I, S>(repository: &Path, arguments: I) -> String

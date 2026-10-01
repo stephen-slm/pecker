@@ -48,6 +48,63 @@ fn checked_in_schema_matches_the_rust_contract() {
     assert_eq!(generated, checked_in);
 }
 
+#[test]
+fn evidence_and_check_outcomes_require_supporting_results() {
+    let mut result = valid_result();
+    result.findings[0].evidence = Some(FindingEvidence {
+        confidence: FindingConfidence::Confirmed,
+        failure_scenario: "Cancellation triggers a second attempt".to_owned(),
+        sources: vec!["  ".to_owned()],
+    });
+    result.coverage = Some(ReviewCoverage {
+        checks: vec![ReviewCheck {
+            description: "Cancellation regression".to_owned(),
+            outcome: CheckOutcome::Passed,
+            evidence: String::new(),
+        }],
+        ..ReviewCoverage::default()
+    });
+    let paths = result
+        .validate()
+        .into_iter()
+        .map(|issue| issue.path)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        paths,
+        [
+            "findings[0].evidence.sources",
+            "coverage.checks[0].evidence"
+        ]
+    );
+    result.findings[0].evidence.as_mut().unwrap().sources =
+        vec!["client_test.rs:48 failed".to_owned()];
+    result.coverage.as_mut().unwrap().checks[0].evidence =
+        "One regression test passed at the reviewed revision".to_owned();
+    assert!(result.validate().is_empty());
+}
+
+#[test]
+fn task_context_and_evidence_round_trip_without_changing_legacy_payloads() {
+    let mut result = valid_result();
+    result.context = Some(ReviewContext {
+        request: "Make retries cancellable".to_owned(),
+        acceptance_criteria: vec!["No retry after cancellation".to_owned()],
+    });
+    result.findings[0].evidence = Some(FindingEvidence {
+        confidence: FindingConfidence::Likely,
+        failure_scenario: "Cancel the pending request".to_owned(),
+        sources: vec!["client.rs:48".to_owned()],
+    });
+    let json = serde_json::to_string(&result).unwrap();
+    assert_eq!(serde_json::from_str::<ReviewResult>(&json).unwrap(), result);
+    assert_eq!(
+        serde_json::from_str::<ReviewResult>(include_str!("fixtures/review-result-v1.json"))
+            .unwrap()
+            .context,
+        None
+    );
+}
+
 fn valid_result() -> ReviewResult {
     let base = oid('a');
     let tip = oid('b');
@@ -111,6 +168,7 @@ fn valid_result() -> ReviewResult {
                 },
             }),
             suggested_replacement: None,
+            evidence: None,
         }],
         stats: ReviewStats {
             commits_reviewed: 1,
@@ -119,6 +177,8 @@ fn valid_result() -> ReviewResult {
             findings: 1,
         },
         warnings: vec![],
+        context: None,
+        coverage: None,
     }
 }
 

@@ -275,3 +275,11 @@ body.selecting-lines { user-select: none; cursor: crosshair; }
 @media (max-width: 1050px) { .workspace { --sidebar-max-space: calc(100vw - 640px); grid-template-columns: clamp(220px, var(--sidebar-width, 280px), var(--sidebar-max-space)) minmax(340px, 1fr) 300px; }.topbar-path > .badge:last-child, .topbar-actions > .badge { display: none; } }
 @media (max-width: 900px) { :root { --topbar: 48px; --statusbar: 54px; }.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 300px; }.sidebar { display: none; }.topbar-path .badge, .topbar-actions > .badge, .repo-name + span { display: none; }.topbar button { min-width: 44px; min-height: 44px; }.diff-toolbar { min-height: 46px; }.status-item { display: none; }.inline-composer-wrap, .inline-thread-list { margin-left: 8px; }.inline-meta-fields { grid-template-columns: 1fr 1fr; } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+
+/* Review context, evidence, and coverage controls. */
+.review-panel .panel-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); grid-auto-flow: row; }
+.evidence-fields { padding-top: 8px; }
+.uncertainty-field { margin-top: 16px; }
+.finding-copy ul { margin: 4px 0; padding-left: 18px; }
+.finding-copy p { margin: 4px 0; }
+.review-section > .muted { font-size: 11px; }

@@ -47,6 +47,14 @@ pub struct Cli {
     #[arg(long, default_value = "-", value_name = "PATH")]
     pub output: PathBuf,
 
+    /// Read the original task or ticket from a UTF-8 text file.
+    #[arg(long, value_name = "PATH")]
+    pub context: Option<PathBuf>,
+
+    /// Save review drafts on this device and recover them for the same snapshot.
+    #[arg(long)]
+    pub persist_drafts: bool,
+
     /// Legacy alias for --dry-run.
     #[arg(long, hide = true)]
     pub no_open: bool,
@@ -105,6 +113,24 @@ mod tests {
         assert!(cli.base.is_none());
         assert_eq!(cli.output, PathBuf::from("-"));
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn accepts_task_context_and_opt_in_draft_recovery() {
+        let cli = Cli::try_parse_from([
+            "peeker",
+            ".",
+            "--base",
+            "main",
+            "--context",
+            "task.md",
+            "--persist-drafts",
+        ])
+        .unwrap();
+        assert_eq!(cli.context, Some(PathBuf::from("task.md")));
+        assert!(cli.persist_drafts);
+        let default = Cli::try_parse_from(["peeker", ".", "--base", "main"]).unwrap();
+        assert!(!default.persist_drafts);
     }
 
     #[test]

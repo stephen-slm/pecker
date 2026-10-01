@@ -15,6 +15,26 @@
     "warnings"
   ],
   "properties": {
+    "context": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReviewContext"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "coverage": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ReviewCoverage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "decision": {
       "$ref": "#/definitions/Decision"
     },
@@ -160,6 +180,35 @@
         "all_commits_diff"
       ]
     },
+    "CheckOutcome": {
+      "type": "string",
+      "enum": [
+        "passed",
+        "failed",
+        "not_run"
+      ]
+    },
+    "CoverageFile": {
+      "type": "object",
+      "required": [
+        "path",
+        "revision_oid"
+      ],
+      "properties": {
+        "commit_oid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "revision_oid": {
+          "type": "string"
+        }
+      }
+    },
     "Decision": {
       "type": "string",
       "enum": [
@@ -244,6 +293,16 @@
         "category": {
           "$ref": "#/definitions/FindingCategory"
         },
+        "evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FindingEvidence"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "id": {
           "type": "string",
           "format": "uuid"
@@ -290,6 +349,36 @@
         "style",
         "other"
       ]
+    },
+    "FindingConfidence": {
+      "type": "string",
+      "enum": [
+        "confirmed",
+        "likely",
+        "uncertain"
+      ]
+    },
+    "FindingEvidence": {
+      "type": "object",
+      "required": [
+        "confidence",
+        "failure_scenario",
+        "sources"
+      ],
+      "properties": {
+        "confidence": {
+          "$ref": "#/definitions/FindingConfidence"
+        },
+        "failure_scenario": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     },
     "FindingIntent": {
       "type": "string",
@@ -351,6 +440,78 @@
         },
         "worktree": {
           "type": "string"
+        }
+      }
+    },
+    "ReviewCheck": {
+      "type": "object",
+      "required": [
+        "description",
+        "evidence",
+        "outcome"
+      ],
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/definitions/CheckOutcome"
+        }
+      }
+    },
+    "ReviewContext": {
+      "type": "object",
+      "required": [
+        "acceptance_criteria",
+        "request"
+      ],
+      "properties": {
+        "acceptance_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "request": {
+          "type": "string"
+        }
+      }
+    },
+    "ReviewCoverage": {
+      "type": "object",
+      "required": [
+        "checks",
+        "reviewed_files",
+        "uncertainties",
+        "viewed_files"
+      ],
+      "properties": {
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReviewCheck"
+          }
+        },
+        "reviewed_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CoverageFile"
+          }
+        },
+        "uncertainties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "viewed_files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CoverageFile"
+          }
         }
       }
     },

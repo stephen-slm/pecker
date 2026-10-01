@@ -4,6 +4,7 @@ export type DiffViewPreference = "unified" | "split"
 export type Preferences = {
   theme: ThemePreference
   diffView: DiffViewPreference
+  persistDrafts: boolean
   wrapLines: boolean
   sidebarWidth: number
 }
@@ -15,6 +16,7 @@ const LEGACY_THEME_KEY = "peeker-theme"
 const defaults: Preferences = {
   theme: "dark",
   diffView: "unified",
+  persistDrafts: false,
   wrapLines: true,
   sidebarWidth: 280,
 }
@@ -22,11 +24,12 @@ const defaults: Preferences = {
 export function loadPreferences(): Preferences {
   try {
     const stored = localStorage.getItem(SETTINGS_KEY)
-    const value = stored ? JSON.parse(stored) as { theme?: unknown; diffView?: unknown; wrapLines?: unknown; sidebarWidth?: unknown } : {}
+    const value = stored ? JSON.parse(stored) as { theme?: unknown; diffView?: unknown; persistDrafts?: unknown; wrapLines?: unknown; sidebarWidth?: unknown } : {}
     const legacyTheme = localStorage.getItem(LEGACY_THEME_KEY)
     return {
       theme: value.theme === "light" ? "light" : value.theme === "dark" || value.theme === "nord" ? "dark" : legacyTheme === "light" ? "light" : defaults.theme,
       diffView: value.diffView === "split" || value.diffView === "unified" ? value.diffView : defaults.diffView,
+      persistDrafts: value.persistDrafts === true,
       wrapLines: typeof value.wrapLines === "boolean" ? value.wrapLines : defaults.wrapLines,
       sidebarWidth: typeof value.sidebarWidth === "number" && value.sidebarWidth >= 220 && value.sidebarWidth <= 600 ? value.sidebarWidth : defaults.sidebarWidth,
     }
