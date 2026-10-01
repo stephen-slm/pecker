@@ -56,8 +56,8 @@ type DiffLineKind = "context" | "addition" | "deletion" | "no_newline_marker"
 type Anchor = { path: string; side: "old" | "new"; start_line: number; end_line: number; hunk_header: string; commit_oid: string | null }
 type Finding = { key: string; intent: Intent; category: Category; title: string; observation: string; requested_change: string; anchor: Anchor | null }
 type FindingDraft = Pick<Finding, "intent" | "category"> & { feedback: string }
-type DiffData = { file: ChangedFile; patch: DiffPatch; commitColorIndexes?: (number | null)[][] }
-type DiffGroup = { commit: Commit | null; colorIndex: number; diffs: DiffData[] }
+type DiffData = { file: ChangedFile; patch: DiffPatch }
+type DiffGroup = { commit: Commit | null; diffs: DiffData[] }
 type FileTreeDirectory = { name: string; path: string; directories: Map<string, FileTreeDirectory>; files: ChangedFile[] }
 type DiffView = "unified" | "split"
 type LineSelection = { path: string; commitOid: string | null; hunkIndex: number; startIndex: number; endIndex: number; preferredSide?: "old" | "new" }
@@ -108,25 +108,6 @@ const deriveTitle = (observation: string) => {
   const first = observation.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "Review finding"
   return first.length <= 96 ? first : `${first.slice(0, 95).trimEnd()}…`
 }
-const attributionKey = (line: DiffLine) => line.kind === "addition" || line.kind === "deletion" ? `${line.kind}\0${line.content}` : null
-const attributeAggregateDiffs = (aggregate: DiffData[], commitGroups: DiffGroup[]) => {
-  const colorsByPath = new Map<string, Map<string, number>>()
-  for (const group of commitGroups) {
-    for (const data of group.diffs) {
-      let colors = colorsByPath.get(data.file.path)
-      if (!colors) { colors = new Map(); colorsByPath.set(data.file.path, colors) }
-      for (const hunk of data.patch.hunks) for (const line of hunk.lines) {
-        const key = attributionKey(line)
-        if (key) colors.set(key, group.colorIndex)
-      }
-    }
-  }
-  return aggregate.map((data) => {
-    const colors = colorsByPath.get(data.file.path)
-    return { ...data, commitColorIndexes: data.patch.hunks.map((hunk) => hunk.lines.map((line) => { const key = attributionKey(line); return (key ? colors?.get(key) : null) ?? null })) }
-  })
-}
-
 function App() {
   const [theme, setTheme] = useState<Theme>(() => document.documentElement.dataset.theme === "light" ? "light" : "dark")
   const [session, setSession] = useState<SessionState>({ status: "loading" })
@@ -178,16 +159,10 @@ function App() {
       const selectedCommit = scopeOid ? session.snapshot.commits.find((commit) => commit.oid === scopeOid) ?? null : null
       if (selectedCommit) {
         const results = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: selectedCommit.oid } })))
-        return [{ commit: selectedCommit, colorIndex: session.snapshot.commits.indexOf(selectedCommit) % 3, diffs: results }]
+        return [{ commit: selectedCommit, diffs: results }]
       }
       const aggregate = await Promise.all(files.data.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: null } })))
-      if (session.snapshot.commits.length === 0) return [{ commit: null, colorIndex: 0, diffs: aggregate }]
-      const commitGroups = await Promise.all(session.snapshot.commits.map(async (commit, colorIndex) => {
-        const { files: commitFiles } = await invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: commit.oid } })
-        const results = await Promise.all(commitFiles.map((file) => invoke<DiffData>("get_file_diff", { request: { path: file.path, commit_oid: commit.oid } })))
-        return { commit, colorIndex: colorIndex % 3, diffs: results }
-      }))
-      return [{ commit: null, colorIndex: 0, diffs: attributeAggregateDiffs(aggregate, commitGroups) }]
+      return [{ commit: null, diffs: aggregate }]
     }
     loadDiffs().then((groups) => { if (active) setDiffs({ status: "ready", data: groups }) })
       .catch((error) => { if (active) setDiffs({ status: "error", message: errorMessage(error, "Unable to load changed-file diffs.") }) })
@@ -596,8 +571,7 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, wrap
     const low = applies ? Math.min(selection.startIndex, selection.endIndex) : -1
     const high = applies ? Math.max(selection.startIndex, selection.endIndex) : -1
     const selected = lineIndex >= low && lineIndex <= high && line.kind !== "no_newline_marker"
-    const colorIndex = data.commitColorIndexes?.[hunkIndex]?.[lineIndex] ?? (group.commit ? group.colorIndex : null)
-    return <DiffRow path={data.file.path} line={line} side={preferredSide} colorIndex={colorIndex} selected={selected} rangeStart={selected && lineIndex === low} rangeEnd={selected && lineIndex === high} onPointerDown={(event) => { if (event.button !== 0 || line.kind === "no_newline_marker") return; event.preventDefault(); event.currentTarget.focus(); beginSelection(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} onPointerEnter={() => { if (line.kind !== "no_newline_marker") extendSelection(data.file.path, commitOid, hunkIndex, lineIndex, preferredSide) }} onKeyDown={(event) => { if (event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); selectByKeyboard(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} />
+    return <DiffRow path={data.file.path} line={line} side={preferredSide} selected={selected} rangeStart={selected && lineIndex === low} rangeEnd={selected && lineIndex === high} onPointerDown={(event) => { if (event.button !== 0 || line.kind === "no_newline_marker") return; event.preventDefault(); event.currentTarget.focus(); beginSelection(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} onPointerEnter={() => { if (line.kind !== "no_newline_marker") extendSelection(data.file.path, commitOid, hunkIndex, lineIndex, preferredSide) }} onKeyDown={(event) => { if (event.key !== "Enter" && event.key !== " ") return; event.preventDefault(); selectByKeyboard(data.file.path, commitOid, hunkIndex, lineIndex, event.shiftKey, preferredSide) }} />
   }
 
   const composerAfter = (group: DiffGroup, data: DiffData, hunkIndex: number, indices: number[]) => {
@@ -663,8 +637,8 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, wrap
       {(diffs.status === "idle" || diffs.status === "loading") && <DiffSkeleton />}
       {diffs.status === "error" && <div className="center-state"><InlineError message={diffs.message} onRetry={onRetry} /></div>}
       {diffs.status === "ready" && diffs.data.length === 0 && <EmptyState title="No Changed Files" detail="This scope has no files to review." />}
-      {diffs.status === "ready" && diffs.data.map((group) => <section className={`diff-commit-group ${group.commit ? `commit-${group.colorIndex + 1}` : ""}`} key={group.commit?.oid ?? "range"}>
-        {group.commit && <header className={`diff-commit-heading commit-${group.colorIndex + 1}`}>
+      {diffs.status === "ready" && diffs.data.map((group) => <section className="diff-commit-group" key={group.commit?.oid ?? "range"}>
+        {group.commit && <header className="diff-commit-heading">
           <GitCommitHorizontal className="icon" /><div className="diff-commit-copy"><strong>{group.commit.subject}</strong><span><span className="mono">{shortOid(group.commit.oid)}</span>{group.commit.gitbutler_change_id && <span className="mono">Change-Id {group.commit.gitbutler_change_id}</span>}<span>{group.commit.author_name}</span></span></div><Badge variant="outline">{group.diffs.length} {group.diffs.length === 1 ? "file" : "files"}</Badge>
         </header>}
         {group.diffs.map((data) => {
@@ -672,7 +646,7 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, wrap
           const sectionId = fileSectionId(data.file.path, commitOid)
           const seen = isFileSeen(data.file)
           return <section id={sectionId} data-file-path={data.file.path} className={`diff-file-section ${seen ? "seen" : ""}`} key={`${commitOid ?? "range"}:${data.file.path}`} aria-labelledby={`${sectionId}-heading`}>
-            <div className={`diff-file-heading commit-${group.colorIndex + 1}`}><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" />{seen ? <Badge variant="outline" className="seen-badge"><Check className="icon-sm" />Seen</Badge> : <Badge variant="outline">{titleCase(data.file.status)}</Badge>}<Button type="button" variant="ghost" size="sm" onClick={() => onFileSeenChange(data.file, !seen)}>{seen ? "Show File" : "Mark Seen"}</Button></div>
+            <div className="diff-file-heading"><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" />{seen ? <Badge variant="outline" className="seen-badge"><Check className="icon-sm" />Seen</Badge> : <Badge variant="outline">{titleCase(data.file.status)}</Badge>}<Button type="button" variant="ghost" size="sm" onClick={() => onFileSeenChange(data.file, !seen)}>{seen ? "Show File" : "Mark Seen"}</Button></div>
             {!seen && data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
             {!seen && !data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
             {!seen && !data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
@@ -694,12 +668,12 @@ function DiffPane({ scopeLabel, scopeOid, files, diffs, view, onViewChange, wrap
   </section>
 }
 
-function DiffRow({ path, line, side, colorIndex, selected, rangeStart, rangeEnd, onPointerDown, onPointerEnter, onKeyDown }: { path: string; line: DiffLine; side?: "old" | "new"; colorIndex: number | null; selected: boolean; rangeStart: boolean; rangeEnd: boolean; onPointerDown: React.PointerEventHandler<HTMLDivElement>; onPointerEnter: React.PointerEventHandler<HTMLDivElement>; onKeyDown: React.KeyboardEventHandler<HTMLDivElement> }) {
+function DiffRow({ path, line, side, selected, rangeStart, rangeEnd, onPointerDown, onPointerEnter, onKeyDown }: { path: string; line: DiffLine; side?: "old" | "new"; selected: boolean; rangeStart: boolean; rangeEnd: boolean; onPointerDown: React.PointerEventHandler<HTMLDivElement>; onPointerEnter: React.PointerEventHandler<HTMLDivElement>; onKeyDown: React.KeyboardEventHandler<HTMLDivElement> }) {
   const selectable = line.kind !== "no_newline_marker"
   const prefix = line.kind === "addition" ? "+" : line.kind === "deletion" ? "−" : line.kind === "no_newline_marker" ? "\\" : " "
   const displayLine = side === "old" ? line.old_line : line.new_line ?? line.old_line
   const highlighted = highlightCode(path, line.content)
-  return <div className={`diff-row ${side ? "split-side" : ""} ${line.kind} ${colorIndex === null ? "" : `commit-${colorIndex + 1}`} ${selected ? "range-selected" : ""} ${rangeStart ? "range-start" : ""} ${rangeEnd ? "range-end" : ""}`} role="row" tabIndex={selectable ? 0 : undefined} aria-selected={selectable ? selected : undefined} aria-label={selectable ? `${side ? `${titleCase(side)} side, ` : ""}physical diff row ${displayLine}. ${selected ? "Selected." : "Press Enter or Space to select."}` : undefined} onPointerDown={onPointerDown} onPointerEnter={onPointerEnter} onKeyDown={onKeyDown}>
+  return <div className={`diff-row ${side ? "split-side" : ""} ${line.kind} ${selected ? "range-selected" : ""} ${rangeStart ? "range-start" : ""} ${rangeEnd ? "range-end" : ""}`} role="row" tabIndex={selectable ? 0 : undefined} aria-selected={selectable ? selected : undefined} aria-label={selectable ? `${side ? `${titleCase(side)} side, ` : ""}physical diff row ${displayLine}. ${selected ? "Selected." : "Press Enter or Space to select."}` : undefined} onPointerDown={onPointerDown} onPointerEnter={onPointerEnter} onKeyDown={onKeyDown}>
     {side ? <span className="line-no" role="cell">{displayLine}</span> : <><span className="line-no" role="cell">{line.old_line}</span><span className="line-no" role="cell">{line.new_line}</span></>}<span className="sign" aria-hidden="true">{prefix}</span><span className="code-cell" role="cell">{highlighted === null ? line.content || " " : <span className={`syntax language-${syntaxForPath(path)}`} dangerouslySetInnerHTML={{ __html: highlighted }} />}</span>
   </div>
 }
