@@ -64,6 +64,20 @@ peeker . --base main --head HEAD --dry-run
 
 Direct launches block while the native window is open. Submit writes a valid `decision: "submit"` result and exits 0; cancel writes `decision: "cancel"` and exits 2. Diagnostics remain on stderr, leaving stdout safe for agent consumption.
 
+## Review context, evidence, and recovery
+
+Seed a review with its task and enable local draft recovery:
+
+```bash
+peeker . --but my-feature --context /tmp/task.md --persist-drafts --output /tmp/review.json
+```
+
+The Context panel also accepts task text and acceptance criteria directly. Findings support a requested outcome, failure scenario, sources, confidence, and acceptance criteria. The Coverage panel separates viewed files from files explicitly marked Reviewed, and records check results and unverified behaviour. Check results are entered by the reviewer; Peeker does not execute commands.
+
+Draft recovery is opt-in and saves findings, unsaved editor text, summary, task context, and coverage on this device. Reopening the same repository, branch, and exact revisions restores the draft. Older-revision drafts are retained and flagged instead of applying their findings or test results to new code. Cancelling retains a saved draft; successful submission removes that snapshot's draft. Recovered unsaved inline text needs its intended lines selected again before saving.
+
+Optional result metadata preserves compatibility with legacy v1 payloads. The proposed fix-and-recheck round protocol is documented in [DESIGN.md](DESIGN.md#17-fix-and-recheck-workflow-design).
+
 ## Coding-agent skill
 
 Install Peeker's embedded, versioned skill using the shared Agent Skills format:

@@ -216,16 +216,11 @@ The session records both requested ref names and resolved OIDs. If a ref moves d
 
 ### View semantics
 
-- **All Commits:** the full merge-base-to-tip file diff. A display toggle switches between standard add/delete highlighting and **By Commit** highlighting.
-- **By Commit highlighting:** every changed line receives a stable session color for the commit that last changed it. The legend maps color to short SHA and subject; color is never the only signal.
+- **All Commits:** the full merge-base-to-tip file diff, with Nord green additions and red deletions.
+- **Commit Detail:** one commit diffed against its first parent, using the same addition/deletion colours.
 - **Selected Commits:** selected commits remain independent parent-relative groups. Do not synthesize a diff from a non-contiguous selection.
-- **Commit Detail:** one commit diffed against its first parent.
 
-Build all-commit attribution by replaying the ordered parent-relative patches onto the merge-base-to-tip diff. New or modified final lines belong to the last in-scope commit that touched them; deleted lines belong to the commit that removed them. If a line was touched by multiple commits, expose that history on hover but default its finding to the last-touch commit. Context lines have no commit color.
-
-A finding created on an attributed line stores `origin_commit_oid` automatically. A range crossing multiple commit colors cannot silently choose one commit: split it into per-commit findings or require the reviewer to select a target commit. A finding on unchanged context requires an explicit target commit or becomes range-level feedback without commit attribution.
-
-Commit colors are assigned by commit order for the session, use sufficiently distinct accessible hues, and remain stable across files and refreshes. The payload carries OIDs, never colors; colors are only a visual lookup.
+Findings created in a commit view retain the commit OID and GitButler change ID. Findings on the aggregate diff retain its exact base and head without guessing a last-touch commit. Colour represents addition or deletion; it does not establish attribution.
 
 For a merge commit, show the first-parent diff and label it as a merge. Combined merge diffs can be a later feature.
 
@@ -302,15 +297,11 @@ enum ReviewScope {
 }
 
 enum DiffPresentation {
-    Combined { attribution: AttributionHighlight },
+    Combined,
     CommitDetail(ObjectId),
     CommitSeries,
 }
 
-enum AttributionHighlight {
-    Off,
-    ByCommit,
-}
 ```
 
 File identity must not be only `path`: renames and repeated edits across commits make that ambiguous.
@@ -490,7 +481,7 @@ Before enabling **Send to Agent**, validate:
 
 - Every finding has a title, observation, and requested change.
 - Every line/range anchor resolves to the snapshotted patch and blob.
-- Every colored line finding carries the exact `origin_commit_oid`; GitButler findings also carry `origin_change_id`. Multi-color ranges are split or explicitly assigned.
+- Commit-detail findings carry the exact `origin_commit_oid`; attributed GitButler findings also carry `origin_change_id`. Aggregate findings retain their exact reviewed range.
 - Range start is not after range end.
 - No draft composer contains unsaved text.
 - Suggested replacement is valid for the selected side/range.
@@ -598,7 +589,7 @@ Comment creation happens in place inside the diff, never in a detached side-pane
 6. Intent and category use sensible defaults and keyboard-friendly selects.
 7. Save with `Cmd/Ctrl+Enter`; cancel with Escape and return focus to the selected code.
 
-The range may include unchanged context around changed lines. A single-commit range inherits that commit automatically. A range spanning commit colors shows every involved commit and requires an explicit target before saving; a range crossing old/new sides is split into separate anchors. Selection remains visible while writing, and saved threads stay directly below their anchored range.
+The range may include unchanged context around changed lines. A single-commit range inherits that commit automatically. Aggregate ranges keep their exact base/head without inferring a commit; a range crossing old/new sides is split into separate anchors. Selection remains visible while writing, and saved threads stay directly below their anchored range.
 
 The right panel lists and navigates existing findings but does not own the composer. A compact preview shows the eventual agent wording. Avoid a single unlabeled textarea: it produces low-quality, ambiguous payloads.
 
@@ -629,7 +620,7 @@ Production implementation should use shadcn/ui primitives: Sidebar, ScrollArea, 
 - Geist Sans for interface and Geist Mono for source, SHAs, and line numbers.
 - Ship exactly 2 themes initially: **Nord** (default dark) and **Light**. Persist the choice locally and set native `color-scheme` plus matching browser theme color.
 - Define both themes through the same semantic OKLCH tokens; never branch component styles by theme.
-- Preserve commit-color identity across themes while tuning background mixes and text contrast independently.
+- Use consistent Nord green addition and red deletion indicators across themes while tuning their background tints for contrast.
 - Use one cool-blue interaction accent; GitButler identity remains a compact metadata treatment rather than a competing accent.
 - Borders rather than excess cards or shadows.
 - Additions and deletions use color plus `+` / `−` symbols.
@@ -738,7 +729,7 @@ Exit: stable golden payloads and explicit Git edge-case decisions.
 - Immutable OID snapshot.
 - Commit list and lazy unified text diffs.
 - All/selected commit scopes.
-- Combined all-commit diff with stable per-commit colors and `origin_commit_oid` attribution.
+- Combined all-commit diff with Nord red/green highlighting and exact revision anchors.
 - General, file, line, and range findings.
 - Payload preview, validation, and atomic output.
 - Tauri capability allowlist and CSP.
@@ -771,7 +762,7 @@ These are product tests, not reasons to block Phase 0:
 1. **Scope:** Should v1 require an explicit base, or accept `--base` from agent launch metadata? Recommendation: require it at the CLI boundary.
 2. **Result transport:** Is blocking stdout/file output sufficient? Recommendation: yes for v1.
 3. **Finding structure:** Do engineers accept structured “observation + requested change”, or is a fast single field with optional expansion better? Prototype both, but emit the same structured payload.
-4. **All-commit attribution:** Does last-touch attribution match reviewer expectations when a line changes more than once? Recommendation: ship it in v1 with visible history and an explicit override.
+4. **Future provenance:** If last-touch attribution is added, does it match reviewer expectations when a line changes more than once? Keep the exact aggregate range authoritative and expose any inferred provenance explicitly.
 5. **GitButler boundary:** When several applied stacks exist, should launch fail or open a picker? Recommendation: require `--stack` for agent-driven launches and allow an interactive picker only for direct human launches.
 6. **Draft persistence:** Does crash recovery justify writing source-context comments to disk? Recommendation: opt-in only.
 
@@ -785,3 +776,110 @@ These are product tests, not reasons to block Phase 0:
 - Payload validation failure rate.
 - Review completion time by branch size.
 - Zero repository mutations and zero content transfer outside the local Tauri process.
+
+
+## 16. Core review workflow
+
+The current implementation adds task context, explicit evidence, coverage, and opt-in local draft recovery to the existing blocking review flow. Independent AI reviewer execution and semantic views remain later work.
+
+### Task context
+
+`--context <UTF-8 file>` seeds the Original Request or Ticket field. The reviewer can edit that text and add acceptance criteria in the Context panel. Submission includes the task and criteria in optional `context` metadata. An explicit context file takes precedence over recovered task text.
+
+### Evidence and outcomes
+
+Quick feedback still works. Requested Outcome defaults to the feedback text unless the reviewer supplies a separate request. Expanded fields capture a concrete failure scenario, supporting sources, confidence (`confirmed`, `likely`, `uncertain`), and finding-specific acceptance criteria. Confirmed evidence needs a scenario and at least one supporting source. These checks verify that evidence was recorded; they do not prove the finding correct. Rust validates the structured payload at submission.
+
+### Coverage and checks
+
+The UI records files actually visible in the diff separately from files explicitly marked Reviewed. Coverage entries include the file's exact blob OID and optional commit scope. Marking an aggregate file reviewed does not claim that each individual commit was reviewed. A commit counts as reviewed only when all its changed files have been explicitly marked in that commit's view.
+
+The Coverage panel records checks, their passed/failed/not-run outcomes, supporting output, and remaining uncertainties. Peeker records reviewer-provided check results; it does not execute test commands. Results are attached to the immutable range in the emitted review. Rust rejects coverage paths, blob OIDs, and commit scopes that do not match the snapshot. Legacy invocations without coverage report no claimed reviewed commits.
+
+### Draft recovery
+
+Persistence is disabled by default. Enable Draft Recovery in the Context panel, or launch with `--persist-drafts`. Local application storage keeps saved findings (including their IDs and anchors), editor text, summary, task context, viewed/reviewed file records, checks, and uncertainties. Cancelling preserves the local draft; submitting removes the current draft after a successful handoff. Disabling recovery removes the current snapshot's saved draft without changing the review in memory.
+
+Draft identities include the repository, backend, full branch name or head ref, merge-base OID, and tip OID. An earlier revision's draft is retained and flagged, but its findings and test results are never silently imported onto changed code. Reopening the original range recovers that draft. Saved finding anchors resume unchanged. Unsaved inline editor text resumes without a selected range; the reviewer selects its intended lines again before saving. Submission is blocked while unsaved finding editor text remains. Malformed or inaccessible storage produces an inline recovery message and leaves the active review usable.
+
+`context`, `coverage`, and finding `evidence` are optional additions to result v1. Old payloads still deserialize and round-trip unchanged. The generated JSON Schema describes the added metadata.
+
+## 17. Fix-and-recheck workflow design
+
+This section is a proposed next feature. The commands and journal described here are not implemented by the core workflow above.
+
+### Round-based handoff
+
+Use Peeker's existing blocking process contract. The invoking coding agent owns implementation and test execution; Peeker owns review snapshots, finding history, and verification decisions.
+
+1. The reviewer selects findings for action and submits round 1. Save an immutable result and its task context into a durable session journal before an agent skill deletes temporary transport files.
+2. The invoking agent reads those finding IDs, changes code in its existing branch/worktree, runs relevant checks, and records a resolution receipt for each selected finding.
+3. The agent launches Peeker for the new committed revision, supplying the previous review and its resolution receipts.
+4. Peeker validates the repository and branch lineage, snapshots the new objects, and opens a verification round. The reviewer sees the original finding, the agent's explanation, relevant code changes, and check evidence together.
+5. The reviewer verifies, reopens, or dismisses each finding. A new round result records the decisions and can dispatch another selected set of findings.
+
+A future invocation could look like:
+
+```text
+peeker . --but my-feature --continue previous-review.json \
+  --resolutions agent-resolutions.json --output verification-review.json
+```
+
+A separate live process or model-specific agent launcher is not necessary for the first version. This avoids reintroducing the removed live-review transport. Later adapters can automate relaunching while preserving the same files and round protocol.
+
+### Finding states
+
+| State | Meaning | Who records it |
+| --- | --- | --- |
+| Open | The finding requires action or an answer. | Reviewer |
+| Fix proposed | The agent reports a change or answer with supporting evidence. | Coding agent |
+| Verified | The acceptance criteria were checked at a specified new revision. | Reviewer or a configured independent verifier |
+| Dismissed | The reviewer accepts a documented reason not to make the change. | Reviewer |
+| Needs review | Code changed after the last verification, or the anchor cannot be safely relocated. | Peeker |
+
+A passing test or removed target line does not automatically mark a finding Verified. Verification records the revision, verifier identity, acceptance criteria, and supporting evidence. Dismissal always records a reason. Questions receive an explicit answer; a question is never marked fixed merely because code changed. Failed checks remain visible even when the agent proposes a fix.
+
+Every finding keeps its original UUID. The session has a durable UUID; each round has its own review UUID and immutable range. Events record the finding ID, source round, actor, disposition, explanation, and code/test evidence. Original findings and anchors are immutable. New anchors are additional round-specific records, so history survives deletion, renaming, and GitButler amends.
+
+### Resolution receipt
+
+Define a separate versioned `agent-resolutions` schema. A receipt includes:
+
+- Session ID and the exact review/round ID being answered.
+- New committed base/tip OIDs and GitButler branch identity.
+- One unique disposition per selected finding: `fix_proposed`, `answered`, `cannot_fix`, or `disputed`.
+- Explanation and changed paths/commit identities.
+- Check evidence: command as an argument array, working directory, exit code, relevant output or local log artifact, and the revision/environment on which it ran.
+- Acceptance criteria addressed, unresolved criteria, and the suggested next action.
+
+Require evidence to refer to the proposed revision. Checks run against dirty files cannot establish verification of a committed snapshot; record them as working-tree evidence and rerun after committing when verification needs an exact revision. Reject duplicate IDs, unknown finding IDs, receipts for a different review or repository, and malformed revisions. A partial receipt is allowed; findings without a receipt remain Open. Store every receipt without letting it replace reviewer decisions.
+
+### Relocation and verification view
+
+Resolve a new immutable snapshot rather than refreshing the old snapshot in place. Match GitButler stable change IDs where available, then paths/renames and blob identities, then the saved target and bounded context. A unique exact context match can propose an anchor. Ambiguous matches, removed code, squashed change IDs, and unrelated history require an explicit reviewer choice. Preserve the original anchor in all cases.
+
+Show three useful comparisons:
+
+- Original branch diff for the finding's context.
+- Original tip to proposed tip when ancestry allows it, highlighting the fix and collateral changes.
+- New branch diff for the resulting behaviour.
+
+After an amend or rebase, compare the two immutable tip trees and preserve both base ranges. Do not infer a linear fix commit series when there is no such ancestry. A relocated anchor is a navigation aid, not proof that the concern was resolved. Dependency or contract changes elsewhere remain reviewable.
+
+### Verification and termination
+
+For each proposed fix, check its recorded acceptance criteria, inspect the new code, and review or rerun relevant checks. Verification is bound to that snapshot. A later tip invalidates its current applicability conservatively and moves it to Needs review while retaining the earlier verification record. Reviewed file markers may be suggested for unchanged blobs, but behavioural verification never carries forward solely because one file is unchanged.
+
+Support partial rounds: verify some findings and return others for more work. New regressions get new finding IDs linked to the round that introduced them. Explicitly relate duplicate concerns instead of silently merging their history. Stop when selected findings are verified or explicitly dismissed, when the reviewer chooses to stop, or when an adapter's configured round limit is reached. Report unresolved work at the limit rather than inferring approval.
+
+### Storage and delivery
+
+Keep the session journal outside the source repository, with atomic writes and an explicit path shown in the UI. Append immutable round records and use a revision counter to detect concurrent updates. Preserve cancelled and interrupted verification drafts without emitting an approval decision. Process exit codes and submitted/cancelled result semantics remain unchanged.
+
+Deliver #3 in three increments:
+
+1. Durable session/round/receipt schemas and a `--continue` import path, with stable finding IDs and explicit state transitions.
+2. A verification UI showing original findings, proposed fixes, old/new snapshots, and anchored check evidence; reviewer-driven verify/reopen/dismiss actions.
+3. Agent-skill adapters that retain the journal, produce receipts, and relaunch verification; an optional independent review pass can use the same protocol later.
+
+Test wrong-repository imports, partial receipts, duplicate IDs, stale check evidence, failed checks, moved/ambiguous anchors, deleted files, amends/rebases, crashes between handoff and relaunch, and cancellation during verification.
