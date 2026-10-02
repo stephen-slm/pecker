@@ -806,7 +806,7 @@ Draft identities include the repository, backend, full branch name or head ref, 
 
 ## 17. Fix-and-recheck workflow design
 
-This section is a proposed next feature. The commands and journal described here are not implemented by the core workflow above.
+Increment 1 is implemented: durable session journals, immutable round snapshots/results, versioned resolution receipts, `--continue`/`--resolutions`, and a read-only Round panel. Journals are saved before transport output and protected by an OS lock plus a revision counter. The verification controls, anchor relocation, comparisons, and automated adapters described below remain proposed.
 
 ### Round-based handoff
 
@@ -818,7 +818,7 @@ Use Peeker's existing blocking process contract. The invoking coding agent owns 
 4. Peeker validates the repository and branch lineage, snapshots the new objects, and opens a verification round. The reviewer sees the original finding, the agent's explanation, relevant code changes, and check evidence together.
 5. The reviewer verifies, reopens, or dismisses each finding. A new round result records the decisions and can dispatch another selected set of findings.
 
-A future invocation could look like:
+Continue an existing review with:
 
 ```text
 peeker . --but my-feature --continue previous-review.json \
@@ -854,6 +854,10 @@ Define a separate versioned `agent-resolutions` schema. A receipt includes:
 
 Require evidence to refer to the proposed revision. Checks run against dirty files cannot establish verification of a committed snapshot; record them as working-tree evidence and rerun after committing when verification needs an exact revision. Reject duplicate IDs, unknown finding IDs, receipts for a different review or repository, and malformed revisions. A partial receipt is allowed; findings without a receipt remain Open. Store every receipt without letting it replace reviewer decisions.
 
+The implemented schemas are generated in `schema/agent-resolutions-v1.schema.json` and `schema/session-journal-v1.schema.json`, and by `peeker round-schemas --kind agent-resolutions|session-journal`. Result v1 adds only optional `round` metadata. `--dry-run` validates continuation imports without mutation and exposes `round.proposed_snapshot` for receipts. Journals default to `$XDG_STATE_HOME/peeker/sessions` or `~/.local/state/peeker/sessions`. Each launch appends a pending snapshot and optional receipt; submit/cancel fills that round's immutable result. An interrupted round remains pending, and the latest submitted review remains the source for subsequent receipts. Questions with an `answered` receipt remain Fix Proposed pending verification; `cannot_fix` and `disputed` receipts require review. Receipts at an older tip are retained as Needs Review. Missing receipts leave findings Open.
+
+Repository/backend/branch identity and shared history gate continuation. Git resolves symbolic `HEAD` to its full branch ref; detached launches bind to their exact tip. GitButler uses the exact branch name and preserves both old and new snapshots across amends or rebases. Unrelated histories and imports answering superseded submitted reviews are rejected. Legacy results without a journal reference require a new initial session.
+
 ### Relocation and verification view
 
 Resolve a new immutable snapshot rather than refreshing the old snapshot in place. Match GitButler stable change IDs where available, then paths/renames and blob identities, then the saved target and bounded context. A unique exact context match can propose an anchor. Ambiguous matches, removed code, squashed change IDs, and unrelated history require an explicit reviewer choice. Preserve the original anchor in all cases.
@@ -878,7 +882,7 @@ Keep the session journal outside the source repository, with atomic writes and a
 
 Deliver #3 in three increments:
 
-1. Durable session/round/receipt schemas and a `--continue` import path, with stable finding IDs and explicit state transitions.
+1. **Implemented:** durable session/round/receipt schemas and a `--continue` import path, with stable finding IDs and explicit state transitions.
 2. A verification UI showing original findings, proposed fixes, old/new snapshots, and anchored check evidence; reviewer-driven verify/reopen/dismiss actions.
 3. Agent-skill adapters that retain the journal, produce receipts, and relaunch verification; an optional independent review pass can use the same protocol later.
 

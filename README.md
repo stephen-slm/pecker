@@ -76,7 +76,74 @@ The Context panel also accepts task text and acceptance criteria directly. Findi
 
 Draft recovery is opt-in and saves findings, unsaved editor text, summary, task context, and coverage on this device. Reopening the same repository, branch, and exact revisions restores the draft. Older-revision drafts are retained and flagged instead of applying their findings or test results to new code. Cancelling retains a saved draft; successful submission removes that snapshot's draft. Recovered unsaved inline text needs its intended lines selected again before saving.
 
-Optional result metadata preserves compatibility with legacy v1 payloads. The proposed fix-and-recheck round protocol is documented in [DESIGN.md](DESIGN.md#17-fix-and-recheck-workflow-design).
+Optional result metadata preserves compatibility with legacy v1 payloads. The fix-and-recheck round protocol is documented in [DESIGN.md](DESIGN.md#17-fix-and-recheck-workflow-design).
+
+## Persistent review rounds
+
+Every interactive launch now records its immutable snapshot in a session journal outside the repository. Submitted and cancelled results are saved there before the transport output is written. Deleting a temporary result file leaves the history intact. The Round panel and stderr show the journal path; result JSON includes an optional `round` reference with the session ID, round number, and journal path.
+
+By default journals live in `~/.local/state/peeker/sessions`, or `$XDG_STATE_HOME/peeker/sessions` when that variable is an absolute path. Journals retain task context, original findings, anchors, snapshots, and imported agent responses. Draft recovery remains separately opt-in.
+
+After fixing and committing code, continue from the journal or the latest submitted result:
+
+```bash
+peeker . --but my-feature --continue /tmp/review.json \
+  --resolutions /tmp/agent-resolutions.json --output /tmp/next-review.json
+```
+
+`--resolutions` is optional. Receipts may cover only some findings; the rest remain Open. The Round panel displays original findings, proposed fixes or answers, unresolved criteria, and check evidence. Receipt dispositions are `fix_proposed`, `answered`, `cannot_fix`, and `disputed`. Questions require an explicit answer or explanation of why they cannot be answered. Agent claims never produce a Verified state. Reviewer verification controls and automatic agent relaunching are planned for the next increments.
+
+Use a dry run to obtain the new `round.proposed_snapshot` without saving a round or opening a window:
+
+```bash
+peeker . --but my-feature --continue /tmp/review.json --dry-run
+peeker round-schemas --kind agent-resolutions --output /tmp/agent-resolutions-schema.json
+peeker round-schemas --kind session-journal --output /tmp/session-journal-schema.json
+```
+
+Build an agent receipt using the previous result's `round.session_id` and `review_id`, its finding UUIDs, and the new dry run's `round.proposed_snapshot`. The contracts are generated in [`agent-resolutions-v1.schema.json`](schema/agent-resolutions-v1.schema.json) and [`session-journal-v1.schema.json`](schema/session-journal-v1.schema.json). A receipt has this shape (replace the IDs, paths, and revisions with the exact values from your reviews):
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2",
+  "source_review_id": "0198d4f2-0cb1-7fb3-a020-c198da30ca22",
+  "agent": "coding-agent",
+  "proposed_snapshot": {
+    "repository": { "worktree": "/repo/project", "object_format": "sha1" },
+    "branch_identity": "gitbutler:my-feature",
+    "base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "merge_base_oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "tip_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "findings": [{
+    "finding_id": "0198d4f3-0cb1-7fb3-a020-c198da30ca22",
+    "disposition": "fix_proposed",
+    "explanation": "Cancellation now returns before retrying.",
+    "changed_paths": ["src/client.rs"],
+    "commit_oids": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+    "checks": [{
+      "command": ["cargo", "test", "cancellation"],
+      "working_directory": "/repo/project",
+      "exit_code": 0,
+      "output": "1 test passed",
+      "log_artifact": null,
+      "revision_oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source": "committed_snapshot",
+      "environment": "local macOS"
+    }],
+    "addressed_criteria": ["Cancellation returns without another attempt"],
+    "unresolved_criteria": [],
+    "next_action": "Inspect cancellation and verify the regression test."
+  }]
+}
+```
+
+Checks require an argument array, working directory, exit code, environment, and output or a local log artifact. Failed checks are retained. `committed_snapshot` checks must match the exact proposed tip; checks against dirty files use `working_tree` and remain explicitly labelled. Peeker records these claims without executing commands or reading log artifacts.
+
+Imports reject other repositories or branches, unrelated histories, unknown or duplicate finding IDs, stale committed checks, and superseded source reviews. Ordinary Git branch identity resolves `HEAD` to its branch; detached reviews bind to their exact tip. Amends and rebases with shared history are supported without requiring the old tip to be an ancestor. Proposals from an earlier tip become Needs Review when continuing at a different tip. Original IDs and anchors stay unchanged.
+
+Interrupted rounds retain their snapshots and receipts. Continue using the journal path after interruption or cancellation; the latest submitted review remains the handoff source. Concurrent journal updates are guarded by an operating-system lock and a revision counter. If another window advances the journal, reopen the latest session rather than overwriting its history. Results created before durable rounds cannot be continued; start a fresh review to create a journal.
 
 ## Coding-agent skill
 
