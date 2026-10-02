@@ -18,6 +18,46 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct GitBackend;
 
 impl GitBackend {
+    pub fn shares_history(
+        &self,
+        repository: &Path,
+        old_tip: &ObjectId,
+        new_tip: &ObjectId,
+    ) -> Result<bool> {
+        match run_git(
+            repository,
+            ["merge-base", old_tip.as_str(), new_tip.as_str()],
+        ) {
+            Ok(_) => Ok(true),
+            Err(PeekerError::GitCommand {
+                status: 1, stderr, ..
+            }) if stderr.trim().is_empty() => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn review_branch_identity(&self, snapshot: &Snapshot) -> Result<String> {
+        if let VcsSnapshot::GitButler { branch_name, .. } = &snapshot.vcs {
+            return Ok(format!("gitbutler:{branch_name}"));
+        }
+        let output = run_git(
+            Path::new(&snapshot.repository.worktree),
+            [
+                "rev-parse",
+                "--verify",
+                "--symbolic-full-name",
+                "--end-of-options",
+                &snapshot.range.head_ref,
+            ],
+        )?;
+        let reference = parse_text(&output, "review branch identity")?.trim();
+        if reference.is_empty() || reference == "HEAD" {
+            Ok(format!("git:detached:{}", snapshot.range.tip_oid))
+        } else {
+            Ok(format!("git:{reference}"))
+        }
+    }
+
     pub fn blob_oid(&self, repository: &Path, revision: &ObjectId, path: &str) -> Result<ObjectId> {
         let expression = format!("{}:{path}", revision.as_str());
         let output = run_git(

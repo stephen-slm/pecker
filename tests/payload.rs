@@ -110,6 +110,7 @@ fn valid_result() -> ReviewResult {
     let tip = oid('b');
     ReviewResult {
         schema_version: 1,
+        round: None,
         review_id: Uuid::parse_str("0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2").unwrap(),
         decision: Decision::Submit,
         repository: RepositorySnapshot {

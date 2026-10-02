@@ -8,6 +8,60 @@ use peeker::vcs::{ReviewRequest, VcsBackend};
 use tempfile::TempDir;
 
 #[test]
+fn round_identity_survives_amends_and_detects_branch_switches_and_unrelated_history() {
+    let repository = fixture_repository();
+    let request = ReviewRequest {
+        repository: repository.path().to_owned(),
+        base: "HEAD~2".into(),
+        head: "HEAD".into(),
+    };
+    let original = GitBackend.snapshot(&request).unwrap();
+    let identity = GitBackend.review_branch_identity(&original).unwrap();
+    assert_eq!(identity, "git:refs/heads/main");
+    assert_eq!(
+        identity,
+        GitBackend
+            .review_branch_identity(
+                &GitBackend
+                    .snapshot(&ReviewRequest {
+                        head: "main".into(),
+                        ..request.clone()
+                    })
+                    .unwrap()
+            )
+            .unwrap()
+    );
+    git(
+        repository.path(),
+        ["commit", "--amend", "-m", "amended notes"],
+    );
+    let amended = GitBackend.snapshot(&request).unwrap();
+    assert_ne!(amended.range.tip_oid, original.range.tip_oid);
+    assert_eq!(
+        GitBackend.review_branch_identity(&amended).unwrap(),
+        identity
+    );
+    assert!(GitBackend
+        .shares_history(
+            repository.path(),
+            &original.range.tip_oid,
+            &amended.range.tip_oid
+        )
+        .unwrap());
+    git(repository.path(), ["checkout", "-b", "other"]);
+    let other = GitBackend.snapshot(&request).unwrap();
+    assert_ne!(GitBackend.review_branch_identity(&other).unwrap(), identity);
+    git(repository.path(), ["checkout", "--orphan", "unrelated"]);
+    git(repository.path(), ["commit", "-m", "new root"]);
+    let unrelated_tip =
+        peeker::domain::ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"]).trim())
+            .unwrap();
+    assert!(!GitBackend
+        .shares_history(repository.path(), &original.range.tip_oid, &unrelated_tip)
+        .unwrap());
+}
+
+#[test]
 fn snapshots_linear_commits_and_parses_a_file_patch() {
     let repository = fixture_repository();
     let backend = GitBackend;

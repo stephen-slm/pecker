@@ -1,0 +1,213 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AgentResolutions",
+  "type": "object",
+  "required": [
+    "agent",
+    "findings",
+    "proposed_snapshot",
+    "schema_version",
+    "session_id",
+    "source_review_id"
+  ],
+  "properties": {
+    "agent": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FindingResolution"
+      }
+    },
+    "proposed_snapshot": {
+      "$ref": "#/definitions/ProposedSnapshot"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "maximum": 1.0,
+      "minimum": 1.0
+    },
+    "session_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "source_review_id": {
+      "type": "string",
+      "format": "uuid"
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CheckSource": {
+      "type": "string",
+      "enum": [
+        "committed_snapshot",
+        "working_tree"
+      ]
+    },
+    "FindingResolution": {
+      "type": "object",
+      "required": [
+        "addressed_criteria",
+        "changed_paths",
+        "checks",
+        "commit_oids",
+        "disposition",
+        "explanation",
+        "finding_id",
+        "next_action",
+        "unresolved_criteria"
+      ],
+      "properties": {
+        "addressed_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "changed_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ResolutionCheck"
+          }
+        },
+        "commit_oids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "disposition": {
+          "$ref": "#/definitions/ResolutionDisposition"
+        },
+        "explanation": {
+          "type": "string"
+        },
+        "finding_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "next_action": {
+          "type": "string"
+        },
+        "unresolved_criteria": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "ObjectFormat": {
+      "type": "string",
+      "enum": [
+        "sha1",
+        "sha256"
+      ]
+    },
+    "ProposedSnapshot": {
+      "type": "object",
+      "required": [
+        "base_oid",
+        "branch_identity",
+        "merge_base_oid",
+        "repository",
+        "tip_oid"
+      ],
+      "properties": {
+        "base_oid": {
+          "type": "string"
+        },
+        "branch_identity": {
+          "type": "string"
+        },
+        "merge_base_oid": {
+          "type": "string"
+        },
+        "repository": {
+          "$ref": "#/definitions/RepositorySnapshot"
+        },
+        "tip_oid": {
+          "type": "string"
+        }
+      }
+    },
+    "RepositorySnapshot": {
+      "type": "object",
+      "required": [
+        "object_format",
+        "worktree"
+      ],
+      "properties": {
+        "object_format": {
+          "$ref": "#/definitions/ObjectFormat"
+        },
+        "worktree": {
+          "type": "string"
+        }
+      }
+    },
+    "ResolutionCheck": {
+      "type": "object",
+      "required": [
+        "command",
+        "environment",
+        "exit_code",
+        "output",
+        "revision_oid",
+        "source",
+        "working_directory"
+      ],
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "environment": {
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "log_artifact": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output": {
+          "type": "string"
+        },
+        "revision_oid": {
+          "type": "string"
+        },
+        "source": {
+          "$ref": "#/definitions/CheckSource"
+        },
+        "working_directory": {
+          "type": "string"
+        }
+      }
+    },
+    "ResolutionDisposition": {
+      "type": "string",
+      "enum": [
+        "fix_proposed",
+        "answered",
+        "cannot_fix",
+        "disputed"
+      ]
+    }
+  }
+}

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::skills::SkillAgent;
 
@@ -55,6 +55,14 @@ pub struct Cli {
     #[arg(long)]
     pub persist_drafts: bool,
 
+    /// Continue a durable session journal or a review result carrying its journal path.
+    #[arg(long = "continue", value_name = "PATH")]
+    pub continue_review: Option<PathBuf>,
+
+    /// Import agent resolution receipts for the previous round and this exact snapshot.
+    #[arg(long, value_name = "PATH", requires = "continue_review")]
+    pub resolutions: Option<PathBuf>,
+
     /// Legacy alias for --dry-run.
     #[arg(long, hide = true)]
     pub no_open: bool,
@@ -94,11 +102,49 @@ pub enum Command {
         #[arg(long, default_value = "-")]
         output: PathBuf,
     },
+
+    /// Print the versioned session-journal and agent-resolutions JSON Schemas.
+    RoundSchemas {
+        #[arg(long, value_enum, default_value = "agent-resolutions")]
+        kind: RoundSchema,
+        #[arg(long, default_value = "-", value_name = "PATH")]
+        output: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RoundSchema {
+    AgentResolutions,
+    SessionJournal,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_continuation_and_requires_it_for_receipts() {
+        let cli = Cli::try_parse_from([
+            "peeker",
+            ".",
+            "--base",
+            "main",
+            "--continue",
+            "review.json",
+            "--resolutions",
+            "receipts.json",
+        ])
+        .unwrap();
+        assert_eq!(cli.continue_review, Some(PathBuf::from("review.json")));
+        assert_eq!(cli.resolutions, Some(PathBuf::from("receipts.json")));
+        assert!(Cli::try_parse_from(["peeker", "--resolutions", "receipts.json"]).is_err());
+        assert!(matches!(
+            Cli::try_parse_from(["peeker", "round-schemas"])
+                .unwrap()
+                .command,
+            Some(Command::RoundSchemas { .. })
+        ));
+    }
 
     #[test]
     fn direct_invocation_defaults_to_one_shot_review() {

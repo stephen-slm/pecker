@@ -5,11 +5,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(transparent)]
 pub struct ObjectId(#[schemars(regex(pattern = "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"))] pub String);
+
+impl<'de> Deserialize<'de> for ObjectId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
 
 impl ObjectId {
     pub fn parse(value: impl Into<String>) -> Result<Self, String> {
@@ -271,6 +275,8 @@ pub struct ReviewResult {
     pub context: Option<ReviewContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<ReviewCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<crate::rounds::RoundReference>,
 }
 
 impl ReviewResult {

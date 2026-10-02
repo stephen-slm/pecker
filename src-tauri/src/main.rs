@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 use std::error::Error;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
@@ -15,6 +16,7 @@ use peeker::domain::{
     ReviewCoverage, ReviewResult, ReviewScope, ReviewStats,
 };
 use peeker::error::PeekerError;
+use peeker::rounds::{self, RoundHandle, RoundInfo};
 use peeker::vcs::git::GitBackend;
 use peeker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
 use peeker::vcs::{ReviewRequest, Snapshot, VcsBackend};
@@ -28,6 +30,8 @@ struct SnapshotOutput<T> {
     snapshot: Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_patch: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round: Option<RoundInfo>,
 }
 
 #[derive(Serialize)]
@@ -35,6 +39,7 @@ struct SessionResponse {
     snapshot: Snapshot,
     context: Option<ReviewContext>,
     persist_drafts: bool,
+    round: Option<RoundInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +136,7 @@ struct AppState {
     completed: AtomicBool,
     context: Option<ReviewContext>,
     persist_drafts: bool,
+    round: Option<Mutex<RoundHandle>>,
 }
 
 fn main() {
@@ -179,6 +185,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             write_stdout(&SnapshotOutput {
                 snapshot,
                 file_patch,
+                round: None,
             })?;
             return Ok(0);
         }
@@ -186,41 +193,89 @@ fn run() -> Result<i32, Box<dyn Error>> {
             write_json(&output, &peeker::review_result_schema())?;
             return Ok(0);
         }
+        Some(Command::RoundSchemas { kind, output }) => {
+            write_json(&output, &rounds::schema(kind))?;
+            return Ok(0);
+        }
         None => {}
     }
 
     let snapshot = resolve_snapshot(&cli)?;
+    let round_plan = rounds::plan_round(
+        &rounds::default_session_directory()?,
+        snapshot.clone(),
+        GitBackend.review_branch_identity(&snapshot)?,
+        cli.continue_review.as_deref(),
+        cli.resolutions.as_deref(),
+    )?;
+    round_plan.validate_history()?;
     if cli.dry_run || cli.no_open {
         write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
             snapshot,
             file_patch: None,
+            round: Some(round_plan.info()),
         })?;
         return Ok(0);
     }
 
+    let previous_context = round_plan
+        .journal
+        .rounds
+        .iter()
+        .rev()
+        .filter_map(|round| round.result.as_ref())
+        .find(|result| result.decision == Decision::Submit)
+        .and_then(|result| result.context.clone());
+    let context = cli
+        .context
+        .as_ref()
+        .map(|path| {
+            fs::read_to_string(path)
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("could not read task context {}: {error}", path.display()),
+                    )
+                })
+                .map(|request| ReviewContext {
+                    request,
+                    acceptance_criteria: Vec::new(),
+                })
+        })
+        .transpose()?
+        .or(previous_context);
+    let round = round_plan.begin()?;
+    let round_info = round.info();
+    if cli.output != Path::new("-") {
+        let output_parent = cli
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let output_path = output_parent.canonicalize()?.join(
+            cli.output
+                .file_name()
+                .ok_or_else(|| io::Error::other("output needs a filename"))?,
+        );
+        if output_path == round.path || output_path == round.path.with_extension("lock") {
+            return Err(io::Error::other(
+                "review output must not overwrite the session journal or its lock",
+            )
+            .into());
+        }
+    }
+    eprintln!(
+        "Review round {}; session journal: {}",
+        round_info.number, round_info.journal_path
+    );
     let state = AppState {
         snapshot,
-        review_id: Uuid::now_v7(),
+        review_id: round_info.review_id,
         output: cli.output,
         completed: AtomicBool::new(false),
-        context: cli
-            .context
-            .as_ref()
-            .map(|path| {
-                fs::read_to_string(path)
-                    .map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("could not read task context {}: {error}", path.display()),
-                        )
-                    })
-                    .map(|request| ReviewContext {
-                        request,
-                        acceptance_criteria: Vec::new(),
-                    })
-            })
-            .transpose()?,
+        context,
         persist_drafts: cli.persist_drafts,
+        round: Some(Mutex::new(round)),
     };
     tauri::Builder::default()
         .manage(state)
@@ -241,7 +296,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     .is_ok()
                 {
                     let result = build_result(&state, Decision::Cancel, None, vec![]);
-                    if let Err(error) = write_result(&state.output, &result) {
+                    if let Err(error) = persist_result(&state, &result) {
                         eprintln!("peeker: could not write cancellation result: {error}");
                         window.app_handle().exit(1);
                     } else {
@@ -275,6 +330,10 @@ fn get_session(state: State<'_, AppState>) -> SessionResponse {
         snapshot: state.snapshot.clone(),
         context: state.context.clone(),
         persist_drafts: state.persist_drafts,
+        round: state
+            .round
+            .as_ref()
+            .map(|round| round.lock().unwrap().info()),
     }
 }
 
@@ -824,7 +883,7 @@ fn complete(
         state.completed.store(false, Ordering::SeqCst);
         return Err(validation_message(issues));
     }
-    if let Err(error) = write_result(&state.output, &result) {
+    if let Err(error) = persist_result(state, &result) {
         state.completed.store(false, Ordering::SeqCst);
         return Err(error.to_string());
     }
@@ -859,8 +918,12 @@ fn build_result(
         },
         findings,
         warnings: state.snapshot.warnings.clone(),
-        context: None,
+        context: state.context.clone(),
         coverage: None,
+        round: state
+            .round
+            .as_ref()
+            .map(|round| round.lock().unwrap().reference()),
     }
 }
 
@@ -868,28 +931,21 @@ fn write_result(output: &Path, result: &ReviewResult) -> Result<(), Box<dyn Erro
     write_json(output, result)
 }
 
+fn persist_result(state: &AppState, result: &ReviewResult) -> Result<(), Box<dyn Error>> {
+    if let Some(round) = &state.round {
+        round
+            .lock()
+            .map_err(|_| io::Error::other("session journal lock failed"))?
+            .finish(result)?;
+    }
+    write_result(&state.output, result)
+}
+
 fn write_json(output: &Path, value: &impl Serialize) -> Result<(), Box<dyn Error>> {
     if output == Path::new("-") {
         write_stdout(value)
     } else {
-        let parent = output.parent().unwrap_or_else(|| Path::new("."));
-        let name = output
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("review-result.json");
-        let temporary = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
-        serde_json::to_writer_pretty(&mut file, value)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        if let Err(error) = fs::rename(&temporary, output) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
+        rounds::write_atomic(output, value)?;
         Ok(())
     }
 }
@@ -924,6 +980,67 @@ fn write_stdout(value: &impl Serialize) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use std::process::Command as ProcessCommand;
+
+    #[test]
+    fn journals_results_before_transport_output_and_retries_without_rewriting_history() {
+        let storage = tempfile::tempdir().unwrap();
+        let repository = tempfile::tempdir().unwrap();
+        let original: ReviewResult =
+            serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
+                .unwrap();
+        let snapshot = Snapshot {
+            repository: peeker::domain::RepositorySnapshot {
+                worktree: repository
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                ..original.repository
+            },
+            vcs: original.vcs,
+            range: original.range,
+            commits: vec![],
+            warnings: vec![],
+        };
+        let round = rounds::plan_round(
+            storage.path(),
+            snapshot.clone(),
+            "gitbutler:feature/retry-policy".into(),
+            None,
+            None,
+        )
+        .unwrap()
+        .begin()
+        .unwrap();
+        let journal_path = round.path.clone();
+        let mut state = AppState {
+            snapshot,
+            review_id: round.info().review_id,
+            output: repository.path().join("missing/result.json"),
+            completed: AtomicBool::new(false),
+            context: Some(ReviewContext {
+                request: "Preserve cancellation".into(),
+                acceptance_criteria: vec![],
+            }),
+            persist_drafts: false,
+            round: Some(Mutex::new(round)),
+        };
+        let result = build_result(&state, Decision::Submit, None, vec![]);
+        assert!(persist_result(&state, &result).is_err());
+        let saved: rounds::SessionJournal =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(saved.rounds[0].result.as_ref(), Some(&result));
+        assert!(saved.rounds[0].result.as_ref().unwrap().context.is_some());
+        state.output = repository.path().join("result.json");
+        persist_result(&state, &result).unwrap();
+        let retried: rounds::SessionJournal =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        assert_eq!(saved, retried);
+        let exported: ReviewResult =
+            serde_json::from_slice(&fs::read(&state.output).unwrap()).unwrap();
+        assert_eq!(exported, result);
+    }
 
     #[test]
     fn expands_context_independently_above_and_below_a_hunk() {
@@ -1044,6 +1161,7 @@ mod tests {
             completed: AtomicBool::new(false),
             context: None,
             persist_drafts: false,
+            round: None,
         };
 
         let anchor = build_anchor(

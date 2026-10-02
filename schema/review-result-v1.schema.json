@@ -54,6 +54,16 @@
       "type": "string",
       "format": "uuid"
     },
+    "round": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RoundReference"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "schema_version": {
       "type": "integer",
       "format": "uint32",
@@ -609,6 +619,28 @@
         },
         "tip_oid": {
           "type": "string"
+        }
+      }
+    },
+    "RoundReference": {
+      "type": "object",
+      "required": [
+        "journal_path",
+        "number",
+        "session_id"
+      ],
+      "properties": {
+        "journal_path": {
+          "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1.0
+        },
+        "session_id": {
+          "type": "string",
+          "format": "uuid"
         }
       }
     },

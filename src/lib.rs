@@ -2,6 +2,7 @@ pub mod cli;
 pub mod diff;
 pub mod domain;
 pub mod error;
+pub mod rounds;
 pub mod skills;
 pub mod vcs;
 

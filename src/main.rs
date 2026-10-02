@@ -16,6 +16,8 @@ struct SnapshotOutput<T> {
     snapshot: Snapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_patch: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round: Option<peeker::rounds::RoundInfo>,
 }
 
 fn main() {
@@ -58,6 +60,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             write_stdout(&SnapshotOutput {
                 snapshot,
                 file_patch,
+                round: None,
             })?;
         }
         Some(Command::Schema { output }) => {
@@ -68,6 +71,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 io::stdout().write_all(b"\n")?;
             } else {
                 fs::write(output, json)?;
+            }
+        }
+        Some(Command::RoundSchemas { kind, output }) => {
+            let value = peeker::rounds::schema(kind);
+            if output == Path::new("-") {
+                write_stdout(&value)?;
+            } else {
+                peeker::rounds::write_atomic(&output, &value)?;
             }
         }
         None => {
@@ -85,9 +96,18 @@ fn run() -> Result<(), Box<dyn Error>> {
             };
 
             if cli.dry_run || cli.no_open {
+                let round = peeker::rounds::plan_round(
+                    &peeker::rounds::default_session_directory()?,
+                    snapshot.clone(),
+                    GitBackend.review_branch_identity(&snapshot)?,
+                    cli.continue_review.as_deref(),
+                    cli.resolutions.as_deref(),
+                )?;
+                round.validate_history()?;
                 write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
                     snapshot,
                     file_patch: None,
+                    round: Some(round.info()),
                 })?;
             } else {
                 let _future_launch_options = cli.output;

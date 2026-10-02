@@ -38,6 +38,8 @@ import { loadPreferences, savePreferences } from "@/preferences"
 
 import { INTENTS, CATEGORIES, emptyContext, emptyCoverage, emptyFindingDraft, hasDraftText, draftFindingError, findingDetails, coverageKey, type Intent, type Category, type Anchor, type Finding, type FindingDraft, type ReviewContext, type ReviewCoverage, type CoverageFile } from "@/review"
 import { loadReviewDraft, saveReviewDraft, removeReviewDraft, reviewDraftKey } from "@/review-storage"
+import { ReviewRound } from "@/components/review-round"
+import { type RoundInfo } from "@/rounds"
 import { FindingEvidenceFields, FindingDetails, ContextFields, CoverageFields, normalizedContext, normalizedCoverage } from "@/components/review-workflow"
 
 const THEME_COLORS = { dark: "#2e3440", light: "#eceff4" } as const
@@ -76,7 +78,7 @@ type FileContextResponse = { lines: DiffLine[]; total_available: number }
 type LoadState<T> = { status: "idle" | "loading" } | { status: "ready"; data: T } | { status: "error"; message: string }
 type SessionState = { status: "loading" } | { status: "ready"; snapshot: Snapshot } | { status: "error"; message: string }
 type TerminalState = "submitted" | "cancelled" | null
-type PanelTab = "findings" | "general" | "payload" | "context" | "coverage"
+type PanelTab = "round" | "findings" | "general" | "payload" | "context" | "coverage"
 
 let findingSequence = 0
 const emptyDraft = emptyFindingDraft
@@ -118,6 +120,7 @@ function App() {
   const [diffView, setDiffView] = useState<DiffView>(() => loadPreferences().diffView)
   const [wrapLines, setWrapLines] = useState(() => loadPreferences().wrapLines)
   const [sidebarWidth, setSidebarWidth] = useState(() => loadPreferences().sidebarWidth)
+  const [round, setRound] = useState<RoundInfo | null>(null)
   const [context, setContext] = useState<ReviewContext>(emptyContext)
   const [coverage, setCoverage] = useState<ReviewCoverage>(emptyCoverage)
   const [persistDrafts, setPersistDrafts] = useState(() => loadPreferences().persistDrafts)
@@ -137,14 +140,16 @@ function App() {
   useEffect(() => {
     let active = true
     setSession({ status: "loading" })
-    invoke<{ snapshot: Snapshot; context: ReviewContext | null; persist_drafts: boolean }>("get_session").then(({ snapshot, context: initialContext, persist_drafts }) => {
+    invoke<{ snapshot: Snapshot; context: ReviewContext | null; persist_drafts: boolean; round: RoundInfo | null }>("get_session").then(({ snapshot, context: initialContext, persist_drafts, round: roundInfo }) => {
       if (!active) return
+      setRound(roundInfo)
       const enabled = persist_drafts || loadPreferences().persistDrafts
       const recovered = enabled ? loadReviewDraft(snapshot) : null
       const draft = recovered?.draft
       setContext(initialContext ? { ...draft?.context, ...initialContext } : draft?.context ?? emptyContext())
       setInlineDraft(draft?.composers?.inline ?? emptyDraft()); setGeneralDraft(draft?.composers?.general ?? emptyDraft())
-      setCoverage(draft?.coverage ?? emptyCoverage()); setFindings(draft?.findings ?? []); setSummary(draft?.summary ?? "")
+      const submittedIds = new Set(roundInfo?.findings.map(({ finding }) => finding.id))
+      setCoverage(draft?.coverage ?? emptyCoverage()); setFindings(draft?.findings.filter((finding) => !submittedIds.has(finding.key)) ?? []); setSummary(draft?.summary ?? "")
       setPreviousTip(recovered?.previousTip ?? null)
       setDraftStatus(recovered?.error ?? (draft ? "Recovered the saved review for this snapshot." : ""))
       setPersistDrafts(enabled && !recovered?.error); setDraftReady(reviewDraftKey(snapshot)); setSession({ status: "ready", snapshot })
@@ -312,7 +317,7 @@ function App() {
       <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
         <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
         <DiffPane findingDraft={inlineDraft} onDraftChange={setInlineDraft} scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} wrapLines={wrapLines} onWrapLinesChange={changeWrapLines} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={(path) => { setSelectedPath(path); markFileViewed(path) }} findings={findings} onSave={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} diffGeneration={diffAttempt} onRetry={() => setDiffAttempt((n) => n + 1)} />
-        <ReviewPane findingDraft={generalDraft} onDraftChange={setGeneralDraft} draftsPending={hasDraftText(inlineDraft) || hasDraftText(generalDraft)} context={context} onContextChange={setContext} coverage={coverage} onCoverageChange={setCoverage} filesInScope={filesInScope} persistDrafts={persistDrafts} onDraftPersistenceChange={changeDraftPersistence} draftStatus={previousTip ? `A draft for revision ${shortOid(previousTip)} is retained. Its findings and checks were not loaded because the code changed. Reopen that revision to recover it. ${draftStatus}` : draftStatus} snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
+        <ReviewPane round={round} findingDraft={generalDraft} onDraftChange={setGeneralDraft} draftsPending={hasDraftText(inlineDraft) || hasDraftText(generalDraft)} context={context} onContextChange={setContext} coverage={coverage} onCoverageChange={setCoverage} filesInScope={filesInScope} persistDrafts={persistDrafts} onDraftPersistenceChange={changeDraftPersistence} draftStatus={previousTip ? `A draft for revision ${shortOid(previousTip)} is retained. Its findings and checks were not loaded because the code changed. Reopen that revision to recover it. ${draftStatus}` : draftStatus} snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
       </main>}
     <footer className="statusbar">
       {actionError && <span className="status-error" role="alert">{actionError}</span>}
@@ -772,20 +777,22 @@ function FieldSelect({ label, value, values, onValue }: { label: string; value: 
   return <div className="field"><Label>{label}</Label><Select value={value} onValueChange={onValue}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent>{values.map((item) => <SelectItem key={item} value={item}>{titleCase(item)}</SelectItem>)}</SelectContent></Select></div>
 }
 
-function ReviewPane({ findingDraft, onDraftChange, draftsPending, context, onContextChange, coverage, onCoverageChange, filesInScope, persistDrafts, onDraftPersistenceChange, draftStatus, snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove }: { findingDraft: FindingDraft; onDraftChange: (draft: FindingDraft) => void; draftsPending: boolean; context: ReviewContext; onContextChange: (context: ReviewContext) => void; coverage: ReviewCoverage; onCoverageChange: (coverage: ReviewCoverage) => void; filesInScope: number; persistDrafts: boolean; onDraftPersistenceChange: () => void; draftStatus: string; snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void }) {
-  const [tab, setTab] = useState<PanelTab>("context")
+function ReviewPane({ round, findingDraft, onDraftChange, draftsPending, context, onContextChange, coverage, onCoverageChange, filesInScope, persistDrafts, onDraftPersistenceChange, draftStatus, snapshot, scopeOid, findings, summary, onSummaryChange, onAdd, onRemove }: { round: RoundInfo | null; findingDraft: FindingDraft; onDraftChange: (draft: FindingDraft) => void; draftsPending: boolean; context: ReviewContext; onContextChange: (context: ReviewContext) => void; coverage: ReviewCoverage; onCoverageChange: (coverage: ReviewCoverage) => void; filesInScope: number; persistDrafts: boolean; onDraftPersistenceChange: () => void; draftStatus: string; snapshot: Snapshot | null; scopeOid: string | null; findings: Finding[]; summary: string; onSummaryChange: (value: string) => void; onAdd: (finding: Finding) => void; onRemove: (key: string) => void }) {
+  const [tab, setTab] = useState<PanelTab>(round && round.number > 1 ? "round" : "context")
+  useEffect(() => { if (round && round.number > 1) setTab("round") }, [round?.review_id])
   const [generalOpen, setGeneralOpen] = useState(false)
   const [generalError, setGeneralError] = useState("")
   const draft = findingDraft
   const setDraft = onDraftChange
   const payload = useMemo(() => ({ context: normalizedContext(context), coverage: normalizedCoverage(coverage), summary: summary.trim() || null, snapshot: snapshot ? { worktree: snapshot.repository.worktree, range: snapshot.range, commit_oid: scopeOid } : null, findings: findings.map(({ key: _key, ...finding }) => finding) }), [context, coverage, summary, snapshot, scopeOid, findings])
   const ready = !draftsPending && findings.every((item) => item.observation.trim() && item.requested_change.trim())
-  const tabs: PanelTab[] = ["context", "findings", "coverage", "general", "payload"]
+  const tabs: PanelTab[] = ["context", "findings", "coverage", "general", "round", "payload"]
   function saveGeneral() { const feedback = draft.feedback.trim(); const error = draftFindingError(draft); if (error) { setGeneralError(error); return }; setGeneralError(""); onAdd({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, ...findingDetails(draft), anchor: null }); setDraft(emptyDraft()); setGeneralOpen(false) }
   return <aside className="review-panel" aria-label="Review findings">
     <div className="panel-tabs" role="tablist" aria-label="Review panel">{tabs.map((name) => <Button key={name} type="button" role="tab" variant="ghost" className="panel-tab" aria-selected={tab === name} onClick={() => setTab(name)}>{titleCase(name)}{name === "findings" && <Badge>{findings.length}</Badge>}</Button>)}</div>
     <div className="review-scroll">
       {tab === "context" && <ContextFields context={context} onChange={onContextChange} persist={persistDrafts} onPersist={onDraftPersistenceChange} draftStatus={draftStatus} />}
+      {tab === "round" && <ReviewRound round={round} />}
       {tab === "coverage" && <CoverageFields coverage={coverage} onChange={onCoverageChange} filesInScope={filesInScope} />}
       {tab === "findings" && <><div className="quality-hint"><Check className="icon-sm" /><span>Record a failure scenario and supporting evidence to make findings verifiable.</span></div><section className="review-section"><div className="section-label"><span>Saved Findings</span><span>{findings.length}</span></div>{findings.map((finding) => <article className="finding-card" key={finding.key}><div className="finding-head"><span className={`dot ${finding.intent === "must_fix" ? "dot-red" : "dot-yellow"}`} /><Badge variant="outline">{titleCase(finding.intent)}</Badge><span className="finding-location truncate">{finding.anchor ? anchorLabel(finding.anchor) : "General"}</span><Button type="button" variant="ghost" size="icon" className="finding-remove" onClick={() => onRemove(finding.key)} aria-label={`Remove ${finding.title}`}><Trash2 className="icon-sm" /></Button></div><div className="finding-title">{finding.title}</div><div className="finding-copy">{finding.requested_change}</div><FindingDetails finding={finding} /></article>)}{findings.length === 0 && <p className="empty-copy">No saved findings yet.</p>}</section><section className="review-section"><div className="section-label"><span>Add Feedback in the Diff</span></div><div className="comment-in-place-hint"><MessageSquare className="icon" /><div><strong>Click any code line</strong><span>Drag across physical rows or Shift-click to select a range. The editor opens directly below it.</span></div></div></section></>}
       {tab === "general" && <section className="review-section"><div className="section-label"><span>General Feedback</span></div>{!generalOpen ? <Button type="button" variant="outline" onClick={() => setGeneralOpen(true)}>Add General Finding</Button> : <div className="general-editor"><FieldSelect label="Intent" value={draft.intent} values={INTENTS} onValue={(value) => setDraft({ ...draft, intent: value as Intent })} /><FieldSelect label="Category" value={draft.category} values={CATEGORIES} onValue={(value) => setDraft({ ...draft, category: value as Category })} /><div className="field"><Label htmlFor="general-feedback">Feedback</Label><Textarea id="general-feedback" value={draft.feedback} onChange={(event) => setDraft({ ...draft, feedback: event.target.value })} placeholder="Describe a review-wide concern or request…" /></div><FindingEvidenceFields draft={draft} onDraft={setDraft} prefix="general" />{generalError && <p className="form-error" role="alert">{generalError}</p>}<div className="composer-actions"><Button type="button" variant="ghost" size="sm" onClick={() => { setDraft(emptyDraft()); setGeneralOpen(false) }}>Cancel</Button><Button type="button" size="sm" disabled={!draft.feedback.trim()} onClick={saveGeneral}>Save Finding</Button></div></div>}</section>}
