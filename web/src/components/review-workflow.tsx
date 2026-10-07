@@ -11,7 +11,6 @@ const label = (value: string) => value.replaceAll("_", " ")
 export function FindingEvidenceFields({ draft, onDraft, prefix }: { draft: FindingDraft; onDraft: (draft: FindingDraft) => void; prefix: string }) {
   const [expanded, setExpanded] = useState(false)
   return <>
-    <div className="field"><Label htmlFor={`${prefix}-request`}>Requested Outcome</Label><Textarea id={`${prefix}-request`} value={draft.requested_change} onChange={(event) => onDraft({ ...draft, requested_change: event.target.value })} placeholder="What should the agent change or answer? Defaults to your feedback…" /></div>
     <Button type="button" size="sm" variant="ghost" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>Evidence & Acceptance Criteria</Button>
     {expanded && <div className="evidence-fields">
       <div className="field"><Label htmlFor={`${prefix}-scenario`}>Failure Scenario</Label><Textarea id={`${prefix}-scenario`} value={draft.failure_scenario} onChange={(event) => onDraft({ ...draft, failure_scenario: event.target.value })} placeholder="Describe the input or sequence that causes the problem…" /></div>
