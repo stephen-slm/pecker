@@ -120,6 +120,7 @@ function App() {
   const [diffAttempt, setDiffAttempt] = useState(0)
   const [diffView, setDiffView] = useState<DiffView>(() => loadPreferences().diffView)
   const [wrapLines, setWrapLines] = useState(() => loadPreferences().wrapLines)
+  const [fileExpansion, setFileExpansion] = useState<Record<string, boolean>>({})
   const [sidebarWidth, setSidebarWidth] = useState(() => loadPreferences().sidebarWidth)
   const [round, setRound] = useState<RoundInfo | null>(null)
   const [context, setContext] = useState<ReviewContext>(emptyContext)
@@ -230,10 +231,20 @@ function App() {
     return coverage.reviewed_files.some((entry) => coverageKey(entry) === key)
   }
 
+  function isFileExpanded(file: ChangedFile) {
+    return fileExpansion[coverageKey(coverageFile(file))] ?? !isFileSeen(file)
+  }
+
+  function changeFileExpanded(file: ChangedFile, expanded: boolean) {
+    const key = coverageKey(coverageFile(file))
+    setFileExpansion((current) => ({ ...current, [key]: expanded }))
+  }
+
   function changeFileSeen(file: ChangedFile, reviewed: boolean) {
     if (session.status !== "ready") return
     const error = saveReviewedFile(session.snapshot, file, scopeOid, reviewed)
     if (error) setActionError(error)
+    changeFileExpanded(file, !reviewed)
     const entry = coverageFile(file); const key = coverageKey(entry)
     setCoverage((current) => ({ ...current, viewed_files: reviewed && !current.viewed_files.some((item) => coverageKey(item) === key) ? [...current.viewed_files, entry] : current.viewed_files, reviewed_files: reviewed ? [...current.reviewed_files.filter((item) => coverageKey(item) !== key), entry] : current.reviewed_files.filter((item) => coverageKey(item) !== key) }))
     if (reviewed && lineSelection?.path === file.path) setLineSelection(null)
@@ -282,6 +293,8 @@ function App() {
   }
 
   function jumpToFile(path: string) {
+    const file = files.status === "ready" ? files.data.find((item) => item.path === path) : null
+    if (file) changeFileExpanded(file, true)
     setSelectedPath(path)
     const section = [...document.querySelectorAll<HTMLElement>("[data-file-path]")].find((item) => item.dataset.filePath === path)
     section?.scrollIntoView({ block: "start" })
@@ -319,7 +332,7 @@ function App() {
     {session.status === "error" ? <main className="session-error"><InlineError message={session.message} onRetry={() => setSessionAttempt((n) => n + 1)} /></main> :
       <main className="workspace" aria-label="Code review workspace" style={{ "--sidebar-width": `${sidebarWidth}px` } as React.CSSProperties}>
         <ScopePane snapshot={snapshot} scopeOid={scopeOid} onScopeChange={setScopeOid} files={files} selectedPath={selectedPath} onFileChange={jumpToFile} onRetryFiles={() => setFilesAttempt((n) => n + 1)} findings={findings} isFileSeen={isFileSeen} width={sidebarWidth} onWidthChange={resizeSidebar} onWidthCommit={saveSidebarWidth} />
-        <DiffPane findingDraft={inlineDraft} onDraftChange={setInlineDraft} scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} wrapLines={wrapLines} onWrapLinesChange={changeWrapLines} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={(path) => { setSelectedPath(path); markFileViewed(path) }} findings={findings} onSave={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} diffGeneration={diffAttempt} onRetry={() => setDiffAttempt((n) => n + 1)} />
+        <DiffPane findingDraft={inlineDraft} onDraftChange={setInlineDraft} scopeLabel={selectedCommit?.subject ?? "All-commit diff"} scopeOid={scopeOid} files={files} diffs={diffs} view={diffView} onViewChange={changeDiffView} wrapLines={wrapLines} onWrapLinesChange={changeWrapLines} isFileSeen={isFileSeen} onFileSeenChange={changeFileSeen} isFileExpanded={isFileExpanded} onFileExpandedChange={changeFileExpanded} selection={lineSelection} onSelectionChange={setLineSelection} onFileVisible={(path) => { setSelectedPath(path); markFileViewed(path) }} findings={findings} onSave={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} diffGeneration={diffAttempt} onRetry={() => setDiffAttempt((n) => n + 1)} />
         <ReviewPane round={round} findingDraft={generalDraft} onDraftChange={setGeneralDraft} draftsPending={hasDraftText(inlineDraft) || hasDraftText(generalDraft)} context={context} onContextChange={setContext} coverage={coverage} onCoverageChange={setCoverage} filesInScope={filesInScope} persistDrafts={persistDrafts} onDraftPersistenceChange={changeDraftPersistence} draftStatus={previousTip ? `A draft for revision ${shortOid(previousTip)} is retained. Its findings and checks were not loaded because the code changed. Reopen that revision to recover it. ${draftStatus}` : draftStatus} snapshot={snapshot} scopeOid={scopeOid} findings={findings} summary={summary} onSummaryChange={setSummary} onAdd={(finding) => setFindings((items) => [...items, finding])} onRemove={(key) => setFindings((items) => items.filter((item) => item.key !== key))} />
       </main>}
     <footer className="statusbar">
@@ -451,7 +464,7 @@ function FileTreeEntries({ directory, collapsed, selectedPath, isFileSeen, onTog
     </div>
   })}{files.map((file) => {
     const seen = isFileSeen(file)
-    return <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""} ${seen ? "seen" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={`${file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}${seen ? " — Reviewed; use Reopen File to review again" : ""}`}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span>{seen && <Check className="icon-sm seen-check" aria-label="Reviewed" />}</Button>
+    return <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""} ${seen ? "seen" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={`${file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}${seen ? " — Reviewed; click to inspect" : ""}`}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span>{seen && <Check className="icon-sm seen-check" aria-label="Reviewed" />}</Button>
   })}</>
 }
 
@@ -526,8 +539,8 @@ const mayHaveContextAfter = (hunk: DiffHunk) => {
   return contextLines >= 3
 }
 
-function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, diffs, view, onViewChange, wrapLines, onWrapLinesChange, isFileSeen, onFileSeenChange, selection, onSelectionChange, onFileVisible, findings, onSave, onRemove, diffGeneration, onRetry }: {
-  findingDraft: FindingDraft; onDraftChange: (draft: FindingDraft) => void; scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; wrapLines: boolean; onWrapLinesChange: () => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; findings: Finding[]; onSave: (finding: Finding) => void; onRemove: (key: string) => void; diffGeneration: number; onRetry: () => void
+function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, diffs, view, onViewChange, wrapLines, onWrapLinesChange, isFileSeen, onFileSeenChange, isFileExpanded, onFileExpandedChange, selection, onSelectionChange, onFileVisible, findings, onSave, onRemove, diffGeneration, onRetry }: {
+  findingDraft: FindingDraft; onDraftChange: (draft: FindingDraft) => void; scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; wrapLines: boolean; onWrapLinesChange: () => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; isFileExpanded: (file: ChangedFile) => boolean; onFileExpandedChange: (file: ChangedFile, expanded: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; findings: Finding[]; onSave: (finding: Finding) => void; onRemove: (key: string) => void; diffGeneration: number; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
   const draft = findingDraft
@@ -547,6 +560,7 @@ function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, di
     const feedback = draft.feedback.trim()
     const error = draftFindingError(draft)
     if (!selectedAnchor || error) { setDraftError(error || "Select lines for this finding."); return }
+    if (selectedDiff) onFileSeenChange(selectedDiff.file, false)
     onSave({ key: uniqueKey(), intent: draft.intent, category: draft.category, title: deriveTitle(feedback), observation: feedback, ...findingDetails(draft), anchor: selectedAnchor }); closeComposer()
   }
   function beginSelection(path: string, commitOid: string | null, hunkIndex: number, lineIndex: number, shiftKey: boolean, preferredSide?: "old" | "new") {
@@ -714,11 +728,13 @@ function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, di
           const commitOid = group.commit?.oid ?? null
           const sectionId = fileSectionId(data.file.path, commitOid)
           const seen = isFileSeen(data.file)
+          const expanded = isFileExpanded(data.file)
           return <section id={sectionId} data-file-path={data.file.path} className={`diff-file-section ${seen ? "seen" : ""}`} key={`${commitOid ?? "range"}:${data.file.path}`} aria-labelledby={`${sectionId}-heading`}>
-            <div className="diff-file-heading"><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" />{seen ? <Badge variant="outline" className="seen-badge"><Check className="icon-sm" />Reviewed</Badge> : <Badge variant="outline">{titleCase(data.file.status)}</Badge>}<Button type="button" variant="ghost" size="sm" onClick={() => onFileSeenChange(data.file, !seen)}>{seen ? "Reopen File" : "Mark Reviewed"}</Button></div>
-            {!seen && data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
-            {!seen && !data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
-            {!seen && !data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
+            <div className="diff-file-heading"><FileCode2 className="icon-sm" /><div className="breadcrumb"><span className="path-dim">{data.file.path.includes("/") ? `${data.file.path.slice(0, data.file.path.lastIndexOf("/"))}/` : ""}</span><strong id={`${sectionId}-heading`}>{data.file.path.split("/").at(-1)}</strong></div><span className="toolbar-spacer" />{seen ? <Badge variant="outline" className="seen-badge"><Check className="icon-sm" />Reviewed</Badge> : <Badge variant="outline">{titleCase(data.file.status)}</Badge>}<Button type="button" variant="ghost" size="sm" onClick={() => onFileExpandedChange(data.file, !expanded)} aria-expanded={expanded} aria-controls={`${sectionId}-diff`}>{expanded ? <ChevronsUp className="icon-sm" /> : <ChevronsDown className="icon-sm" />}{expanded ? "Hide Diff" : "Show Diff"}</Button><Button type="button" variant="ghost" size="sm" onClick={() => onFileSeenChange(data.file, !seen)}>{seen ? "Mark Unreviewed" : "Mark Reviewed"}</Button></div>
+            <div id={`${sectionId}-diff`} hidden={!expanded}>
+            {expanded && data.patch.binary && <EmptyState title="Binary File" detail="A text diff is not available for this file." />}
+            {expanded && !data.patch.binary && data.patch.hunks.length === 0 && <EmptyState title="No Text Changes" detail="This scope has no displayable line changes." />}
+            {expanded && !data.patch.binary && <div className={`file-diff ${view === "split" ? "split-diff" : ""}`} role="table" aria-label={`${view === "split" ? "Side-by-side" : "Merged"} diff for ${data.file.path}`}>
               {view === "split" && <div className="split-column-headings" role="row"><span role="columnheader">Before</span><span role="columnheader">After</span></div>}
               {renderContextGap(group, data, 0)}
               {data.patch.hunks.map((hunk, hunkIndex) => <Fragment key={`${hunk.header}-${hunkIndex}`}>
@@ -730,6 +746,7 @@ function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, di
                 {renderContextGap(group, data, hunkIndex + 1)}
               </Fragment>)}
             </div>}
+            </div>
           </section>
         })}
       </section>)}

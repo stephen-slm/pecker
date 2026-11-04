@@ -76,7 +76,7 @@ The Context panel also accepts task text and acceptance criteria directly. Findi
 
 Draft recovery is opt-in and saves findings, unsaved editor text, summary, task context, and coverage on this device. Reopening the same repository, branch, and exact revisions restores the draft. Older-revision drafts are retained and flagged instead of applying their findings or test results to new code. Cancelling retains a saved draft; successful submission removes that snapshot's draft. Recovered unsaved inline text needs its intended lines selected again before saving.
 
-“Mark Reviewed” is saved automatically on this device, independently of draft recovery and submission. Marks are scoped to the repository, branch, and commit view. They survive new sessions and unrelated commits, and reset when the file's content, change status, or rename path changes. Use “Reopen File” to clear a mark explicitly.
+“Mark Reviewed” is saved automatically on this device, independently of draft recovery and submission. Marks are scoped to the repository, branch, and commit view. They survive new sessions and unrelated commits, and reset when the file's content, change status, or rename path changes. Expand or collapse a file, or select it in the sidebar, to inspect it without changing its review mark. Use “Mark Unreviewed” to clear a mark explicitly; saving a new inline comment also clears the mark for that file and commit view.
 
 Optional result metadata preserves compatibility with legacy v1 payloads. The fix-and-recheck round protocol is documented in [DESIGN.md](DESIGN.md#17-fix-and-recheck-workflow-design).
 
