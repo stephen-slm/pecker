@@ -38,6 +38,7 @@ import { loadPreferences, savePreferences } from "@/preferences"
 
 import { INTENTS, emptyContext, emptyCoverage, emptyFindingDraft, hasDraftText, draftFindingError, findingDetails, coverageKey, type Intent, type Anchor, type Finding, type FindingDraft, type ReviewContext, type ReviewCoverage, type CoverageFile } from "@/review"
 import { loadReviewDraft, saveReviewDraft, removeReviewDraft, reviewDraftKey } from "@/review-storage"
+import { restoreReviewedCoverage, saveReviewedFile } from "@/reviewed-files"
 import { ReviewRound } from "@/components/review-round"
 import { type RoundInfo } from "@/rounds"
 import { FindingEvidenceFields, FindingDetails, ContextFields, CoverageFields, normalizedContext, normalizedCoverage } from "@/components/review-workflow"
@@ -165,6 +166,7 @@ function App() {
     setFiles({ status: "loading" }); setSelectedPath(null); setDiffs({ status: "idle" }); setLineSelection(null)
     invoke<{ files: ChangedFile[] }>("list_changed_files", { request: { commit_oid: scopeOid } }).then(({ files: next }) => {
       if (!active) return
+      setCoverage((current) => restoreReviewedCoverage(session.snapshot, next, scopeOid, current))
       setFiles({ status: "ready", data: next }); setSelectedPath(next[0]?.path ?? null)
     }).catch((error) => { if (active) setFiles({ status: "error", message: errorMessage(error, "Unable to load changed files.") }) })
     return () => { active = false }
@@ -229,6 +231,9 @@ function App() {
   }
 
   function changeFileSeen(file: ChangedFile, reviewed: boolean) {
+    if (session.status !== "ready") return
+    const error = saveReviewedFile(session.snapshot, file, scopeOid, reviewed)
+    if (error) setActionError(error)
     const entry = coverageFile(file); const key = coverageKey(entry)
     setCoverage((current) => ({ ...current, viewed_files: reviewed && !current.viewed_files.some((item) => coverageKey(item) === key) ? [...current.viewed_files, entry] : current.viewed_files, reviewed_files: reviewed ? [...current.reviewed_files.filter((item) => coverageKey(item) !== key), entry] : current.reviewed_files.filter((item) => coverageKey(item) !== key) }))
     if (reviewed && lineSelection?.path === file.path) setLineSelection(null)
@@ -277,8 +282,6 @@ function App() {
   }
 
   function jumpToFile(path: string) {
-    const file = files.status === "ready" ? files.data.find((item) => item.path === path) : null
-    if (file && isFileSeen(file)) changeFileSeen(file, false)
     setSelectedPath(path)
     const section = [...document.querySelectorAll<HTMLElement>("[data-file-path]")].find((item) => item.dataset.filePath === path)
     section?.scrollIntoView({ block: "start" })
@@ -448,7 +451,7 @@ function FileTreeEntries({ directory, collapsed, selectedPath, isFileSeen, onTog
     </div>
   })}{files.map((file) => {
     const seen = isFileSeen(file)
-    return <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""} ${seen ? "seen" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={`${file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}${seen ? " — Seen; click to show" : ""}`}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span>{seen && <Check className="icon-sm seen-check" aria-label="Seen" />}</Button>
+    return <Button key={file.path} type="button" variant="ghost" className={`file-row ${selectedPath === file.path ? "active" : ""} ${seen ? "seen" : ""}`} role="treeitem" onClick={() => onFileChange(file.path)} aria-selected={selectedPath === file.path} title={`${file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}${seen ? " — Reviewed; use Reopen File to review again" : ""}`}><span className={`file-status ${file.status}`}>{STATUS_CODES[file.status]}</span><span className="mono truncate">{file.path.split("/").at(-1)}</span>{seen && <Check className="icon-sm seen-check" aria-label="Reviewed" />}</Button>
   })}</>
 }
 
