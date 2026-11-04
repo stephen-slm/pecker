@@ -43,7 +43,7 @@ import { ReviewRound } from "@/components/review-round"
 import { type RoundInfo } from "@/rounds"
 import { FindingEvidenceFields, FindingDetails, ContextFields, CoverageFields, normalizedContext, normalizedCoverage } from "@/components/review-workflow"
 
-const THEME_COLORS = { dark: "#2e3440", light: "#eceff4" } as const
+const THEME_COLORS = { dark: "#2d2a2e", light: "#eceff4" } as const
 const SIDEBAR_WIDTH = { min: 220, default: 280, max: 600 } as const
 const CONTEXT_EXPANSION_STEP = 20
 const clampSidebarWidth = (width: number) => Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, Math.round(width)))
@@ -347,7 +347,7 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
     <div className="topbar-actions">
       {snapshot?.vcs.backend === "gitbutler" && <Badge className="badge-gitbutler"><span className="gb-mark">GB</span>{snapshot.vcs.stack_name} · {snapshot.commits.length} commits</Badge>}
       {snapshot && <Badge className="badge-green"><span className="dot" />Snapshot stable</Badge>}
-      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to ${theme === "dark" ? "Nord Light" : "Nord Dark"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Nord" : "Light"}</Button>
+      <Button type="button" variant="ghost" size="sm" onClick={onTheme} aria-label={`Switch to ${theme === "dark" ? "Nord Light" : "Zedokai Dark"} theme`}>{theme === "dark" ? <Moon className="icon" /> : <Sun className="icon" />}{theme === "dark" ? "Zedokai" : "Light"}</Button>
     </div>
   </header>
 }
