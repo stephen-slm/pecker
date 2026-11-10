@@ -36,6 +36,7 @@ const CODE_FONT_FAMILY: &str = "JetBrains Mono";
 const UI_FONT_FAMILY: &str = "Inter";
 const WORKSPACE_RADIUS: f32 = 10.;
 const WORKSPACE_GAP: f32 = 12.;
+const FILE_HEADER_HEIGHT: f32 = 36.;
 static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
     let mut font = font(CODE_FONT_FAMILY);
     font.features = FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]));
@@ -364,6 +365,7 @@ struct Review {
     pending_thread: Option<Uuid>,
     focused_thread: Option<Uuid>,
     rows: Vec<DiffRow>,
+    file_headers: Vec<(usize, usize)>,
     list: ListState,
     horizontal_scroll: ScrollHandle,
     content_width: f32,
@@ -604,6 +606,7 @@ impl Review {
             pending_thread: None,
             focused_thread: None,
             rows: vec![],
+            file_headers: vec![],
             list: ListState::new(0, ListAlignment::Top, px(120.)),
             horizontal_scroll: ScrollHandle::new(),
             content_width: 0.,
@@ -669,7 +672,7 @@ impl Review {
                 InputEvent::Change => {
                     this.search(cx);
                     if let Some(found) = this.matches.first() {
-                        this.list.scroll_to_reveal_item(found.row);
+                        this.reveal_row(found.row);
                     }
                 }
                 InputEvent::PressEnter { secondary } => this.move_match(*secondary, cx),
@@ -742,6 +745,15 @@ impl Review {
             );
         }
         self.rows = rows;
+        self.file_headers = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, entry)| match entry {
+                DiffRow::File(file) => Some((row, *file)),
+                _ => None,
+            })
+            .collect();
         let longest_line = self
             .files
             .iter()
@@ -1019,7 +1031,11 @@ impl Review {
         if let Some(item_ix) = target {
             self.list.scroll_to(ListOffset {
                 item_ix,
-                offset_in_item: px(0.),
+                offset_in_item: if self.draft.findings[index].anchor.is_some() {
+                    px(-FILE_HEADER_HEIGHT)
+                } else {
+                    px(0.)
+                },
             });
             self.focused_thread = Some(id);
         } else {
@@ -1208,8 +1224,7 @@ impl Review {
         } else {
             (self.match_index + 1) % self.matches.len()
         };
-        self.list
-            .scroll_to_reveal_item(self.matches[self.match_index].row);
+        self.reveal_row(self.matches[self.match_index].row);
         cx.notify();
     }
 
@@ -1497,6 +1512,125 @@ fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
 }
 
 impl Review {
+    fn render_file_header(
+        &self,
+        file: usize,
+        sticky: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = Palette::new(self.preferences.light);
+        let view = &self.files[file];
+        let path = Path::new(&view.diff.file.file.path);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&view.diff.file.file.path)
+            .to_owned();
+        let parent = path
+            .parent()
+            .and_then(|path| path.to_str())
+            .unwrap_or("")
+            .to_owned();
+        div()
+            .id((
+                if sticky {
+                    "sticky-header"
+                } else {
+                    "diff-header"
+                },
+                file,
+            ))
+            .debug_selector(move || {
+                format!(
+                    "{}-{file}",
+                    if sticky {
+                        "sticky-file-header"
+                    } else {
+                        "diff-file-header"
+                    }
+                )
+            })
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(FILE_HEADER_HEIGHT))
+            .px_2()
+            .bg(if self.selected_file == Some(file) {
+                p.background.blend(p.text.opacity(0.1))
+            } else {
+                p.background
+            })
+            .border_1()
+            .border_color(p.border)
+            .rounded_t_md()
+            .when(!view.expanded, |header| header.rounded_b_md())
+            .child(
+                div()
+                    .id(("fold-file", file))
+                    .debug_selector(move || {
+                        format!(
+                            "{}-file-toggle-{file}",
+                            if sticky { "sticky" } else { "diff" }
+                        )
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.selected_file = Some(file);
+                        this.files[file].expanded = !this.files[file].expanded;
+                        this.focus.focus(window);
+                        this.rebuild(cx);
+                    }))
+                    .child(
+                        Icon::new(if view.expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size_3()
+                        .text_color(p.muted),
+                    )
+                    .child(Icon::new(IconName::File).size_3().text_color(p.accent))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(parent),
+                    ),
+            )
+            .child(render_stats(view.presentation.stats, true, p))
+            .child(
+                Button::new(("header-reviewed", file))
+                    .debug_selector(move || {
+                        format!(
+                            "{}mark-reviewed-{file}",
+                            if sticky { "sticky-" } else { "" }
+                        )
+                    })
+                    .ghost()
+                    .small()
+                    .label(if self.is_reviewed(file) {
+                        "✓ Reviewed"
+                    } else {
+                        "Mark Reviewed"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_reviewed(file, cx))),
+            )
+    }
+
     fn render_diff_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(index).cloned() else {
             return div().into_any_element();
@@ -1505,91 +1639,7 @@ impl Review {
         let body = match row {
             DiffRow::File(file) => {
                 let view = &self.files[file];
-                let path = Path::new(&view.diff.file.file.path);
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or(&view.diff.file.file.path)
-                    .to_owned();
-                let parent = path
-                    .parent()
-                    .and_then(|path| path.to_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let header = div()
-                    .id(("diff-header", file))
-                    .debug_selector(move || format!("diff-file-header-{file}"))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(36.))
-                    .px_2()
-                    .bg(if self.selected_file == Some(file) {
-                        p.background.blend(p.text.opacity(0.1))
-                    } else {
-                        p.background
-                    })
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded_t_md()
-                    .when(!view.expanded, |header| header.rounded_b_md())
-                    .child(
-                        div()
-                            .id(("fold-file", file))
-                            .debug_selector(move || format!("diff-file-toggle-{file}"))
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected_file = Some(file);
-                                this.files[file].expanded = !this.files[file].expanded;
-                                this.focus.focus(window);
-                                this.rebuild(cx);
-                            }))
-                            .child(
-                                Icon::new(if view.expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size_3()
-                                .text_color(p.muted),
-                            )
-                            .child(Icon::new(IconName::File).size_3().text_color(p.accent))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child(parent),
-                            ),
-                    )
-                    .child(render_stats(view.presentation.stats, true, p))
-                    .child(
-                        Button::new(("header-reviewed", file))
-                            .debug_selector(move || format!("mark-reviewed-{file}"))
-                            .ghost()
-                            .small()
-                            .label(if self.is_reviewed(file) {
-                                "✓ Reviewed"
-                            } else {
-                                "Mark Reviewed"
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.toggle_reviewed(file, cx)),
-                            ),
-                    );
+                let header = self.render_file_header(file, false, cx);
                 return div()
                     .px_3()
                     .pt_3()
@@ -1942,6 +1992,31 @@ impl Review {
         cell.into_any_element()
     }
 
+    // Like GitButler's native diff: the current card's end pushes its header away.
+    fn sticky_header(&self) -> Option<(usize, Pixels)> {
+        let top = self.list.logical_scroll_top();
+        let section = self
+            .file_headers
+            .partition_point(|(row, _)| *row <= top.item_ix)
+            .checked_sub(1)?;
+        let (header, file) = self.file_headers[section];
+        if !self.files[file].expanded
+            || matches!(self.rows.get(top.item_ix), None | Some(DiffRow::ScrollEnd))
+            || (top.item_ix == header && top.offset_in_item <= px(12.))
+        {
+            return None;
+        }
+        let end = self
+            .file_headers
+            .get(section + 1)
+            .map_or(self.rows.len() - 2, |(row, _)| row - 1);
+        let lift = self.list.bounds_for_item(end).map_or(px(0.), |bounds| {
+            (bounds.top() - self.list.viewport_bounds().top() - px(FILE_HEADER_HEIGHT))
+                .clamp(px(-FILE_HEADER_HEIGHT), px(0.))
+        });
+        (lift > px(-FILE_HEADER_HEIGHT)).then_some((file, lift))
+    }
+
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.light);
         let mut panel = div()
@@ -2093,6 +2168,8 @@ impl Review {
             let list_state = self.list.clone();
             let end_row = self.rows.len() - 1;
             let pane = self.diff_pane.downgrade();
+            let review = cx.entity().downgrade();
+            let sticky = self.sticky_header();
             panel = panel.child(
                 div()
                     .debug_selector(|| "diff-viewport".into())
@@ -2122,14 +2199,45 @@ impl Review {
                                 }),
                             ),
                     )
+                    .children(sticky.map(|(file, lift)| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(FILE_HEADER_HEIGHT))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id("sticky-file-header")
+                                    .absolute()
+                                    .top(lift)
+                                    .left_0()
+                                    .right_0()
+                                    .px_3()
+                                    .bg(p.background)
+                                    .block_mouse_except_scroll()
+                                    .child(self.render_file_header(file, true, cx)),
+                            )
+                    }))
                     .child(
                         canvas(
-                            move |_, _, cx| {
-                                if list_state.viewport_bounds().size.height != viewport_height
+                            move |_, window, cx| {
+                                let resized =
+                                    list_state.viewport_bounds().size.height != viewport_height;
+                                if resized {
+                                    list_state.splice(end_row..end_row + 1, 1);
+                                }
+                                // Layout can settle a jump or measure a card's end after render.
+                                // Refresh only the diff pane, keeping navigation out of scroll frames.
+                                let changed = review.upgrade().is_some_and(|review| {
+                                    review.read(cx).sticky_header() != sticky
+                                });
+                                if (resized || changed)
                                     && let Some(pane) = pane.upgrade()
                                 {
-                                    list_state.splice(end_row..end_row + 1, 1);
                                     cx.notify(pane.entity_id());
+                                    window.request_animation_frame();
                                 }
                             },
                             |_, _, _, _| {},
@@ -2355,7 +2463,32 @@ impl Review {
             .iter()
             .position(|row| matches!(row, DiffRow::Composer))
         {
-            self.list.scroll_to_reveal_item(index);
+            self.reveal_row(index);
+        }
+    }
+
+    fn reveal_row(&self, index: usize) {
+        self.list.scroll_to_reveal_item(index);
+        let inset = if self
+            .file_headers
+            .first()
+            .is_some_and(|(row, _)| *row < index)
+        {
+            px(FILE_HEADER_HEIGHT)
+        } else {
+            px(0.)
+        };
+        // Search can target code the list has never measured. A newly inserted
+        // composer instead keeps the selection in place while its height settles.
+        let hidden = self.list.bounds_for_item(index).map_or_else(
+            || matches!(self.rows.get(index), Some(DiffRow::Code { .. })),
+            |bounds| bounds.top() < self.list.viewport_bounds().top() + inset,
+        );
+        if hidden {
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: -inset,
+            });
         }
     }
 
@@ -4135,6 +4268,139 @@ mod interaction_tests {
     const RANGE_PATCH: &str = "@@ -1,5 +1,5 @@\n one\n two\n-old\n+new\n four\n five\n";
 
     #[gpui::test]
+    fn sticky_headers_follow_scrolling_and_leave_with_their_files(cx: &mut TestAppContext) {
+        use gpui::{ListOffset, ScrollDelta, ScrollWheelEvent, point, px};
+        let patch = format!(
+            "@@ -1,100 +1,100 @@\n{}",
+            (1..=100)
+                .map(|line| format!(" line {line}\n"))
+                .collect::<String>()
+        );
+        let (view, cx) = review_window(cx, &patch);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let mut second = view.files[0].diff.clone();
+                second.file.file.path = "other/demo.rs".into();
+                view.files.push(FileView::new(second));
+                view.rebuild(cx);
+                view.select_file(1, false, cx);
+            })
+        });
+        for (split, wrap) in [(false, true), (true, true), (false, false), (true, false)] {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.preferences.split = split;
+                    view.preferences.wrap = wrap;
+                    view.rebuild(cx);
+                    view.list.reset(view.rows.len());
+                    view.list.scroll_to(ListOffset {
+                        item_ix: 10,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            let viewport = cx.debug_bounds("diff-viewport").unwrap();
+            let header = cx.debug_bounds("sticky-file-header-0").unwrap();
+            assert_eq!(header.top(), viewport.top());
+            cx.read(|cx| {
+                let view = view.read(cx);
+                assert_eq!(
+                    view.selected_file,
+                    Some(1),
+                    "the pinned file follows scrolling, not selection"
+                );
+                assert_eq!(view.sticky_header(), Some((0, px(0.))));
+            });
+            let before = cx.read(|cx| view.read(cx).list.scroll_px_offset_for_scrollbar().y);
+            cx.simulate_event(ScrollWheelEvent {
+                position: header.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            let after = cx.read(|cx| view.read(cx).list.scroll_px_offset_for_scrollbar().y);
+            assert!((f32::from(after - before).abs() - 40.).abs() < 1.);
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    // Leave one code row above the card's bottom: it pushes the header up.
+                    let next = view.file_headers[1].0;
+                    view.list.scroll_to(ListOffset {
+                        item_ix: next - 2,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            // The test platform has no display-frame callback; draw the requested follow-up.
+            cx.refresh().unwrap();
+            cx.update(|_, _| {});
+            let pushed = cx.debug_bounds("sticky-file-header-0").unwrap();
+            assert!(
+                pushed.top() < viewport.top(),
+                "header {pushed:?}, viewport {viewport:?}, state {:?}",
+                cx.read(|cx| {
+                    let view = view.read(cx);
+                    (
+                        view.sticky_header(),
+                        view.list.logical_scroll_top(),
+                        view.list.bounds_for_item(view.file_headers[1].0 - 1),
+                    )
+                })
+            );
+            cx.read(|cx| {
+                let view = view.read(cx);
+                let end = view
+                    .list
+                    .bounds_for_item(view.file_headers[1].0 - 1)
+                    .unwrap();
+                assert_eq!(pushed.bottom(), end.top());
+            });
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    let next = view.file_headers[1].0;
+                    view.list.scroll_to(ListOffset {
+                        item_ix: next,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            cx.read(|cx| assert!(view.read(cx).sticky_header().is_none()));
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    let next = view.file_headers[1].0;
+                    view.list.scroll_to(ListOffset {
+                        item_ix: next + 10,
+                        offset_in_item: px(0.),
+                    });
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("sticky-file-header-1").unwrap().top(),
+                viewport.top()
+            );
+        }
+        let reviewed = cx.debug_bounds("sticky-mark-reviewed-1").unwrap().center();
+        cx.simulate_click(reviewed, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.is_reviewed(1));
+            assert!(!view.files[1].expanded);
+            assert!(!view.is_reviewed(0));
+            assert!(view.files[0].expanded);
+            assert!(
+                !view.composer_open,
+                "header clicks must not select the code underneath"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn marking_reviewed_collapses_only_that_file_and_keeps_its_mark_when_reopened(
         cx: &mut TestAppContext,
     ) {
@@ -4565,7 +4831,24 @@ mod interaction_tests {
             .debug_bounds("saved-feedback-thread")
             .expect("target feedback is painted");
         let viewport = cx.debug_bounds("diff-viewport").unwrap();
-        assert!(thread.top() >= viewport.top() && thread.top() < viewport.bottom());
+        assert!(
+            thread.top() >= viewport.top() + gpui::px(super::FILE_HEADER_HEIGHT)
+                && thread.top() < viewport.bottom()
+        );
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_search(window, cx)));
+        cx.simulate_input("line 150");
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("diff-viewport").unwrap();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.matches.len(), 1);
+            let target = view
+                .list
+                .bounds_for_item(view.matches[0].row)
+                .expect("search target is rendered");
+            assert!(target.top() >= viewport.top() + gpui::px(super::FILE_HEADER_HEIGHT));
+            assert!(target.bottom() <= viewport.bottom());
+        });
     }
 
     #[gpui::test]
