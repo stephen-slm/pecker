@@ -11,6 +11,7 @@ use gpui_component::{
     Disableable, Icon, IconName, Root, Selectable, Sizable, Theme, ThemeMode,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
     resizable::{h_resizable, resizable_panel, v_resizable},
     scroll::Scrollbar,
 };
@@ -36,7 +37,7 @@ const CODE_FONT_FAMILY: &str = "JetBrains Mono";
 const UI_FONT_FAMILY: &str = "Inter";
 const WORKSPACE_RADIUS: f32 = 10.;
 const WORKSPACE_GAP: f32 = 12.;
-const FILE_HEADER_HEIGHT: f32 = 36.;
+const FILE_HEADER_HEIGHT: f32 = 38.;
 static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
     let mut font = font(CODE_FONT_FAMILY);
     font.features = FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]));
@@ -1531,6 +1532,9 @@ impl Review {
             .and_then(|path| path.to_str())
             .unwrap_or("")
             .to_owned();
+        let actions = cx.entity().downgrade();
+        let reviewed = self.is_reviewed(file);
+        let copy_path = view.diff.file.file.path.clone();
         div()
             .id((
                 if sticky {
@@ -1555,7 +1559,8 @@ impl Review {
             .items_center()
             .gap_2()
             .h(px(FILE_HEADER_HEIGHT))
-            .px_2()
+            .pl(px(10.))
+            .pr(px(8.))
             .bg(if self.selected_file == Some(file) {
                 p.background.blend(p.text.opacity(0.1))
             } else {
@@ -1563,8 +1568,8 @@ impl Review {
             })
             .border_1()
             .border_color(p.border)
-            .rounded_t_md()
-            .when(!view.expanded, |header| header.rounded_b_md())
+            .rounded_t(px(6.))
+            .when(!view.expanded, |header| header.rounded_b(px(6.)))
             .child(
                 div()
                     .id(("fold-file", file))
@@ -1595,23 +1600,26 @@ impl Review {
                         .size_3()
                         .text_color(p.muted),
                     )
-                    .child(Icon::new(IconName::File).size_3().text_color(p.accent))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name),
-                    )
+                    .child(crate::file_icons::file_icon(&view.diff.file.file.path))
+                    .child(div().text_size(px(13.)).flex_shrink_0().child(name))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(13.))
                             .text_color(p.muted)
                             .child(parent),
                     ),
             )
-            .child(render_stats(view.presentation.stats, true, p))
+            .child(render_header_stats(view.presentation.stats, p))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(20.))
+                    .mx(px(2.))
+                    .flex_shrink_0()
+                    .bg(p.border_subtle),
+            )
             .child(
                 Button::new(("header-reviewed", file))
                     .debug_selector(move || {
@@ -1622,12 +1630,68 @@ impl Review {
                     })
                     .ghost()
                     .small()
-                    .label(if self.is_reviewed(file) {
-                        "✓ Reviewed"
+                    .size(px(24.))
+                    .icon(if reviewed {
+                        IconName::CircleCheck
                     } else {
-                        "Mark Reviewed"
+                        IconName::Check
+                    })
+                    .tooltip(if reviewed {
+                        "Mark unreviewed (F8)"
+                    } else {
+                        "Mark reviewed (F8)"
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_reviewed(file, cx))),
+            )
+            .child(
+                Button::new(("file-more", file))
+                    .small()
+                    .ghost()
+                    .size(px(24.))
+                    .debug_selector(move || {
+                        format!("{}file-menu-{file}", if sticky { "sticky-" } else { "" })
+                    })
+                    .icon(IconName::Ellipsis)
+                    .tooltip("File actions")
+                    .dropdown_menu(move |menu, _, _| {
+                        let review = actions.clone();
+                        let fold = actions.clone();
+                        let copy_path = copy_path.clone();
+                        menu.item(
+                            PopupMenuItem::new(if reviewed {
+                                "Mark unreviewed"
+                            } else {
+                                "Mark reviewed"
+                            })
+                            .icon(IconName::Check)
+                            .on_click(move |_, _, cx| {
+                                review
+                                    .update(cx, |this, cx| this.toggle_reviewed(file, cx))
+                                    .ok();
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Copy file path")
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.clone(),
+                                    ))
+                                }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Collapse file")
+                                .icon(IconName::ChevronUp)
+                                .on_click(move |_, _, cx| {
+                                    fold.update(cx, |this, cx| {
+                                        this.files[file].expanded = false;
+                                        this.rebuild(cx);
+                                    })
+                                    .ok();
+                                }),
+                        )
+                    }),
             )
     }
 
@@ -1641,15 +1705,15 @@ impl Review {
                 let view = &self.files[file];
                 let header = self.render_file_header(file, false, cx);
                 return div()
-                    .px_3()
-                    .pt_3()
+                    .px(px(12.))
+                    .pt(px(12.))
                     .when(!view.expanded, |card| card.pb_3())
                     .child(header)
                     .into_any_element();
             }
             DiffRow::FileEnd => {
                 return div()
-                    .px_3()
+                    .px(px(12.))
                     .pb_3()
                     .child(
                         div()
@@ -1668,7 +1732,7 @@ impl Review {
             DiffRow::Hunk { file, hunk } => {
                 let section = &self.files[file].diff.patch.hunks[hunk];
                 div()
-                    .px_3()
+                    .px(px(12.))
                     .py_1()
                     .text_size(px(10.))
                     .text_color(p.muted)
@@ -1805,7 +1869,7 @@ impl Review {
                 .into_any_element(),
         };
         div()
-            .px_3()
+            .px(px(12.))
             .child(
                 div()
                     .w_full()
@@ -2214,7 +2278,7 @@ impl Review {
                                     .top(lift)
                                     .left_0()
                                     .right_0()
-                                    .px_3()
+                                    .px(px(12.))
                                     .bg(p.background)
                                     .block_mouse_except_scroll()
                                     .child(self.render_file_header(file, true, cx)),
@@ -4268,6 +4332,20 @@ mod interaction_tests {
     const RANGE_PATCH: &str = "@@ -1,5 +1,5 @@\n one\n two\n-old\n+new\n four\n five\n";
 
     #[gpui::test]
+    fn header_overflow_can_copy_the_file_path(cx: &mut TestAppContext) {
+        let (_view, cx) = review_window(cx, RANGE_PATCH);
+        let menu = cx.debug_bounds("file-menu-0").unwrap().center();
+        cx.simulate_click(menu, Modifiers::none());
+        cx.simulate_keystrokes("down down enter");
+        cx.read(|cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("demo.rs".into())
+            );
+        });
+    }
+
+    #[gpui::test]
     fn sticky_headers_follow_scrolling_and_leave_with_their_files(cx: &mut TestAppContext) {
         use gpui::{ListOffset, ScrollDelta, ScrollWheelEvent, point, px};
         let patch = format!(
@@ -4971,6 +5049,44 @@ mod interaction_tests {
             assert!(!view.composer_open);
         });
     }
+}
+
+fn render_header_stats(stats: model::ChangeStats, p: Palette) -> AnyElement {
+    let mut counts = div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .flex_shrink_0()
+        .font(CODE_FONT.clone())
+        .text_size(px(11.));
+    if stats.added > 0 {
+        counts = counts.child(div().text_color(p.added).child(format!("+{}", stats.added)));
+    }
+    if stats.removed > 0 {
+        counts = counts.child(
+            div()
+                .text_color(p.deleted)
+                .child(format!("-{}", stats.removed)),
+        );
+    }
+    if stats.total() > 0 {
+        let green = ((stats.added as f32 / stats.total() as f32 * 5.).round() as usize).clamp(
+            usize::from(stats.added > 0),
+            5 - usize::from(stats.removed > 0),
+        );
+        counts = counts.child(
+            div()
+                .flex()
+                .gap(px(1.))
+                .ml(px(4.))
+                .children((0..5).map(|index| {
+                    div()
+                        .size(px(5.))
+                        .bg(if index < green { p.added } else { p.deleted })
+                })),
+        );
+    }
+    counts.into_any_element()
 }
 
 fn render_stats(stats: model::ChangeStats, blocks: bool, p: Palette) -> AnyElement {

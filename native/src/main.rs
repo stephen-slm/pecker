@@ -1,3 +1,4 @@
+mod file_icons;
 mod model;
 mod native_app;
 mod navigation;
