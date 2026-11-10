@@ -222,6 +222,12 @@ body.selecting-lines { user-select: none; cursor: crosshair; }
 .breadcrumb { display: flex; align-items: center; min-width: 0; gap: 3px; font-size: 12px; }.breadcrumb .path-dim { color: var(--muted-foreground); }.breadcrumb strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.toolbar-spacer { flex: 1; }
 .diff-context { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px; border-bottom: 1px solid var(--border); color: var(--muted-foreground); background: var(--info-bg); font-size: 10px; }.diff-context strong { color: var(--foreground); font-weight: 600; }
 .diff-scroll { min-height: 0; flex: 1; overflow: auto; overscroll-behavior: contain; background: var(--background); }
+.code-search { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--card); }
+.code-search input { flex: 1; min-width: 120px; width: auto; font-family: var(--font-code); }
+.code-search-count { min-width: 76px; color: var(--muted-foreground); font-size: 11px; text-align: center; font-variant-numeric: tabular-nums; }
+.code-search button { flex-shrink: 0; }
+.code-cell[data-search-match] { outline: 1px solid var(--accent-emphasis); outline-offset: -1px; }
+.code-cell[data-search-active] { outline: 2px solid var(--accent-emphasis); outline-offset: -2px; }
 .diff-commit-group { border-bottom: 3px solid var(--border-strong); }.diff-commit-group + .diff-commit-group { margin-top: 8px; }
 .diff-commit-heading { display: flex; align-items: center; gap: 9px; min-height: 46px; padding: 6px 10px; border-top: 2px solid var(--border-strong); border-bottom: 1px solid var(--border); background: var(--card); }.diff-commit-heading > .badge { margin-left: auto; }.diff-commit-copy { display: grid; min-width: 0; gap: 2px; }.diff-commit-copy strong { overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }.diff-commit-copy > span { display: flex; gap: 9px; color: var(--muted-foreground); font-size: 10px; }
 .diff-file-section { content-visibility: auto; contain-intrinsic-size: auto 480px; border-bottom: 1px solid var(--border-strong); scroll-margin-top: 0; }

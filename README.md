@@ -78,6 +78,8 @@ Draft recovery is opt-in and saves findings, unsaved editor text, summary, task 
 
 “Mark Reviewed” is saved automatically on this device, independently of draft recovery and submission. Marks are scoped to the repository, branch, and commit view. They survive new sessions and unrelated commits, and reset when the file's content, change status, or rename path changes. Expand or collapse a file, or select it in the sidebar, to inspect it without changing its review mark. Use “Mark Unreviewed” to clear a mark explicitly; saving a new inline comment also clears the mark for that file and commit view.
 
+Press `Cmd+F` (`Ctrl+F` on other platforms) or click Find to search expanded code files in the current review, including revealed context. Search is literal and ignores case by default; use Aa to match case. `Enter` / `Shift+Enter` or `Cmd+G` / `Cmd+Shift+G` navigate matches, and `Esc` closes search. Collapsed files and review comments are excluded. Searching preserves review marks.
+
 Optional result metadata preserves compatibility with legacy v1 payloads. The fix-and-recheck round protocol is documented in [DESIGN.md](DESIGN.md#17-fix-and-recheck-workflow-design).
 
 ## Persistent review rounds

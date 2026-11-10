@@ -22,7 +22,7 @@ import "prismjs/components/prism-yaml"
 import {
   AlertTriangle, Check, CheckCircle2, ChevronRight, ChevronsDown, ChevronsUp,
   FileCode2, FileDiff, Folder, GitBranch, GitCommitHorizontal, LoaderCircle, MapPin, MessageSquare,
-  Moon, RefreshCw, Send, Sun, Trash2, WrapText, X, XCircle,
+  Moon, RefreshCw, Search, Send, Sun, Trash2, WrapText, X, XCircle,
 } from "lucide-react"
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
@@ -40,6 +40,7 @@ import { INTENTS, emptyContext, emptyCoverage, emptyFindingDraft, hasDraftText, 
 import { loadReviewDraft, saveReviewDraft, removeReviewDraft, reviewDraftKey } from "@/review-storage"
 import { restoreReviewedCoverage, saveReviewedFile } from "@/reviewed-files"
 import { ReviewRound } from "@/components/review-round"
+import { CodeSearch } from "@/components/code-search"
 import { type RoundInfo } from "@/rounds"
 import { FindingEvidenceFields, FindingDetails, ContextFields, CoverageFields, normalizedContext, normalizedCoverage } from "@/components/review-workflow"
 
@@ -543,6 +544,8 @@ function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, di
   findingDraft: FindingDraft; onDraftChange: (draft: FindingDraft) => void; scopeLabel: string; scopeOid: string | null; files: LoadState<ChangedFile[]>; diffs: LoadState<DiffGroup[]>; view: DiffView; onViewChange: (view: DiffView) => void; wrapLines: boolean; onWrapLinesChange: () => void; isFileSeen: (file: ChangedFile) => boolean; onFileSeenChange: (file: ChangedFile, seen: boolean) => void; isFileExpanded: (file: ChangedFile) => boolean; onFileExpandedChange: (file: ChangedFile, expanded: boolean) => void; selection: LineSelection | null; onSelectionChange: (selection: LineSelection | null) => void; onFileVisible: (path: string) => void; findings: Finding[]; onSave: (finding: Finding) => void; onRemove: (key: string) => void; diffGeneration: number; onRetry: () => void
 }) {
   const [composerOpen, setComposerOpen] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const codeRootRef = useRef<HTMLDivElement>(null)
   const draft = findingDraft
   const setDraft = onDraftChange
   const [draftError, setDraftError] = useState("")
@@ -714,9 +717,10 @@ function DiffPane({ findingDraft, onDraftChange, scopeLabel, scopeOid, files, di
   }
 
   return <section id="diff-view" className={`diff-pane ${wrapLines ? "wrap-lines" : ""}`} aria-labelledby="diff-heading" tabIndex={-1}>
-    <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><Button type="button" size="sm" variant={wrapLines ? "secondary" : "ghost"} aria-pressed={wrapLines} onClick={onWrapLinesChange} title={wrapLines ? "Disable line wrapping" : "Enable line wrapping"}><WrapText className="icon-sm" />Wrap Lines</Button><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
+    <div className="diff-toolbar"><FileCode2 className="icon" /><strong id="diff-heading">All Changed Files</strong>{files.status === "ready" && <Badge variant="outline">{files.data.length}</Badge>}<span className="toolbar-spacer" /><Button type="button" size="sm" variant={searchOpen ? "secondary" : "ghost"} onClick={() => setSearchOpen(true)} title="Find in open code (⌘F / Ctrl+F)" aria-keyshortcuts="Meta+F Control+F"><Search className="icon-sm" />Find</Button><Button type="button" size="sm" variant={wrapLines ? "secondary" : "ghost"} aria-pressed={wrapLines} onClick={onWrapLinesChange} title={wrapLines ? "Disable line wrapping" : "Enable line wrapping"}><WrapText className="icon-sm" />Wrap Lines</Button><div className="diff-view-toggle" role="group" aria-label="Diff layout"><Button type="button" size="sm" variant={view === "unified" ? "secondary" : "ghost"} aria-pressed={view === "unified"} onClick={() => onViewChange("unified")}>Merged</Button><Button type="button" size="sm" variant={view === "split" ? "secondary" : "ghost"} aria-pressed={view === "split"} onClick={() => onViewChange("split")}>Side by Side</Button></div></div>
     <div className="diff-context"><GitBranch className="icon-sm" /><strong>{scopeLabel}</strong><span>· Scroll all files · Click, drag, or Shift-click a line range</span></div>
-    <div className="diff-scroll" onScroll={(event) => updateVisibleFile(event.currentTarget)}>
+    <CodeSearch rootRef={codeRootRef} open={searchOpen} onOpenChange={setSearchOpen} />
+    <div className="diff-scroll" ref={codeRootRef} onScroll={(event) => updateVisibleFile(event.currentTarget)}>
       {(diffs.status === "idle" || diffs.status === "loading") && <DiffSkeleton />}
       {diffs.status === "error" && <div className="center-state"><InlineError message={diffs.message} onRetry={onRetry} /></div>}
       {diffs.status === "ready" && diffs.data.length === 0 && <EmptyState title="No Changed Files" detail="This scope has no files to review." />}
