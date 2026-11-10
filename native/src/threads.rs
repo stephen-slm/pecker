@@ -66,12 +66,14 @@ impl Thread {
             finding.conversation.clone()
         };
         finding.conversation.clear();
-        Self {
+        let mut thread = Self {
             id,
             finding,
             origin_tip: tip,
             messages,
-        }
+        };
+        thread.normalize_replies();
+        thread
     }
 
     pub fn from_result(finding: &Finding, tip: String) -> Self {
@@ -145,44 +147,40 @@ impl Thread {
     }
 
     pub fn import_reply(&mut self, receipts: &AgentResolutions, response: &FindingResolution) {
+        let body = response.explanation.trim().to_owned();
         let source = format!(
+            "reply:{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    receipts.source_review_id,
+                    &receipts.proposed_snapshot.tip_oid,
+                    response.finding_id,
+                    &body,
+                ))
+                .expect("serializable reply")
+            )
+        );
+        let legacy_source = format!(
             "{:x}",
             Sha256::digest(
                 serde_json::to_vec(&(
                     receipts.source_review_id,
                     &receipts.proposed_snapshot.tip_oid,
-                    response
+                    response,
                 ))
                 .expect("serializable receipt")
             )
         );
-        if self
-            .messages
-            .iter()
-            .any(|message| message.source.as_ref() == Some(&source))
-        {
+        if let Some(message) = self.messages.iter_mut().find(|message| {
+            message.author == ThreadAuthor::Agent
+                && message
+                    .source
+                    .as_ref()
+                    .is_some_and(|saved| saved == &source || saved == &legacy_source)
+        }) {
+            message.body = body;
+            message.source = Some(source);
             return;
-        }
-        let mut body = format!(
-            "{}\n\n{:?} · {}",
-            response.explanation, response.disposition, receipts.agent
-        );
-        for check in &response.checks {
-            body.push_str(&format!(
-                "\n\n{} · exit {}\n{}",
-                check.command.join(" "),
-                check.exit_code,
-                check.output
-            ));
-        }
-        if !response.unresolved_criteria.is_empty() {
-            body.push_str(&format!(
-                "\n\nStill open: {}",
-                response.unresolved_criteria.join("; ")
-            ));
-        }
-        if !response.next_action.is_empty() {
-            body.push_str(&format!("\n\nNext: {}", response.next_action));
         }
         self.messages.push(ThreadMessage {
             id: Uuid::now_v7(),
@@ -193,16 +191,53 @@ impl Thread {
         });
     }
 
+    pub fn normalize_replies(&mut self) {
+        for message in &mut self.messages {
+            // Earlier native releases appended this generated receipt trailer to AI replies.
+            // Its evidence remains in the journal's Round details.
+            let legacy = message.author == ThreadAuthor::Agent
+                && message.source.as_ref().is_some_and(|source| {
+                    source.len() == 64 && source.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            if legacy {
+                let boundary = ["FixProposed", "Answered", "CannotFix", "Disputed"]
+                    .into_iter()
+                    .filter_map(|status| message.body.find(&format!("\n\n{status} · ")))
+                    .min();
+                if let Some(boundary) = boundary {
+                    message.body.truncate(boundary);
+                }
+            }
+        }
+    }
+
     pub fn merge(&mut self, other: &Self) {
         for message in &other.messages {
-            if !self.messages.iter().any(|saved| {
+            if let Some(saved) = self.messages.iter_mut().find(|saved| {
                 saved.id == message.id
                     || (message.source.is_some() && saved.source == message.source)
             }) {
+                if saved.author == ThreadAuthor::Agent
+                    && message.author == ThreadAuthor::Agent
+                    && message.source.is_some()
+                    && (message
+                        .source
+                        .as_ref()
+                        .is_some_and(|source| source.starts_with("reply:"))
+                        || !saved
+                            .source
+                            .as_ref()
+                            .is_some_and(|source| source.starts_with("reply:")))
+                {
+                    saved.body = message.body.clone();
+                    saved.source = message.source.clone();
+                }
+            } else {
                 self.messages.push(message.clone());
             }
         }
         self.messages.sort_by_key(|message| message.id);
+        self.normalize_replies();
     }
 
     pub fn projection(&self, tip: &str) -> DraftFinding {
@@ -383,6 +418,10 @@ mod tests {
         let thread = threads.get_mut(&id).unwrap();
         assert_eq!(thread.messages.len(), 2);
         assert_eq!(thread.messages[1].author, ThreadAuthor::Agent);
+        assert_eq!(
+            thread.messages[1].body,
+            "Cancellation now returns without retrying."
+        );
         assert!(
             !thread.resolved(),
             "a proposed fix is not reviewer approval"
@@ -399,6 +438,42 @@ mod tests {
             "each review keeps a distinct finding ID"
         );
         assert_eq!(payload.conversation.len(), 3);
+    }
+
+    #[test]
+    fn legacy_generated_bulk_is_removed_without_touching_explicit_or_reviewer_text() {
+        let (snapshot, result) = fixture();
+        let mut thread =
+            Thread::from_result(&result.findings[0], snapshot.range.tip_oid.as_str().into());
+        let bulk = "Direct answer.\n\nFixProposed · coding agent\n\ncargo test · exit 0\n// implementation comments and logs\n\nNext: review";
+        thread.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::Agent,
+            body: bulk.into(),
+            source: Some("ab".repeat(32)),
+            resolved: None,
+        });
+        thread.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::Reviewer,
+            body: bulk.into(),
+            source: None,
+            resolved: None,
+        });
+        thread.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::Agent,
+            body: bulk.into(),
+            source: Some("reply:explicit".into()),
+            resolved: None,
+        });
+        let stale = thread.clone();
+        thread.normalize_replies();
+        thread.merge(&stale);
+        assert_eq!(thread.messages[1].body, "Direct answer.");
+        assert_eq!(thread.messages[2].body, bulk);
+        assert_eq!(thread.messages[3].body, bulk);
+        assert_eq!(thread.messages.len(), 4);
     }
 
     use std::sync::Arc;

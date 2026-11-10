@@ -113,7 +113,10 @@ impl Store {
         for file in files {
             let path = file?.path();
             if path.extension().is_some_and(|ext| ext == "json") {
-                threads.push(serde_json::from_slice(&std::fs::read(path)?)?);
+                let mut thread: crate::threads::Thread =
+                    serde_json::from_slice(&std::fs::read(path)?)?;
+                thread.normalize_replies();
+                threads.push(thread);
             }
         }
         threads.sort_by_key(|thread: &crate::threads::Thread| thread.id);

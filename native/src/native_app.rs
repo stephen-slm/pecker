@@ -354,6 +354,7 @@ struct Review {
     draft: Draft,
     threads: BTreeMap<Uuid, Thread>,
     show_resolved_threads: bool,
+    expanded_resolved_threads: HashSet<Uuid>,
     sidebar_resize: Option<(Pixels, f32)>,
     navigation_resize: Option<(Pixels, f32)>,
     editors: Editors,
@@ -638,6 +639,7 @@ impl Review {
             draft,
             threads,
             show_resolved_threads: false,
+            expanded_resolved_threads: HashSet::new(),
             sidebar_resize: None,
             navigation_resize: None,
             editors,
@@ -1488,8 +1490,22 @@ impl Review {
             )
         });
         thread.set_resolved(!thread.resolved());
-        self.save_conversation(thread);
+        let id = thread.id;
+        if self.save_conversation(thread) {
+            self.expanded_resolved_threads.remove(&id);
+            self.invalidate_thread(index);
+        }
         self.rebuild(cx);
+    }
+
+    fn invalidate_thread(&self, index: usize) {
+        if let Some(row) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Finding(found) if *found == index))
+        {
+            self.list.splice(row..row + 1, 1);
+        }
     }
 
     fn request(&mut self, cx: &App) -> FinalizeRequest {
@@ -2976,6 +2992,10 @@ impl Review {
     fn render_inline_finding(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.light);
         let finding = &self.draft.findings[index];
+        let thread_id = finding.thread_id.or(finding.id);
+        let resolved = self.thread_resolved(index);
+        let expanded =
+            !resolved || thread_id.is_some_and(|id| self.expanded_resolved_threads.contains(&id));
         let mut thread = div()
             .debug_selector(|| "saved-feedback-thread".into())
             .w_full()
@@ -3035,59 +3055,81 @@ impl Review {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.resolve_thread(index, cx);
                                     })),
-                            ),
+                            )
+                            .when_some(thread_id.filter(|_| resolved), |actions, id| {
+                                actions.child(
+                                    Button::new(("thread-history", index))
+                                        .small()
+                                        .ghost()
+                                        .debug_selector(move || format!("thread-history-{index}"))
+                                        .label(if expanded {
+                                            "Hide history"
+                                        } else {
+                                            "View history"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.expanded_resolved_threads.remove(&id) {
+                                                this.expanded_resolved_threads.insert(id);
+                                            }
+                                            this.invalidate_thread(index);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             );
-        if let Some(conversation) = self.conversation(index) {
-            if finding.anchor.is_none()
-                && let Some(anchor) = &conversation.finding.anchor
-            {
-                thread = thread.child(div().text_size(px(11.)).text_color(p.muted)
-                    .child(format!("Original location: {}:{}–{}. The code changed; this conversation remains available here.", anchor.path, anchor.start_line, anchor.end_line)));
+        if expanded {
+            if let Some(conversation) = self.conversation(index) {
+                if finding.anchor.is_none()
+                    && let Some(anchor) = &conversation.finding.anchor
+                {
+                    thread = thread.child(div().text_size(px(11.)).text_color(p.muted)
+                        .child(format!("Original location: {}:{}–{}. The code changed; this conversation remains available here.", anchor.path, anchor.start_line, anchor.end_line)));
+                }
+                for message in &conversation.messages {
+                    let author = match message.author {
+                        peeker::domain::ThreadAuthor::Reviewer => "You",
+                        peeker::domain::ThreadAuthor::Agent => "AI",
+                        peeker::domain::ThreadAuthor::System => "Status",
+                    };
+                    thread = thread.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .py_2()
+                            .child(div().text_size(px(11.)).text_color(p.accent).child(author))
+                            .child(message.body.clone()),
+                    );
+                }
+            } else {
+                thread = thread.child(finding.observation.clone());
             }
-            for message in &conversation.messages {
-                let author = match message.author {
-                    peeker::domain::ThreadAuthor::Reviewer => "You",
-                    peeker::domain::ThreadAuthor::Agent => "AI",
-                    peeker::domain::ThreadAuthor::System => "Status",
-                };
-                thread = thread.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .py_2()
-                        .child(div().text_size(px(11.)).text_color(p.accent).child(author))
-                        .child(message.body.clone()),
-                );
-            }
-        } else {
-            thread = thread.child(finding.observation.clone());
-        }
-        for criterion in &finding.acceptance_criteria {
-            thread = thread.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .child(format!("• {criterion}")),
-            );
-        }
-        if let Some(evidence) = &finding.evidence {
-            if !evidence.failure_scenario.is_empty() {
+            for criterion in &finding.acceptance_criteria {
                 thread = thread.child(
                     div()
                         .text_size(px(11.))
                         .text_color(p.muted)
-                        .child(format!("Scenario: {}", evidence.failure_scenario)),
+                        .child(format!("• {criterion}")),
                 );
             }
-            for source in &evidence.sources {
-                thread = thread.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(p.muted)
-                        .child(source.clone()),
-                );
+            if let Some(evidence) = &finding.evidence {
+                if !evidence.failure_scenario.is_empty() {
+                    thread = thread.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(format!("Scenario: {}", evidence.failure_scenario)),
+                    );
+                }
+                for source in &evidence.sources {
+                    thread = thread.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(source.clone()),
+                    );
+                }
             }
         }
         div()
@@ -4787,8 +4829,37 @@ mod interaction_tests {
             payload.findings[0].requested_change,
             "Please also cover a closed connection."
         );
+        let expanded_height = cx
+            .debug_bounds("saved-feedback-thread")
+            .unwrap()
+            .size
+            .height;
         let resolve = cx.debug_bounds("resolve-thread-0").unwrap().center();
         cx.simulate_click(resolve, Modifiers::none());
+        let collapsed_height = cx
+            .debug_bounds("saved-feedback-thread")
+            .unwrap()
+            .size
+            .height;
+        assert!(
+            collapsed_height < expanded_height,
+            "resolving must collapse the conversation"
+        );
+        let history = cx.debug_bounds("thread-history-0").unwrap().center();
+        cx.simulate_click(history, Modifiers::none());
+        assert!(
+            cx.debug_bounds("saved-feedback-thread")
+                .unwrap()
+                .size
+                .height
+                > collapsed_height
+        );
+        cx.read(|cx| {
+            assert!(
+                reopened.read(cx).thread_resolved(0),
+                "viewing history must not reopen the thread"
+            )
+        });
         let payload = cx.update(|_, cx| reopened.update(cx, |view, cx| view.request(cx)));
         assert!(
             payload.findings.is_empty(),
