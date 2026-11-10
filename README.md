@@ -2,9 +2,15 @@
 
 Greenfield plan and UI examples for a lightweight, local, commit-aware code review tool with ordinary Git and GitButler stack support that returns structured feedback to coding agents.
 
+## Native GPUI application
+
+The default desktop executable now uses GPUI and Rust for direct native rendering. Build it with `cargo build -p peeker-native --release --locked`; no frontend build is required. See [native/README.md](native/README.md) for setup, controls, storage, and the GitButler implementation references.
+
+The earlier React/Tauri UI remains available as the explicitly selected `peeker-app` package, producing `peeker-web`. Its existing source and in-progress changes are retained.
+
 ## Current milestone
 
-The first runnable Tauri vertical slice provides:
+The Rust review engine and desktop interfaces provide:
 
 - A canonical, generated review-result v1 JSON Schema.
 - Payload quality-gate validation with exact field paths.
@@ -13,7 +19,7 @@ The first runnable Tauri vertical slice provides:
 - Automatic GitButler branch-boundary inference without flattening parallel stacks.
 - Branch- and commit-scoped changed-file enumeration with GitHub-compatible aggregate range diffs and old/new line coordinates.
 - Temporary real-repository and fixture-backed GitButler integration tests.
-- A native three-pane Tauri 2 review window with React, Vite, Tailwind CSS v4, and shadcn/ui patterns.
+- A native GPUI workspace with commit navigation, a file tree beside the code, virtualized diffs, and inline feedback threads, plus the earlier Tauri/React interface for compatibility.
 - Visible GitButler commit history and stable change IDs, an expandable changed-file tree with a draggable persisted sidebar width, revision-aware seen files, independently expandable diff context above and below each hunk, selectable diff lines/ranges, anchored inline findings, persisted theme/diff preferences, submit/cancel, and atomic result output.
 - A deterministic blocking one-shot review workflow that writes the final structured result to JSON.
 
@@ -38,17 +44,15 @@ python3 -m http.server 8080 --directory mockups
 open http://127.0.0.1:8080/workspace.html
 ```
 
-The mockups are self-contained design references. The production UI under `web/` uses React, Vite, Tailwind CSS v4, and shadcn/ui patterns; Tauri embeds it in the Rust desktop executable.
+The mockups are self-contained design references. The native desktop UI lives under `native/`. The earlier `web/` interface uses React, Vite, Tailwind CSS v4, and shadcn/ui patterns and is embedded by the optional Tauri compatibility app.
 
 ## Build and test
 
 The project pins its local toolchain in `.tool-versions`.
 
 ```bash
-npm --prefix web install
-npm --prefix web run build
-cargo test --workspace --all-targets
-cargo build -p peeker-app --release
+cargo test -p peeker -p peeker-native --locked
+cargo build -p peeker-native --release --locked
 
 # Launch a native review window for a GitButler branch
 peeker . --but els-source-timestamp-drift

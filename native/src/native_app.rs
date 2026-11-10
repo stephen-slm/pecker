@@ -1,0 +1,4725 @@
+use std::collections::{BTreeMap, HashSet};
+use std::error::Error;
+use std::path::Path;
+use std::sync::{
+    Arc, LazyLock,
+    atomic::{AtomicI32, Ordering},
+};
+
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Disableable, Icon, IconName, Root, Selectable, Sizable, Theme, ThemeMode,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    resizable::{h_resizable, resizable_panel, v_resizable},
+    scroll::Scrollbar,
+};
+use peeker::diff::{ChangeStatus, PatchLine, PatchLineKind};
+use peeker::domain::{
+    CheckOutcome, Decision, DiffSide, FindingCategory, FindingConfidence, FindingEvidence,
+    FindingIntent, ReviewCheck, ReviewContext, VcsSnapshot,
+};
+use peeker::session::{
+    self, AppState, ContextDirection, DiffScopeRequest, DraftAnchor, DraftFinding,
+    FileContextRequest, FileDiffRequest, FinalizeRequest,
+};
+use uuid::Uuid;
+
+use crate::model::{self, DiffRow, Draft, FileView, Preferences, Store};
+use crate::{navigation, nord, presentation, syntax};
+
+// GitButler's native medium code size and number-cell metrics.
+const CODE_TEXT_SIZE: f32 = 12.;
+const CODE_LINE_HEIGHT: f32 = 20.;
+const CODE_DIGIT_WIDTH: f32 = CODE_TEXT_SIZE * 0.6;
+const CODE_FONT_FAMILY: &str = "JetBrains Mono";
+const UI_FONT_FAMILY: &str = "Inter";
+const WORKSPACE_RADIUS: f32 = 10.;
+const WORKSPACE_GAP: f32 = 12.;
+static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
+    let mut font = font(CODE_FONT_FAMILY);
+    font.features = FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]));
+    font
+});
+
+fn initialize_ui(cx: &mut App) {
+    gpui_component::init(cx);
+    cx.text_system()
+        .add_fonts(vec![
+            std::borrow::Cow::Borrowed(
+                include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice(),
+            ),
+            std::borrow::Cow::Borrowed(
+                include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice(),
+            ),
+            std::borrow::Cow::Borrowed(
+                include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice(),
+            ),
+            std::borrow::Cow::Borrowed(
+                include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf").as_slice(),
+            ),
+            std::borrow::Cow::Borrowed(
+                include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf").as_slice(),
+            ),
+        ])
+        .expect("bundled interface and code fonts are valid");
+}
+
+actions!(
+    peeker,
+    [
+        Quit,
+        Submit,
+        Find,
+        NextMatch,
+        PreviousMatch,
+        Escape,
+        ToggleTheme,
+        ToggleSplit,
+        ToggleWrap,
+        ToggleReviewed,
+        FocusFilter
+    ]
+);
+
+pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
+    let state = Arc::new(state);
+    let exit_code = Arc::new(AtomicI32::new(2));
+    let final_state = state.clone();
+    let final_exit = exit_code.clone();
+    Application::new()
+        .with_assets(gpui_component_assets::Assets)
+        .run(move |cx| {
+            initialize_ui(cx);
+            let modifier = if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            };
+            cx.bind_keys([
+                KeyBinding::new(&format!("{modifier}-q"), Quit, None),
+                KeyBinding::new(&format!("{modifier}-w"), Quit, None),
+                KeyBinding::new(&format!("{modifier}-enter"), Submit, None),
+                KeyBinding::new(&format!("{modifier}-enter"), Submit, Some("Input")),
+                KeyBinding::new("escape", Escape, Some("Input")),
+                KeyBinding::new(&format!("{modifier}-f"), Find, None),
+                KeyBinding::new(&format!("{modifier}-shift-f"), FocusFilter, None),
+                KeyBinding::new(&format!("{modifier}-g"), NextMatch, None),
+                KeyBinding::new(&format!("{modifier}-shift-g"), PreviousMatch, None),
+                KeyBinding::new("escape", Escape, Some("Peeker")),
+                KeyBinding::new("f8", ToggleReviewed, Some("Peeker")),
+            ]);
+            cx.set_menus(vec![
+                Menu {
+                    name: "Peeker".into(),
+                    items: vec![MenuItem::action("Cancel Review and Quit", Quit)],
+                },
+                Menu {
+                    name: "Edit".into(),
+                    items: vec![
+                        MenuItem::action("Undo", gpui_component::input::Undo),
+                        MenuItem::action("Redo", gpui_component::input::Redo),
+                        MenuItem::separator(),
+                        MenuItem::action("Cut", gpui_component::input::Cut),
+                        MenuItem::action("Copy", gpui_component::input::Copy),
+                        MenuItem::action("Paste", gpui_component::input::Paste),
+                        MenuItem::action("Select All", gpui_component::input::SelectAll),
+                    ],
+                },
+                Menu {
+                    name: "Review".into(),
+                    items: vec![
+                        MenuItem::action("Submit Review", Submit),
+                        MenuItem::action("Mark File Reviewed", ToggleReviewed),
+                        MenuItem::action("Find in Diff", Find),
+                        MenuItem::action("Filter Navigation", FocusFilter),
+                    ],
+                },
+                Menu {
+                    name: "View".into(),
+                    items: vec![
+                        MenuItem::action("Toggle Light / Dark", ToggleTheme),
+                        MenuItem::action("Toggle Split Diff", ToggleSplit),
+                        MenuItem::action("Toggle Line Wrapping", ToggleWrap),
+                    ],
+                },
+            ]);
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let window_state = state.clone();
+            let window_exit = exit_code.clone();
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(1000.), px(640.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Peeker".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(16.))),
+                    }),
+                    app_id: Some("dev.peeker.app".into()),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let review = cx.new(|cx| Review::new(window_state, window_exit, window, cx));
+                    let weak = review.downgrade();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        weak.update(cx, |review, cx| {
+                            if review.session.completed.load(Ordering::SeqCst) {
+                                return true;
+                            }
+                            review.request_cancel(window, cx);
+                            false
+                        })
+                        .unwrap_or(true)
+                    });
+                    cx.new(|cx| Root::new(review, window, cx))
+                },
+            );
+            if let Err(error) = opened {
+                eprintln!("peeker: could not open native window: {error}");
+                exit_code.store(1, Ordering::SeqCst);
+                cx.quit();
+            }
+            cx.activate(true);
+        });
+    // Also handles OS termination and a window failing before its view was created.
+    if !final_state.completed.load(Ordering::SeqCst) {
+        let result = session::build_result(&final_state, Decision::Cancel, None, vec![]);
+        session::persist_result(&final_state, &result)?;
+    }
+    Ok(final_exit.load(Ordering::SeqCst))
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    background: Hsla,
+    canvas: Hsla,
+    panel: Hsla,
+    raised: Hsla,
+    text: Hsla,
+    muted: Hsla,
+    code_muted: Hsla,
+    border: Hsla,
+    border_subtle: Hsla,
+    accent: Hsla,
+    selected: Hsla,
+    selected_added: Hsla,
+    selected_deleted: Hsla,
+    added: Hsla,
+    added_bg: Hsla,
+    deleted: Hsla,
+    diff_removed: Hsla,
+    deleted_bg: Hsla,
+}
+
+impl Palette {
+    fn new(light: bool) -> Self {
+        let c = |value| rgb(value).into();
+        if light {
+            Self {
+                background: c(0xfafafa),
+                canvas: c(0xf0f1f3),
+                panel: c(0xf0f1f3),
+                raised: c(0xffffff),
+                text: c(0x242831),
+                muted: c(0x646c7c),
+                code_muted: c(0x646c7c),
+                border: c(0xdfe2e7),
+                border_subtle: c(0xdfe2e7),
+                accent: c(0x42649a),
+                selected: c(0xdde7f5),
+                selected_added: c(presentation::DARK_ADDED),
+                selected_deleted: c(nord::TAG),
+                added: c(presentation::LIGHT_ADDED),
+                added_bg: c(0xe1efdf),
+                deleted: c(presentation::LIGHT_REMOVED),
+                diff_removed: c(presentation::LIGHT_REMOVED),
+                deleted_bg: c(0xf7e0e2),
+            }
+        } else {
+            Self {
+                background: c(nord::BACKGROUND),
+                canvas: c(nord::RECESSED),
+                panel: c(nord::BACKGROUND),
+                raised: Hsla::from(rgb(nord::BACKGROUND))
+                    .blend(Hsla::from(rgb(nord::FOREGROUND)).opacity(0.05)),
+                text: c(nord::FOREGROUND),
+                muted: c(nord::MUTED),
+                code_muted: c(nord::COMMENT),
+                border: c(nord::BORDER),
+                border_subtle: c(nord::BORDER_SUBTLE),
+                accent: c(nord::ACCENT),
+                selected: Hsla::from(rgb(nord::BACKGROUND))
+                    .blend(Hsla::from(rgb(nord::FOREGROUND)).opacity(0.1)),
+                selected_added: c(nord::SAFE_ON_SOLID),
+                selected_deleted: c(nord::DANGER_ON_SOLID),
+                added: c(presentation::DARK_ADDED),
+                added_bg: c(nord::ADDED_BG),
+                deleted: c(nord::TAG),
+                diff_removed: c(presentation::DARK_REMOVED),
+                deleted_bg: c(nord::REMOVED_BG),
+            }
+        }
+    }
+}
+
+fn apply_theme(preferences: &Preferences, window: &mut Window, cx: &mut App) {
+    Theme::change(
+        if preferences.light {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        },
+        Some(window),
+        cx,
+    );
+    let p = Palette::new(preferences.light);
+    let theme = Theme::global_mut(cx);
+    theme.font_size = px(13.);
+    theme.font_family = UI_FONT_FAMILY.into();
+    theme.radius = px(5.);
+    theme.mono_font_family = CODE_FONT_FAMILY.into();
+    theme.colors.background = p.background;
+    theme.colors.foreground = p.text;
+    theme.colors.border = p.border;
+    theme.colors.input = p.border;
+    theme.colors.muted = p.raised;
+    theme.colors.muted_foreground = p.muted;
+    theme.colors.primary = p.accent;
+    theme.colors.primary_foreground = p.background;
+    theme.colors.secondary = p.raised;
+    theme.colors.secondary_foreground = p.text;
+    theme.colors.secondary_hover = p.selected;
+    theme.colors.accent = p.selected;
+    theme.colors.accent_foreground = p.text;
+    theme.colors.ring = p.accent;
+    theme.colors.caret = p.accent;
+}
+
+struct Editors {
+    filter: Entity<InputState>,
+    feedback: Entity<InputState>,
+    summary: Entity<InputState>,
+    task: Entity<InputState>,
+    task_criteria: Entity<InputState>,
+    criteria: Entity<InputState>,
+    scenario: Entity<InputState>,
+    sources: Entity<InputState>,
+    search: Entity<InputState>,
+    uncertainties: Entity<InputState>,
+    check_description: Entity<InputState>,
+    check_evidence: Entity<InputState>,
+    payload: Entity<InputState>,
+}
+
+fn editor(
+    value: &str,
+    placeholder: &str,
+    rows: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder(placeholder.to_owned());
+        if rows > 1 {
+            state = state.multi_line(true).auto_grow(rows, rows.max(8));
+        }
+        state.set_value(value.to_owned(), window, cx);
+        state
+    })
+}
+
+#[derive(Clone)]
+struct SearchMatch {
+    row: usize,
+}
+
+type SearchHighlights = Vec<(usize, std::ops::Range<usize>)>;
+
+struct Review {
+    session: Arc<AppState>,
+    exit_code: Arc<AtomicI32>,
+    store: Option<Store>,
+    preferences: Preferences,
+    draft: Draft,
+    editors: Editors,
+    focus: FocusHandle,
+    files_focus: FocusHandle,
+    subscriptions: Vec<Subscription>,
+    diff_pane: Entity<DiffPane>,
+    commits_pane: Entity<NavigationPane>,
+    files_pane: Entity<NavigationPane>,
+    files: Vec<FileView>,
+    file_tree: Vec<model::TreeRow>,
+    file_totals: model::ChangeStats,
+    search_ranges: BTreeMap<(usize, bool), SearchHighlights>,
+    selection_pivot: Option<(usize, usize, DiffSide, u32)>,
+    drag_selection: Option<(usize, usize, DiffSide, u32)>,
+    pending_thread: Option<Uuid>,
+    focused_thread: Option<Uuid>,
+    rows: Vec<DiffRow>,
+    list: ListState,
+    horizontal_scroll: ScrollHandle,
+    content_width: f32,
+    scroll_end_height: Pixels,
+    scope: Option<String>,
+    selected_file: Option<usize>,
+    loading: bool,
+    busy: bool,
+    generation: u64,
+    tab: usize,
+    error: Option<String>,
+    notice: Option<String>,
+    show_search: bool,
+    match_case: bool,
+    matches: Vec<SearchMatch>,
+    match_index: usize,
+    confirm_cancel: bool,
+    composer_open: bool,
+    composer_details: bool,
+    dialog_open: bool,
+    collapsed_directories: HashSet<String>,
+    confidence: usize,
+    check_outcome: usize,
+    navigation_filter: navigation::Filter,
+}
+
+#[derive(Clone, Copy)]
+enum ThreadEntry {
+    Finding(usize),
+    Draft,
+}
+
+// A list notifies the entity that renders it. Keep scroll frames inside this
+// pane, as GitButler's native DiffPane does, without laying out the navigation.
+struct DiffPane {
+    review: WeakEntity<Review>,
+    _observe: Subscription,
+    #[cfg(test)]
+    render_count: usize,
+}
+
+impl Render for DiffPane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        self.review
+            .update(cx, |review, cx| review.render_diff(cx))
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+struct NavigationPane {
+    review: WeakEntity<Review>,
+    files: bool,
+    _observe: Subscription,
+    #[cfg(test)]
+    render_count: usize,
+}
+
+impl NavigationPane {
+    fn new(review: &Entity<Review>, files: bool, cx: &mut Context<Self>) -> Self {
+        Self {
+            review: review.downgrade(),
+            files,
+            _observe: cx.observe(review, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            render_count: 0,
+        }
+    }
+}
+
+impl Render for NavigationPane {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        self.review
+            .update(cx, |review, cx| {
+                if self.files {
+                    review.render_files(cx)
+                } else {
+                    review.render_navigation(cx)
+                }
+            })
+            .unwrap_or_else(|_| div().into_any_element())
+    }
+}
+
+const CONFIDENCES: [FindingConfidence; 3] = [
+    FindingConfidence::Likely,
+    FindingConfidence::Confirmed,
+    FindingConfidence::Uncertain,
+];
+const CONFIDENCE_LABELS: [&str; 3] = ["Likely", "Confirmed", "Uncertain"];
+
+impl Review {
+    fn new(
+        session: Arc<AppState>,
+        exit_code: Arc<AtomicI32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut error = None;
+        let store = match Store::new(&session.snapshot) {
+            Ok(store) => Some(store),
+            Err(e) => {
+                error = Some(format!("Local storage unavailable: {e}"));
+                None
+            }
+        };
+        Self::with_storage(session, exit_code, store, error, window, cx)
+    }
+
+    fn with_storage(
+        session: Arc<AppState>,
+        exit_code: Arc<AtomicI32>,
+        store: Option<Store>,
+        mut error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let preferences = store
+            .as_ref()
+            .and_then(|store| match store.preferences() {
+                Ok(preferences) => Some(preferences),
+                Err(e) => {
+                    error = Some(format!("Could not load preferences: {e}"));
+                    None
+                }
+            })
+            .unwrap_or_default();
+        apply_theme(&preferences, window, cx);
+        let recover = preferences.persist_drafts || session.persist_drafts;
+        let recovered = if recover {
+            store.as_ref().and_then(|store| match store.draft() {
+                Ok(draft) => draft,
+                Err(e) => {
+                    error = Some(format!(
+                        "Could not recover draft; the saved file has been retained: {e}"
+                    ));
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let notice = recovered
+            .as_ref()
+            .map(|_| "Recovered draft for this exact snapshot".to_owned());
+        let draft = recovered.unwrap_or_else(|| Draft {
+            context: session.context.clone().unwrap_or_default(),
+            ..Default::default()
+        });
+        let editors = Editors {
+            filter: editor("", "Filter", 1, window, cx),
+            feedback: editor(&draft.feedback, "Write your feedback…", 4, window, cx),
+            summary: editor(&draft.summary, "Overall review summary…", 3, window, cx),
+            task: editor(
+                &draft.context.request,
+                "Original task or ticket…",
+                5,
+                window,
+                cx,
+            ),
+            task_criteria: editor(
+                &draft.context.acceptance_criteria.join("\n"),
+                "One acceptance criterion per line…",
+                3,
+                window,
+                cx,
+            ),
+            criteria: editor(
+                &draft.criteria,
+                "One acceptance criterion per line…",
+                2,
+                window,
+                cx,
+            ),
+            scenario: editor(&draft.scenario, "When does this fail?", 2, window, cx),
+            sources: editor(
+                &draft.sources,
+                "Evidence or source links, one per line…",
+                2,
+                window,
+                cx,
+            ),
+            search: editor("", "Find in expanded code…", 1, window, cx),
+            uncertainties: editor(
+                &draft.coverage.uncertainties.join("\n"),
+                "Unverified behaviour, one item per line…",
+                3,
+                window,
+                cx,
+            ),
+            check_description: editor("", "Command or check description…", 1, window, cx),
+            check_evidence: editor("", "Result or evidence…", 2, window, cx),
+            payload: editor("", "", 3, window, cx),
+        };
+        let composer_open = draft.anchor.is_some() || !draft.feedback.is_empty();
+        let composer_details =
+            !draft.criteria.is_empty() || !draft.scenario.is_empty() || !draft.sources.is_empty();
+        let owner = cx.entity();
+        let diff_pane = cx.new(|cx| DiffPane {
+            review: owner.downgrade(),
+            _observe: cx.observe(&owner, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            render_count: 0,
+        });
+        let commits_pane = cx.new(|cx| NavigationPane::new(&owner, false, cx));
+        let files_pane = cx.new(|cx| NavigationPane::new(&owner, true, cx));
+        let mut review = Self {
+            composer_open,
+            composer_details,
+            dialog_open: false,
+            collapsed_directories: HashSet::new(),
+            confidence: draft.confidence.min(2),
+            session,
+            exit_code,
+            store,
+            preferences,
+            draft,
+            editors,
+            focus: cx.focus_handle(),
+            files_focus: cx.focus_handle(),
+            subscriptions: vec![],
+            diff_pane,
+            commits_pane,
+            files_pane,
+            files: vec![],
+            file_tree: vec![],
+            file_totals: Default::default(),
+            search_ranges: BTreeMap::new(),
+            selection_pivot: None,
+            drag_selection: None,
+            pending_thread: None,
+            focused_thread: None,
+            rows: vec![],
+            list: ListState::new(0, ListAlignment::Top, px(120.)),
+            horizontal_scroll: ScrollHandle::new(),
+            content_width: 0.,
+            scroll_end_height: px(0.),
+            scope: None,
+            selected_file: None,
+            loading: false,
+            busy: false,
+            generation: 0,
+            tab: 0,
+            error,
+            notice,
+            show_search: false,
+            match_case: false,
+            matches: vec![],
+            match_index: 0,
+            confirm_cancel: false,
+            check_outcome: 2,
+            navigation_filter: Default::default(),
+        };
+        review.focus.focus(window);
+        review
+            .subscriptions
+            .push(cx.on_focus(&review.files_focus, window, |_, _, cx| cx.notify()));
+        review
+            .subscriptions
+            .push(cx.on_blur(&review.files_focus, window, |_, _, cx| cx.notify()));
+        let inputs = [
+            &review.editors.feedback,
+            &review.editors.summary,
+            &review.editors.task,
+            &review.editors.task_criteria,
+            &review.editors.criteria,
+            &review.editors.scenario,
+            &review.editors.sources,
+            &review.editors.uncertainties,
+        ];
+        for input in inputs {
+            review
+                .subscriptions
+                .push(cx.subscribe(input, |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.save_draft(cx);
+                        this.invalidate_composer();
+                        cx.notify();
+                    }
+                }));
+        }
+        review.subscriptions.push(cx.subscribe(
+            &review.editors.filter,
+            |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.navigation_filter =
+                        navigation::Filter::new(&this.editors.filter.read(cx).value());
+                    this.refresh_tree();
+                    cx.notify();
+                }
+            },
+        ));
+        review.subscriptions.push(cx.subscribe(
+            &review.editors.search,
+            |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    this.search(cx);
+                    if let Some(found) = this.matches.first() {
+                        this.list.scroll_to_reveal_item(found.row);
+                    }
+                }
+                InputEvent::PressEnter { secondary } => this.move_match(*secondary, cx),
+                _ => {}
+            },
+        ));
+        review.load_scope(None, cx);
+        review
+    }
+
+    fn capture(&mut self, cx: &App) {
+        self.draft.feedback = self.editors.feedback.read(cx).value().to_string();
+        self.draft.summary = self.editors.summary.read(cx).value().to_string();
+        self.draft.criteria = self.editors.criteria.read(cx).value().to_string();
+        self.draft.scenario = self.editors.scenario.read(cx).value().to_string();
+        self.draft.sources = self.editors.sources.read(cx).value().to_string();
+        self.draft.context = ReviewContext {
+            request: self.editors.task.read(cx).value().to_string(),
+            acceptance_criteria: lines(&self.editors.task_criteria.read(cx).value()),
+        };
+        self.draft.coverage.uncertainties = lines(&self.editors.uncertainties.read(cx).value());
+        self.draft.confidence = self.confidence;
+    }
+
+    fn save_draft(&mut self, cx: &App) {
+        self.capture(cx);
+        if (self.preferences.persist_drafts || self.session.persist_drafts)
+            && let Some(store) = &self.store
+            && let Err(error) = store.save_draft(&self.draft)
+        {
+            self.error = Some(format!("Could not save draft: {error}"));
+        }
+    }
+
+    fn save_preferences(&mut self) {
+        if let Some(store) = &self.store
+            && let Err(error) = store.save_preferences(&self.preferences)
+        {
+            self.error = Some(format!("Could not save preferences: {error}"));
+        }
+    }
+
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        if self.file_tree.is_empty() && !self.files.is_empty() {
+            self.refresh_tree();
+        }
+        let rows = model::review_rows(
+            &self.files,
+            self.preferences.split,
+            &self.draft,
+            self.composer_open,
+            self.scope.as_deref(),
+        );
+        let prefix = self
+            .rows
+            .iter()
+            .zip(&rows)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let suffix = self.rows[prefix..]
+            .iter()
+            .rev()
+            .zip(rows[prefix..].iter().rev())
+            .take_while(|(old, new)| old == new)
+            .count();
+        if prefix + suffix < self.rows.len().max(rows.len()) {
+            self.list.splice(
+                prefix..self.rows.len() - suffix,
+                rows.len() - prefix - suffix,
+            );
+        }
+        self.rows = rows;
+        let longest_line = self
+            .files
+            .iter()
+            .filter(|file| file.expanded)
+            .map(|file| file.presentation.max_columns)
+            .max()
+            .unwrap_or(0);
+        self.content_width =
+            (longest_line as f32 * 7.5 + 120.) * if self.preferences.split { 2. } else { 1. };
+        self.search(cx);
+        cx.notify();
+    }
+
+    fn load_scope(&mut self, scope: Option<String>, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if self.pending_thread.is_some_and(|id| {
+            self.draft
+                .findings
+                .iter()
+                .find(|finding| finding.id == Some(id))
+                .and_then(|finding| finding.anchor.as_ref())
+                .is_some_and(|anchor| anchor.commit_oid != scope)
+        }) {
+            self.pending_thread = None;
+        }
+        self.scope = scope.clone();
+        self.loading = true;
+        self.generation += 1;
+        self.selected_file = None;
+        self.files.clear();
+        self.file_tree.clear();
+        self.file_totals = Default::default();
+        self.selection_pivot = None;
+        self.drag_selection = None;
+        self.rows.clear();
+        self.list.reset(0);
+        let generation = self.generation;
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let files = session::list_changed_files(
+                        &session,
+                        DiffScopeRequest {
+                            commit_oid: scope.clone(),
+                        },
+                    )?;
+                    files
+                        .files
+                        .into_iter()
+                        .map(|file| {
+                            session::get_file_diff(
+                                &session,
+                                FileDiffRequest {
+                                    path: file.file.path,
+                                    commit_oid: scope.clone(),
+                                },
+                            )
+                            .map(FileView::new)
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.loading = false;
+                match loaded {
+                    Ok(files) => {
+                        this.install_scope_files(files, cx);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install_scope_files(&mut self, files: Vec<FileView>, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.files = files;
+        self.refresh_tree();
+        self.restore_marks();
+        self.rebuild(cx);
+        if self.pending_thread.is_some() {
+            self.reveal_pending_thread(cx);
+        } else if !self.files.is_empty() {
+            let target = self
+                .draft
+                .anchor
+                .as_ref()
+                .and_then(|anchor| {
+                    self.files
+                        .iter()
+                        .position(|file| file.diff.file.file.path == anchor.path)
+                })
+                .unwrap_or(0);
+            self.select_file(target, false, cx);
+            if self.composer_open {
+                self.reveal_composer();
+            }
+        }
+    }
+
+    fn restore_marks(&mut self) {
+        let current: HashSet<_> = self
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.diff.file.file.path.clone(),
+                    file.diff.file.revision_oid.clone(),
+                )
+            })
+            .collect();
+        let scope = self.scope.as_deref();
+        self.draft.coverage.viewed_files.retain(|entry| {
+            entry.commit_oid.as_ref().map(|oid| oid.as_str()) != scope
+                || current.contains(&(entry.path.clone(), entry.revision_oid.clone()))
+        });
+        self.draft.coverage.reviewed_files.retain(|entry| {
+            entry.commit_oid.as_ref().map(|oid| oid.as_str()) != scope
+                || current.contains(&(entry.path.clone(), entry.revision_oid.clone()))
+        });
+        if let Some(store) = &self.store {
+            for file in &self.files {
+                match store.reviewed(&file.diff.file, scope) {
+                    Ok(reviewed) => {
+                        let entry = model::coverage_file(&file.diff.file, scope);
+                        model::set_coverage(
+                            &mut self.draft.coverage.reviewed_files,
+                            entry.clone(),
+                            reviewed,
+                        );
+                        if reviewed {
+                            model::set_coverage(&mut self.draft.coverage.viewed_files, entry, true);
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Could not load review marks: {error}"))
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_reviewed(&self, file: usize) -> bool {
+        let entry = model::coverage_file(&self.files[file].diff.file, self.scope.as_deref());
+        self.draft.coverage.reviewed_files.contains(&entry)
+    }
+
+    fn select_file(&mut self, index: usize, scroll: bool, cx: &mut Context<Self>) {
+        if self.files.get(index).is_none() {
+            return;
+        }
+        self.selected_file = Some(index);
+        if !self.files[index].expanded {
+            self.files[index].expanded = true;
+            self.rebuild(cx);
+        }
+        let entry = model::coverage_file(&self.files[index].diff.file, self.scope.as_deref());
+        model::set_coverage(&mut self.draft.coverage.viewed_files, entry, true);
+        if scroll
+            && let Some(row) = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, DiffRow::File(file) if *file == index))
+        {
+            self.list.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+            self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.save_draft(cx);
+        cx.notify();
+    }
+
+    fn toggle_reviewed(&mut self, index: usize, cx: &mut Context<Self>) {
+        let reviewed = !self.is_reviewed(index);
+        self.set_reviewed(index, reviewed);
+        if reviewed && self.files[index].expanded {
+            self.files[index].expanded = false;
+            self.rebuild(cx);
+        }
+        self.save_draft(cx);
+        cx.notify();
+    }
+
+    fn set_reviewed(&mut self, index: usize, reviewed: bool) {
+        let file = &self.files[index].diff.file;
+        let entry = model::coverage_file(file, self.scope.as_deref());
+        model::set_coverage(
+            &mut self.draft.coverage.reviewed_files,
+            entry.clone(),
+            reviewed,
+        );
+        if reviewed {
+            model::set_coverage(&mut self.draft.coverage.viewed_files, entry, true);
+        }
+        if let Some(store) = &self.store
+            && let Err(error) = store.mark_reviewed(file, self.scope.as_deref(), reviewed)
+        {
+            self.error = Some(format!("Could not save review mark: {error}"));
+        }
+    }
+
+    fn go_to_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let finding = &self.draft.findings[index];
+        let Some(id) = finding.id else {
+            self.error = Some("This feedback has no thread ID.".into());
+            cx.notify();
+            return;
+        };
+        let scope = finding
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.commit_oid.clone());
+        let anchored = finding.anchor.is_some();
+        self.dialog_open = false;
+        self.pending_thread = Some(id);
+        self.focus.focus(window);
+        if anchored && scope != self.scope {
+            self.load_scope(scope, cx);
+        } else {
+            self.reveal_pending_thread(cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_pending_thread(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_thread else {
+            return;
+        };
+        let Some(index) = self
+            .draft
+            .findings
+            .iter()
+            .position(|finding| finding.id == Some(id))
+        else {
+            self.pending_thread = None;
+            return;
+        };
+        if let Some(anchor) = &self.draft.findings[index].anchor {
+            let path = anchor.path.clone();
+            let Some(file) = self
+                .files
+                .iter()
+                .position(|file| file.diff.file.file.path == path)
+            else {
+                self.error = Some(format!(
+                    "The thread's file {path} is not present in this scope."
+                ));
+                self.pending_thread = None;
+                return;
+            };
+            self.files[file].expanded = true;
+            self.collapsed_directories
+                .retain(|directory| !path.starts_with(&format!("{directory}/")));
+            self.refresh_tree();
+            self.select_file(file, false, cx);
+        }
+        self.rebuild(cx);
+        let target = self.rows.iter().position(|row| match row {
+            DiffRow::Finding(index) => self.draft.findings[*index].id == Some(id),
+            DiffRow::Composer => self.composer_open && self.draft.editing_id == Some(id),
+            _ => false,
+        });
+        if let Some(item_ix) = target {
+            self.list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+            self.focused_thread = Some(id);
+        } else {
+            self.error =
+                Some("This feedback's original anchor is not present in the selected diff.".into());
+        }
+        self.pending_thread = None;
+        cx.notify();
+    }
+
+    fn begin_line_selection(
+        &mut self,
+        location: (usize, usize, DiffSide, u32),
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let compatible = self.selection_pivot.is_some_and(|(file, hunk, side, _)| {
+            (file, hunk, side) == (location.0, location.1, location.2)
+        });
+        if !extend || !compatible {
+            self.selection_pivot = Some(location);
+        }
+        self.drag_selection = self.selection_pivot;
+        self.extend_line_selection(location, cx);
+    }
+
+    fn extend_line_selection(
+        &mut self,
+        location: (usize, usize, DiffSide, u32),
+        cx: &mut Context<Self>,
+    ) {
+        let Some((file, hunk, side, pivot)) = self.drag_selection else {
+            return;
+        };
+        if (file, hunk, side) != (location.0, location.1, location.2) {
+            return;
+        }
+        let start_line = pivot.min(location.3);
+        let end_line = pivot.max(location.3);
+        if self.draft.anchor.as_ref().is_some_and(|anchor| {
+            anchor.start_line == start_line
+                && anchor.end_line == end_line
+                && anchor.path == self.files[file].diff.file.file.path
+                && anchor.hunk_header == self.files[file].diff.patch.hunks[hunk].header
+                && anchor.side == side
+                && anchor.commit_oid == self.scope
+        }) {
+            return;
+        }
+        self.draft.anchor = Some(DraftAnchor {
+            path: self.files[file].diff.file.file.path.clone(),
+            side,
+            start_line,
+            end_line,
+            hunk_header: self.files[file].diff.patch.hunks[hunk].header.clone(),
+            commit_oid: self.scope.clone(),
+        });
+        self.selected_file = Some(file);
+        cx.notify();
+    }
+
+    fn finish_line_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag_selection.take().is_none() {
+            return;
+        }
+        self.composer_open = true;
+        self.dialog_open = false;
+        self.rebuild(cx);
+        self.reveal_composer();
+        self.focus_feedback(window, cx);
+        self.save_draft(cx);
+        cx.notify();
+    }
+
+    fn expand_context(&mut self, file: usize, hunk: usize, above: bool, cx: &mut Context<Self>) {
+        let chunk = self.files[file].context.entry((hunk, above)).or_default();
+        if chunk.loading {
+            return;
+        }
+        chunk.loading = true;
+        let request = FileContextRequest {
+            path: self.files[file].diff.file.file.path.clone(),
+            commit_oid: self.scope.clone(),
+            hunk_index: hunk,
+            direction: if above {
+                ContextDirection::Above
+            } else {
+                ContextDirection::Below
+            },
+            offset: self.files[file].context[&(hunk, above)].lines.len() as u32,
+            count: 20,
+        };
+        let generation = self.generation;
+        let session = self.session.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = request.path.clone();
+                    session::get_file_context(&session, request).map(|response| {
+                        let mut highlights = BTreeMap::new();
+                        syntax::highlight_lines(&path, &response.lines, &mut highlights);
+                        (response, highlights)
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.generation {
+                    return;
+                }
+                if let Ok((response, highlights)) = &loaded {
+                    this.files[file]
+                        .presentation
+                        .extend_context(&response.lines, highlights);
+                }
+                let chunk = this.files[file].context.get_mut(&(hunk, above)).unwrap();
+                chunk.loading = false;
+                match loaded {
+                    Ok((response, highlights)) => {
+                        chunk.total = Some(response.total_available);
+                        if above {
+                            let mut lines = response.lines;
+                            lines.append(&mut chunk.lines);
+                            chunk.lines = lines;
+                        } else {
+                            chunk.lines.extend(response.lines);
+                        }
+                        this.files[file].highlights.extend(highlights);
+                    }
+                    Err(error) => this.error = Some(error),
+                }
+                this.rebuild(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn search(&mut self, cx: &mut Context<Self>) {
+        self.matches.clear();
+        self.search_ranges.clear();
+        self.match_index = 0;
+        let needle = self.editors.search.read(cx).value().to_string();
+        if needle.is_empty() {
+            cx.notify();
+            return;
+        }
+        for (row_index, row) in self.rows.iter().enumerate() {
+            if let DiffRow::Code { old, new, .. } = row {
+                let cells = if self.preferences.split {
+                    vec![(DiffSide::Old, old.as_ref()), (DiffSide::New, new.as_ref())]
+                } else {
+                    vec![(
+                        if new.is_some() {
+                            DiffSide::New
+                        } else {
+                            DiffSide::Old
+                        },
+                        new.as_ref().or(old.as_ref()),
+                    )]
+                };
+                for (side, line) in cells {
+                    if let Some(line) = line {
+                        for range in literal_matches(&line.content, &needle, self.match_case) {
+                            let range = syntax::display_offset(&line.content, range.start)
+                                ..syntax::display_offset(&line.content, range.end);
+                            self.search_ranges
+                                .entry((row_index, side == DiffSide::Old))
+                                .or_default()
+                                .push((self.matches.len(), range.clone()));
+                            self.matches.push(SearchMatch { row: row_index });
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn move_match(&mut self, backwards: bool, cx: &mut Context<Self>) {
+        if self.matches.is_empty() {
+            return;
+        }
+        self.match_index = if backwards {
+            (self.match_index + self.matches.len() - 1) % self.matches.len()
+        } else {
+            (self.match_index + 1) % self.matches.len()
+        };
+        self.list
+            .scroll_to_reveal_item(self.matches[self.match_index].row);
+        cx.notify();
+    }
+
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_search = true;
+        self.editors.search.read(cx).focus_handle(cx).focus(window);
+        cx.notify();
+    }
+
+    fn add_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture(cx);
+        if self.draft.feedback.trim().is_empty() {
+            self.error = Some("Enter feedback before adding a finding.".into());
+            cx.notify();
+            return;
+        }
+        let observation = self.draft.feedback.trim().to_owned();
+        let title = observation
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("Review finding")
+            .chars()
+            .take(96)
+            .collect();
+        let evidence = if self.draft.scenario.trim().is_empty()
+            && self.draft.sources.trim().is_empty()
+            && self.confidence == 0
+        {
+            None
+        } else {
+            Some(FindingEvidence {
+                confidence: CONFIDENCES[self.confidence],
+                failure_scenario: self.draft.scenario.trim().into(),
+                sources: lines(&self.draft.sources),
+            })
+        };
+        let finding = DraftFinding {
+            id: self.draft.editing_id.or_else(|| Some(Uuid::now_v7())),
+            intent: FindingIntent::Feedback,
+            category: FindingCategory::Other,
+            title,
+            requested_change: observation.clone(),
+            observation,
+            anchor: self.draft.anchor.clone(),
+            acceptance_criteria: lines(&self.draft.criteria),
+            evidence,
+        };
+        match session::build_findings(&self.session, vec![finding.clone()]) {
+            Ok(findings) => {
+                // The same quality gates apply before saving a finding and on final submission.
+                let result = session::build_result(&self.session, Decision::Submit, None, findings);
+                let issues = result.validate();
+                if !issues.is_empty() {
+                    self.error = Some(session::validation_message(issues));
+                    cx.notify();
+                    return;
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(anchor) = &finding.anchor
+            && anchor.commit_oid == self.scope
+            && let Some(index) = self
+                .files
+                .iter()
+                .position(|file| file.diff.file.file.path == anchor.path)
+        {
+            self.set_reviewed(index, false);
+        }
+        if let Some(index) = self
+            .draft
+            .findings
+            .iter()
+            .position(|saved| saved.id == finding.id)
+        {
+            self.draft.findings[index] = finding;
+        } else {
+            self.draft.findings.push(finding);
+        }
+        self.draft.editing_id = None;
+        self.draft.anchor = None;
+        self.composer_open = false;
+        self.selection_pivot = None;
+        self.drag_selection = None;
+        for input in [
+            &self.editors.feedback,
+            &self.editors.criteria,
+            &self.editors.scenario,
+            &self.editors.sources,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.error = None;
+        self.save_draft(cx);
+        self.rebuild(cx);
+    }
+
+    fn request(&mut self, cx: &App) -> FinalizeRequest {
+        self.capture(cx);
+        FinalizeRequest {
+            summary: Some(self.draft.summary.clone()),
+            findings: self.draft.findings.clone(),
+            context: Some(self.draft.context.clone()),
+            coverage: Some(self.draft.coverage.clone()),
+        }
+    }
+
+    fn finish(&mut self, submit: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.capture(cx);
+        if submit && !self.draft.feedback.trim().is_empty() {
+            self.error =
+                Some("Add your draft feedback as a finding, or clear it before submitting.".into());
+            cx.notify();
+            return;
+        }
+        self.save_draft(cx);
+        let request = self.request(cx);
+        let session = self.session.clone();
+        self.busy = true;
+        self.confirm_cancel = false;
+        self.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = if submit {
+                        session::submission_result(&session, request)?
+                    } else {
+                        session::build_result(&session, Decision::Cancel, None, vec![])
+                    };
+                    let issues = result.validate();
+                    if !issues.is_empty() {
+                        return Err(session::validation_message(issues));
+                    }
+                    session::persist_result(&session, &result)
+                        .map_err(|error| error.to_string())?;
+                    Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(()) => {
+                        if submit
+                            && let Some(store) = &this.store
+                            && let Err(error) = store.clear_draft()
+                        {
+                            eprintln!("peeker: could not clear submitted draft: {error}");
+                        }
+                        this.session.completed.store(true, Ordering::SeqCst);
+                        this.exit_code
+                            .store(if submit { 0 } else { 2 }, Ordering::SeqCst);
+                        cx.quit();
+                    }
+                    Err(error) => {
+                        this.error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn request_cancel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.save_draft(cx);
+        if !self.draft.findings.is_empty()
+            || !self.draft.feedback.trim().is_empty()
+            || !self.draft.summary.trim().is_empty()
+        {
+            self.confirm_cancel = true;
+            cx.notify();
+        } else {
+            self.finish(false, cx);
+        }
+    }
+
+    fn change_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.light = !self.preferences.light;
+        apply_theme(&self.preferences, window, cx);
+        self.save_preferences();
+        cx.notify();
+    }
+    fn change_split(&mut self, cx: &mut Context<Self>) {
+        self.preferences.split = !self.preferences.split;
+        self.save_preferences();
+        self.rebuild(cx);
+        self.list.reset(self.rows.len());
+    }
+    fn change_wrap(&mut self, cx: &mut Context<Self>) {
+        self.preferences.wrap = !self.preferences.wrap;
+        self.save_preferences();
+        self.rebuild(cx);
+        self.list.reset(self.rows.len());
+    }
+
+    fn set_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = index;
+        self.dialog_open = true;
+        if index == 4 {
+            let request = self.request(cx);
+            let payload = match session::submission_result(&self.session, request) {
+                Ok(result) => serde_json::to_string_pretty(&result).unwrap(),
+                Err(error) => format!("Review cannot be submitted yet:\n{error}"),
+            };
+            self.editors
+                .payload
+                .update(cx, |input, cx| input.set_value(payload, window, cx));
+        }
+        cx.notify();
+    }
+}
+
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn literal_matches(haystack: &str, needle: &str, match_case: bool) -> Vec<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return vec![];
+    }
+    if match_case {
+        return haystack
+            .match_indices(needle)
+            .map(|(start, text)| start..start + text.len())
+            .collect();
+    }
+    // Keep byte coordinates in the original UTF-8 string, including expanding case folds.
+    let mut folded = String::new();
+    let mut offsets = Vec::new();
+    for (index, ch) in haystack.char_indices() {
+        for lower in ch.to_lowercase() {
+            let start = folded.len();
+            folded.push(lower);
+            offsets.extend(std::iter::repeat_n(
+                (index, index + ch.len_utf8()),
+                folded.len() - start,
+            ));
+        }
+    }
+    let needle = needle.to_lowercase();
+    folded
+        .match_indices(&needle)
+        .map(|(start, text)| offsets[start].0..offsets[start + text.len() - 1].1)
+        .collect()
+}
+
+fn status(status: ChangeStatus) -> &'static str {
+    match status {
+        ChangeStatus::Added => "A",
+        ChangeStatus::Modified => "M",
+        ChangeStatus::Deleted => "D",
+        ChangeStatus::Renamed => "R",
+        ChangeStatus::Copied => "C",
+        ChangeStatus::TypeChanged => "T",
+        ChangeStatus::Unmerged => "U",
+        ChangeStatus::Unknown => "?",
+    }
+}
+fn short(oid: &str) -> &str {
+    &oid[..oid.len().min(8)]
+}
+fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().text_size(px(11.)).child(label))
+        .child(Input::new(input).small())
+}
+
+impl Review {
+    fn render_diff_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let p = Palette::new(self.preferences.light);
+        let body = match row {
+            DiffRow::File(file) => {
+                let view = &self.files[file];
+                let path = Path::new(&view.diff.file.file.path);
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&view.diff.file.file.path)
+                    .to_owned();
+                let parent = path
+                    .parent()
+                    .and_then(|path| path.to_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let header = div()
+                    .id(("diff-header", file))
+                    .debug_selector(move || format!("diff-file-header-{file}"))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(36.))
+                    .px_2()
+                    .bg(if self.selected_file == Some(file) {
+                        p.background.blend(p.text.opacity(0.1))
+                    } else {
+                        p.background
+                    })
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded_t_md()
+                    .when(!view.expanded, |header| header.rounded_b_md())
+                    .child(
+                        div()
+                            .id(("fold-file", file))
+                            .debug_selector(move || format!("diff-file-toggle-{file}"))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected_file = Some(file);
+                                this.files[file].expanded = !this.files[file].expanded;
+                                this.focus.focus(window);
+                                this.rebuild(cx);
+                            }))
+                            .child(
+                                Icon::new(if view.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size_3()
+                                .text_color(p.muted),
+                            )
+                            .child(Icon::new(IconName::File).size_3().text_color(p.accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(p.muted)
+                                    .child(parent),
+                            ),
+                    )
+                    .child(render_stats(view.presentation.stats, true, p))
+                    .child(
+                        Button::new(("header-reviewed", file))
+                            .debug_selector(move || format!("mark-reviewed-{file}"))
+                            .ghost()
+                            .small()
+                            .label(if self.is_reviewed(file) {
+                                "✓ Reviewed"
+                            } else {
+                                "Mark Reviewed"
+                            })
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_reviewed(file, cx)),
+                            ),
+                    );
+                return div()
+                    .px_3()
+                    .pt_3()
+                    .when(!view.expanded, |card| card.pb_3())
+                    .child(header)
+                    .into_any_element();
+            }
+            DiffRow::FileEnd => {
+                return div()
+                    .px_3()
+                    .pb_3()
+                    .child(
+                        div()
+                            .h(px(7.))
+                            .w_full()
+                            .rounded_b_md()
+                            .border_x_1()
+                            .border_b_1()
+                            .border_color(p.border),
+                    )
+                    .into_any_element();
+            }
+            DiffRow::ScrollEnd => {
+                return div().h(self.scroll_end_height).w_full().into_any_element();
+            }
+            DiffRow::Hunk { file, hunk } => {
+                let section = &self.files[file].diff.patch.hunks[hunk];
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child(format!(
+                        "Section {} · lines {}–{}",
+                        hunk + 1,
+                        section.new_start.max(section.old_start),
+                        section
+                            .new_start
+                            .saturating_add(section.new_lines.saturating_sub(1))
+                            .max(
+                                section
+                                    .old_start
+                                    .saturating_add(section.old_lines.saturating_sub(1))
+                            )
+                    ))
+                    .into_any_element()
+            }
+            DiffRow::Gap { file, hunk, above } => {
+                let loading = self.files[file]
+                    .context
+                    .get(&(hunk, above))
+                    .is_some_and(|chunk| chunk.loading);
+                let remaining = model::gap_lines(&self.files[file], hunk, above);
+                let label = if loading {
+                    "Loading context…".into()
+                } else {
+                    remaining
+                        .map(|count| format!("{count} unmodified lines"))
+                        .unwrap_or_else(|| "More unmodified lines".into())
+                };
+                div()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        div()
+                            .id((
+                                if above {
+                                    "context-above"
+                                } else {
+                                    "context-below"
+                                },
+                                index,
+                            ))
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(26.))
+                            .px_2()
+                            .rounded_md()
+                            .bg(p.raised)
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !loading {
+                                    this.expand_context(file, hunk, above, cx);
+                                }
+                            }))
+                            .child(label)
+                            .child(if above { "↑ Expand" } else { "↓ Expand" }),
+                    )
+                    .into_any_element()
+            }
+            DiffRow::Code {
+                file,
+                hunk,
+                old,
+                new,
+                anchorable,
+            } => {
+                if self.preferences.split {
+                    div()
+                        .flex()
+                        .w_full()
+                        .child(self.render_code_cell(
+                            index,
+                            file,
+                            hunk,
+                            DiffSide::Old,
+                            old,
+                            anchorable,
+                            true,
+                            cx,
+                        ))
+                        .child(self.render_code_cell(
+                            index,
+                            file,
+                            hunk,
+                            DiffSide::New,
+                            new,
+                            anchorable,
+                            true,
+                            cx,
+                        ))
+                        .into_any_element()
+                } else {
+                    let side = if new.is_some() {
+                        DiffSide::New
+                    } else {
+                        DiffSide::Old
+                    };
+                    self.render_code_cell(
+                        index,
+                        file,
+                        hunk,
+                        side,
+                        new.or(old),
+                        anchorable,
+                        false,
+                        cx,
+                    )
+                }
+            }
+            DiffRow::Composer => {
+                let form = self.render_composer(cx);
+                if self.draft.anchor.is_none() {
+                    return form;
+                }
+                form
+            }
+            DiffRow::Finding(finding) => {
+                let thread = self.render_inline_finding(finding, cx);
+                if self.draft.findings[finding].anchor.is_none() {
+                    return thread;
+                }
+                thread
+            }
+            DiffRow::Message(message) => div()
+                .p_4()
+                .text_color(p.muted)
+                .child(message)
+                .into_any_element(),
+        };
+        div()
+            .px_3()
+            .child(
+                div()
+                    .w_full()
+                    .border_x_1()
+                    .border_color(p.border)
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_code_cell(
+        &self,
+        row: usize,
+        file: usize,
+        hunk: usize,
+        side: DiffSide,
+        line: Option<Arc<PatchLine>>,
+        anchorable: bool,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let mut cell = div()
+            .id((
+                if side == DiffSide::Old {
+                    "old-line"
+                } else {
+                    "new-line"
+                },
+                row,
+            ))
+            .relative()
+            .flex()
+            .min_h(px(CODE_LINE_HEIGHT))
+            .min_w_0()
+            .line_height(px(CODE_LINE_HEIGHT))
+            .text_size(px(CODE_TEXT_SIZE))
+            .font(CODE_FONT.clone())
+            .when(split, |cell| {
+                cell.w(relative(0.5)).when(side == DiffSide::Old, |cell| {
+                    cell.border_r_1().border_color(p.border_subtle)
+                })
+            })
+            .when(!split, |cell| cell.w_full());
+        if let Some(line) = line {
+            let number = match side {
+                DiffSide::Old => line.old_line,
+                DiffSide::New => line.new_line,
+            };
+            let selected = self.draft.anchor.as_ref().is_some_and(|anchor| {
+                anchor.path == self.files[file].diff.file.file.path
+                    && anchor.commit_oid == self.scope
+                    && anchor.side == side
+                    && anchor.hunk_header == self.files[file].diff.patch.hunks[hunk].header
+                    && number.is_some_and(|number| {
+                        (anchor.start_line..=anchor.end_line).contains(&number)
+                    })
+            });
+            let background = if selected {
+                p.selected
+            } else {
+                match line.kind {
+                    PatchLineKind::Addition => p.added_bg,
+                    PatchLineKind::Deletion => p.deleted_bg,
+                    _ => p.background,
+                }
+            };
+            let number_color = match line.kind {
+                PatchLineKind::Addition => p.added,
+                PatchLineKind::Deletion => p.diff_removed,
+                _ => p.code_muted,
+            };
+            let digits = (self.files[file].presentation.max_line.max(1).ilog10() + 1).max(3);
+            let gutter_width = (CODE_DIGIT_WIDTH * (digits + 3) as f32).round();
+            let prepared = number.and_then(|number| {
+                self.files[file]
+                    .presentation
+                    .lines
+                    .get(&(side == DiffSide::Old, number))
+            });
+            let content: SharedString = prepared
+                .map(|line| line.text.clone())
+                .unwrap_or_else(|| line.content.clone().into());
+            let base = prepared
+                .map(|line| {
+                    if self.preferences.light {
+                        &line.light
+                    } else {
+                        &line.dark
+                    }
+                })
+                .cloned()
+                .unwrap_or_default();
+            let highlights =
+                if let Some(matches) = self.search_ranges.get(&(row, side == DiffSide::Old)) {
+                    combine_highlights(
+                        base,
+                        matches.iter().map(|(index, range)| {
+                            (
+                                range.clone(),
+                                HighlightStyle {
+                                    background_color: Some(
+                                        rgb(if *index == self.match_index {
+                                            0x9b712f
+                                        } else {
+                                            0x665434
+                                        })
+                                        .into(),
+                                    ),
+                                    color: Some(rgb(0xffffff).into()),
+                                    ..Default::default()
+                                },
+                            )
+                        }),
+                    )
+                    .collect()
+                } else {
+                    base
+                };
+            cell = cell
+                .bg(background)
+                .when(
+                    matches!(line.kind, PatchLineKind::Addition | PatchLineKind::Deletion),
+                    |cell| {
+                        cell.child(div().absolute().left_0().top_0().bottom_0().w(px(4.)).bg(
+                            if line.kind == PatchLineKind::Deletion {
+                                pattern_slash(p.diff_removed, 2., 2.)
+                            } else {
+                                p.added.into()
+                            },
+                        ))
+                    },
+                )
+                .child(
+                    div()
+                        .w(px(gutter_width))
+                        .flex_shrink_0()
+                        .text_right()
+                        .pr(px(CODE_DIGIT_WIDTH))
+                        .text_color(number_color)
+                        .child(number.map(|line| line.to_string()).unwrap_or_default()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(8.))
+                        .when(!self.preferences.wrap, |text| text.whitespace_nowrap())
+                        .child(StyledText::new(content).with_highlights(highlights)),
+                );
+            if anchorable && let Some(number) = number {
+                cell = cell
+                    .debug_selector(move || {
+                        format!(
+                            "code-{file}-{hunk}-{}-{number}",
+                            if side == DiffSide::Old { "old" } else { "new" }
+                        )
+                    })
+                    .when(file == 0 && side == DiffSide::New && number == 1, |cell| {
+                        cell.debug_selector(|| "feedback-line".into())
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.begin_line_selection(
+                                (file, hunk, side, number),
+                                event.modifiers.shift,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left) {
+                            this.extend_line_selection((file, hunk, side, number), cx);
+                        }
+                    }));
+            }
+        } else {
+            cell = cell.bg(pattern_slash(p.border_subtle, 1., 6.));
+        }
+        cell.into_any_element()
+    }
+
+    fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .bg(p.background)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div().text_size(px(12.)).child(
+                            self.scope
+                                .as_deref()
+                                .map(|oid| format!("Commit {}", short(oid)))
+                                .unwrap_or_else(|| "All commits · combined diff".into()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("split")
+                                    .small()
+                                    .ghost()
+                                    .label("Split")
+                                    .selected(self.preferences.split)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.preferences.split {
+                                            this.change_split(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("unified")
+                                    .small()
+                                    .ghost()
+                                    .label("Unified")
+                                    .selected(!self.preferences.split)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if this.preferences.split {
+                                            this.change_split(cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("wrap")
+                                    .small()
+                                    .ghost()
+                                    .label("Wrap")
+                                    .selected(self.preferences.wrap)
+                                    .on_click(cx.listener(|this, _, _, cx| this.change_wrap(cx))),
+                            )
+                            .child(Button::new("find").small().ghost().label("Find").on_click(
+                                cx.listener(|this, _, window, cx| this.open_search(window, cx)),
+                            )),
+                    ),
+            );
+        if self.show_search {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.editors.search).small()),
+                    )
+                    .child(
+                        Button::new("case")
+                            .label("Aa")
+                            .small()
+                            .ghost()
+                            .selected(self.match_case)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.match_case = !this.match_case;
+                                this.search(cx);
+                            })),
+                    )
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(format!(
+                        "{}/{}",
+                        if self.matches.is_empty() {
+                            0
+                        } else {
+                            self.match_index + 1
+                        },
+                        self.matches.len()
+                    )))
+                    .child(
+                        Button::new("prev-match")
+                            .label("↑")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| this.move_match(true, cx))),
+                    )
+                    .child(
+                        Button::new("next-match")
+                            .label("↓")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| this.move_match(false, cx))),
+                    )
+                    .child(
+                        Button::new("close-search")
+                            .label("×")
+                            .small()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_search = false;
+                                this.focus.focus(window);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if self.loading {
+            panel = panel.child(
+                div()
+                    .p_6()
+                    .text_color(p.muted)
+                    .child("Loading immutable Git diff…"),
+            );
+        } else if self.rows.is_empty() {
+            panel = panel.child(
+                div()
+                    .p_6()
+                    .text_color(p.muted)
+                    .child("No changed files in this scope."),
+            );
+        } else {
+            let viewport_height = self.list.viewport_bounds().size.height;
+            self.scroll_end_height = (viewport_height - px(48.)).max(px(0.));
+            let list_state = self.list.clone();
+            let end_row = self.rows.len() - 1;
+            let pane = self.diff_pane.downgrade();
+            panel = panel.child(
+                div()
+                    .debug_selector(|| "diff-viewport".into())
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("diff-horizontal-scroll")
+                            .size_full()
+                            .when(!self.preferences.wrap, |viewport| {
+                                viewport
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.horizontal_scroll)
+                            })
+                            .when(self.preferences.wrap, |viewport| viewport.overflow_hidden())
+                            .child(
+                                list(
+                                    self.list.clone(),
+                                    cx.processor(|this, index, _, cx| {
+                                        this.render_diff_row(index, cx)
+                                    }),
+                                )
+                                .size_full()
+                                .when(!self.preferences.wrap, |list| {
+                                    list.min_w(px(self.content_width))
+                                }),
+                            ),
+                    )
+                    .child(
+                        canvas(
+                            move |_, _, cx| {
+                                if list_state.viewport_bounds().size.height != viewport_height
+                                    && let Some(pane) = pane.upgrade()
+                                {
+                                    list_state.splice(end_row..end_row + 1, 1);
+                                    cx.notify(pane.entity_id());
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute(),
+                    )
+                    .child(Scrollbar::vertical(&self.list))
+                    .when(!self.preferences.wrap, |container| {
+                        container.child(Scrollbar::horizontal(&self.horizontal_scroll))
+                    }),
+            );
+        }
+        panel.into_any_element()
+    }
+}
+
+impl Review {
+    fn render_coverage(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let viewed = self
+            .draft
+            .coverage
+            .viewed_files
+            .iter()
+            .filter(|file| {
+                file.commit_oid.as_ref().map(|oid| oid.as_str()) == self.scope.as_deref()
+            })
+            .count();
+        let reviewed = (0..self.files.len())
+            .filter(|index| self.is_reviewed(*index))
+            .count();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .child(format!(
+                "{reviewed}/{} files reviewed · {viewed} viewed",
+                self.files.len()
+            ))
+            .child(div().text_size(px(11.)).text_color(p.muted).child(
+                "Viewing a file does not mark it reviewed. Use the file’s review control or F8.",
+            ))
+            .child(field("UNVERIFIED BEHAVIOUR", &self.editors.uncertainties))
+            .child(div().h(px(1.)).bg(p.border))
+            .child("Record a check")
+            .child(field("CHECK DESCRIPTION", &self.editors.check_description))
+            .child(field("RESULT / EVIDENCE", &self.editors.check_evidence));
+        let mut outcomes = div().flex().gap_1();
+        for (index, label) in ["Passed", "Failed", "Not run"].iter().enumerate() {
+            outcomes = outcomes.child(
+                Button::new(("check-outcome", index))
+                    .small()
+                    .ghost()
+                    .label(*label)
+                    .selected(self.check_outcome == index)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.check_outcome = index;
+                        cx.notify();
+                    })),
+            );
+        }
+        panel = panel.child(outcomes).child(Button::new("add-check").small().label("Add check").on_click(cx.listener(|this, _, window, cx| {
+            let description = this.editors.check_description.read(cx).value().trim().to_owned();
+            let evidence = this.editors.check_evidence.read(cx).value().trim().to_owned();
+            if description.is_empty() || (this.check_outcome != 2 && evidence.is_empty()) {
+                this.error = Some("A check needs a description and evidence for a passed or failed outcome.".into()); cx.notify(); return;
+            }
+            this.draft.coverage.checks.push(ReviewCheck { description, evidence, outcome: [CheckOutcome::Passed, CheckOutcome::Failed, CheckOutcome::NotRun][this.check_outcome] });
+            for input in [&this.editors.check_description, &this.editors.check_evidence] { input.update(cx, |input, cx| input.set_value("", window, cx)); }
+            this.save_draft(cx); cx.notify();
+        }))).child(div().text_size(px(11.)).text_color(p.muted).child("Checks record reviewer evidence. Peeker does not execute commands."));
+        for (index, check) in self.draft.coverage.checks.iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .p_2()
+                    .bg(p.raised)
+                    .rounded_md()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .child(format!("{:?}", check.outcome))
+                            .child(
+                                Button::new(("delete-check", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.draft.coverage.checks.remove(index);
+                                        this.save_draft(cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(check.description.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(check.evidence.clone()),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn render_round(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let round = session::get_session(&self.session).round;
+        let mut panel = div().flex().flex_col().gap_3().p_3();
+        if let Some(round) = round {
+            let journal = round.journal_path.clone();
+            panel = panel
+                .child(format!("Review round {}", round.number))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(format!("Session {}", round.session_id)),
+                )
+                .child(
+                    Button::new("copy-journal")
+                        .small()
+                        .label("Copy journal path")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(journal.clone()))
+                        }),
+                )
+                .child(div().text_size(px(11.)).text_color(p.muted).child(
+                    "Agent responses remain proposals until the reviewer checks the new code.",
+                ));
+            if round.findings.is_empty() {
+                panel = panel.child("No findings carried from an earlier review.");
+            }
+            for carried in round.findings {
+                let mut card = div()
+                    .p_3()
+                    .bg(p.raised)
+                    .rounded_md()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.accent)
+                            .child(format!("{:?} · Feedback", carried.state)),
+                    )
+                    .child(carried.finding.title)
+                    .child(carried.finding.observation);
+                if let Some(anchor) = carried.finding.anchor {
+                    card = card.child(div().text_size(px(11.)).text_color(p.muted).child(format!(
+                        "{}:{}–{}",
+                        match anchor.file.new_path.or(anchor.file.old_path) {
+                            Some(peeker::domain::GitPath::Utf8(path)) => path,
+                            _ => "file".into(),
+                        },
+                        anchor.start_line,
+                        anchor.end_line
+                    )));
+                }
+                if let Some(resolution) = carried.resolution {
+                    card = card
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.accent)
+                                .child(format!("{:?}", resolution.disposition)),
+                        )
+                        .child(resolution.explanation)
+                        .child(format!("Next: {}", resolution.next_action));
+                    for check in resolution.checks {
+                        card = card.child(div().text_size(px(11.)).text_color(p.muted).child(
+                            format!(
+                                "{} · exit {} · {}",
+                                check.command.join(" "),
+                                check.exit_code,
+                                check.output
+                            ),
+                        ));
+                    }
+                    for criterion in resolution.unresolved_criteria {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.deleted)
+                                .child(format!("Unresolved: {criterion}")),
+                        );
+                    }
+                }
+                panel = panel.child(card);
+            }
+        }
+        panel.into_any_element()
+    }
+}
+
+impl Review {
+    fn focus_feedback(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let feedback = self.editors.feedback.clone();
+        cx.defer_in(window, move |_, window, cx| {
+            feedback.update(cx, |input, cx| input.focus(window, cx));
+        });
+    }
+
+    fn invalidate_composer(&self) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Composer))
+        {
+            self.list.splice(index..index + 1, 1);
+        }
+    }
+
+    fn reveal_composer(&self) {
+        if let Some(index) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Composer))
+        {
+            self.list.scroll_to_reveal_item(index);
+        }
+    }
+
+    fn general_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture(cx);
+        if self.composer_open
+            && self.draft.anchor.is_some()
+            && !self.draft.feedback.trim().is_empty()
+        {
+            self.error = Some(
+                "Save or cancel your current inline feedback before starting a general thread."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.draft.anchor = None;
+        self.draft.editing_id = None;
+        self.composer_open = true;
+        self.dialog_open = false;
+        self.rebuild(cx);
+        self.reveal_composer();
+        self.focus_feedback(window, cx);
+    }
+
+    fn resume_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(anchor) = &self.draft.anchor {
+            let scope = anchor.commit_oid.clone();
+            if scope != self.scope {
+                self.load_scope(scope, cx);
+            } else if let Some(file) = self
+                .files
+                .iter()
+                .position(|file| file.diff.file.file.path == anchor.path)
+            {
+                self.select_file(file, false, cx);
+            }
+        }
+        self.dialog_open = false;
+        self.rebuild(cx);
+        self.reveal_composer();
+        self.focus_feedback(window, cx);
+    }
+
+    fn cancel_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_open = false;
+        self.selection_pivot = None;
+        self.drag_selection = None;
+        self.draft.anchor = None;
+        self.draft.editing_id = None;
+        for input in [
+            &self.editors.feedback,
+            &self.editors.criteria,
+            &self.editors.scenario,
+            &self.editors.sources,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.focus.focus(window);
+        self.save_draft(cx);
+        self.rebuild(cx);
+    }
+
+    fn edit_finding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture(cx);
+        if self.composer_open && !self.draft.feedback.trim().is_empty() {
+            self.error =
+                Some("Save or cancel your current feedback before editing another thread.".into());
+            cx.notify();
+            return;
+        }
+        let finding = self.draft.findings[index].clone();
+        self.draft.editing_id = finding.id;
+        self.draft.anchor = finding.anchor;
+        self.confidence = finding
+            .evidence
+            .as_ref()
+            .and_then(|evidence| {
+                CONFIDENCES
+                    .iter()
+                    .position(|confidence| *confidence == evidence.confidence)
+            })
+            .unwrap_or(0);
+        let evidence = finding.evidence;
+        let values = [
+            (&self.editors.feedback, finding.observation),
+            (
+                &self.editors.criteria,
+                finding.acceptance_criteria.join("\n"),
+            ),
+            (
+                &self.editors.scenario,
+                evidence
+                    .as_ref()
+                    .map(|evidence| evidence.failure_scenario.clone())
+                    .unwrap_or_default(),
+            ),
+            (
+                &self.editors.sources,
+                evidence
+                    .map(|evidence| evidence.sources.join("\n"))
+                    .unwrap_or_default(),
+            ),
+        ];
+        for (input, value) in values {
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.composer_open = true;
+        self.resume_prompt(window, cx);
+        self.save_draft(cx);
+    }
+
+    fn submit_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open && self.tab == 0 {
+            self.finish(true, cx);
+        } else if self.composer_open && !self.dialog_open {
+            self.add_finding(window, cx);
+        } else {
+            self.set_tab(0, window, cx);
+        }
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let title = match &self.draft.anchor {
+            Some(anchor) => format!(
+                "Feedback · {}:{}{} · {} side",
+                anchor.path,
+                anchor.start_line,
+                if anchor.start_line == anchor.end_line {
+                    String::new()
+                } else {
+                    format!("–{}", anchor.end_line)
+                },
+                if anchor.side == DiffSide::Old {
+                    "old"
+                } else {
+                    "new"
+                }
+            ),
+            None => "General feedback on this review".into(),
+        };
+        let mut form = div()
+            .debug_selector(|| "inline-feedback-prompt".into())
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .w_full()
+            .max_w(px(1000.))
+            .bg(p.panel)
+            .rounded_md()
+            .border_1()
+            .border_color(p.accent)
+            .child(div().text_size(px(12.)).text_color(p.accent).child(title));
+        form = form.child(Input::new(&self.editors.feedback).small());
+        if self.composer_details {
+            form = form
+                .child(field("ACCEPTANCE CRITERIA", &self.editors.criteria))
+                .child(field("FAILURE SCENARIO", &self.editors.scenario))
+                .child(field("SOURCES / EVIDENCE", &self.editors.sources));
+            let mut confidence = div().flex().gap_1();
+            for (index, label) in CONFIDENCE_LABELS.iter().enumerate() {
+                confidence = confidence.child(
+                    Button::new(("confidence", index))
+                        .small()
+                        .ghost()
+                        .label(*label)
+                        .selected(self.confidence == index)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confidence = index;
+                            this.save_draft(cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            form = form.child(confidence);
+        }
+        form = form.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Button::new("feedback-details")
+                        .small()
+                        .ghost()
+                        .label(if self.composer_details {
+                            "Hide details"
+                        } else {
+                            "Evidence & criteria"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.composer_details = !this.composer_details;
+                            this.invalidate_composer();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(10.)).text_color(p.muted).child(
+                            if cfg!(target_os = "macos") {
+                                "⌘↵ Save"
+                            } else {
+                                "Ctrl+Enter Save"
+                            },
+                        ))
+                        .child(
+                            Button::new("cancel-feedback")
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_prompt(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("save-feedback")
+                                .small()
+                                .primary()
+                                .label(if self.draft.editing_id.is_some() {
+                                    "Save changes"
+                                } else {
+                                    "Add feedback"
+                                })
+                                .disabled(self.busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.add_finding(window, cx)),
+                                ),
+                        ),
+                ),
+        );
+        div()
+            .w_full()
+            .px_4()
+            .py_3()
+            .font_family(UI_FONT_FAMILY)
+            .text_size(px(13.))
+            .child(form)
+            .into_any_element()
+    }
+
+    fn render_inline_finding(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let finding = &self.draft.findings[index];
+        let mut thread = div()
+            .debug_selector(|| "saved-feedback-thread".into())
+            .w_full()
+            .max_w(px(1000.))
+            .p_3()
+            .bg(p.panel)
+            .rounded_md()
+            .border_1()
+            .border_color(
+                if self.focused_thread.is_some() && self.focused_thread == finding.id {
+                    p.accent
+                } else {
+                    p.border
+                },
+            )
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(p.accent)
+                            .text_size(px(11.))
+                            .child("You · Feedback"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("edit-feedback", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Edit")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_finding(index, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("remove-feedback", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.draft.findings.remove(index);
+                                        this.save_draft(cx);
+                                        this.rebuild(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(finding.observation.clone());
+        for criterion in &finding.acceptance_criteria {
+            thread = thread.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child(format!("• {criterion}")),
+            );
+        }
+        if let Some(evidence) = &finding.evidence {
+            if !evidence.failure_scenario.is_empty() {
+                thread = thread.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(format!("Scenario: {}", evidence.failure_scenario)),
+                );
+            }
+            for source in &evidence.sources {
+                thread = thread.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.muted)
+                        .child(source.clone()),
+                );
+            }
+        }
+        div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .font_family(UI_FONT_FAMILY)
+            .text_size(px(13.))
+            .child(thread)
+            .into_any_element()
+    }
+
+    fn filter_matches_scope(&self) -> bool {
+        let snapshot = &self.session.snapshot;
+        self.navigation_filter.matches(&[
+            &navigation::repository_name(snapshot),
+            &navigation::branch_name(snapshot),
+        ]) || snapshot.commits.iter().any(|commit| {
+            self.scope.as_deref() == Some(commit.oid.as_str())
+                && self.navigation_filter.matches_commit(commit)
+        })
+    }
+
+    fn clear_navigation_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors
+            .filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.navigation_filter = Default::default();
+        self.refresh_tree();
+        cx.notify();
+    }
+
+    fn navigate_crumb(
+        &mut self,
+        target: navigation::CrumbTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_navigation_filter(window, cx);
+        self.focus.focus(window);
+        match target {
+            navigation::CrumbTarget::AllCommits => {
+                if self.scope.is_some() {
+                    self.load_scope(None, cx);
+                } else if !self.files.is_empty() {
+                    self.select_file(0, true, cx);
+                }
+            }
+            navigation::CrumbTarget::Commit(oid) => {
+                if self.scope.as_deref() != Some(oid.as_str()) {
+                    self.load_scope(Some(oid), cx);
+                } else if let Some(file) = self.selected_file {
+                    self.select_file(file, true, cx);
+                }
+            }
+            navigation::CrumbTarget::File(index) => {
+                if let Some(file) = self.files.get(index) {
+                    let path = &file.diff.file.file.path;
+                    self.collapsed_directories
+                        .retain(|directory| !path.starts_with(&format!("{directory}/")));
+                    self.refresh_tree();
+                    self.select_file(index, true, cx);
+                }
+            }
+        }
+    }
+
+    fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let selected = self.selected_file.and_then(|index| {
+            self.files
+                .get(index)
+                .map(|file| (index, file.diff.file.file.path.as_str()))
+        });
+        let crumbs =
+            navigation::breadcrumbs(&self.session.snapshot, self.scope.as_deref(), selected);
+        let mut trail = div()
+            .debug_selector(|| "navigation-crumbs".into())
+            .flex()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden();
+        for (index, crumb) in crumbs.into_iter().enumerate() {
+            if index > 0 {
+                trail = trail.child(
+                    Icon::new(IconName::ChevronRight)
+                        .size_3()
+                        .text_color(p.muted)
+                        .flex_shrink_0(),
+                );
+            }
+            trail = trail.child(
+                div()
+                    .debug_selector(move || format!("navigation-crumb-{index}"))
+                    .min_w_0()
+                    .max_w(px(if index == 1 { 125. } else { 240. }))
+                    .overflow_hidden()
+                    .child(
+                        Button::new(("navigation-crumb", index))
+                            .small()
+                            .ghost()
+                            .label(crumb.label)
+                            .tooltip(crumb.tooltip)
+                            .max_w_full()
+                            .overflow_hidden()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.navigate_crumb(crumb.target.clone(), window, cx);
+                            })),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .h(px(40.))
+            .flex_shrink_0()
+            .items_center()
+            .gap_2()
+            .pr_3()
+            .bg(p.canvas)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h_full()
+                    .flex_shrink_0()
+                    .w(px(self.preferences.sidebar_width + 16. - WORKSPACE_GAP))
+                    .pr_2()
+                    .child(
+                        div()
+                            .w(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
+                            .h_full()
+                            .flex_shrink_0()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "navigation-filter".into())
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.editors.filter).small().cleanable(true)),
+                    ),
+            )
+            .child(trail)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(12.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                Button::new("theme")
+                    .small()
+                    .ghost()
+                    .label(if self.preferences.light {
+                        "Dark"
+                    } else {
+                        "Light"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.change_theme(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn thread_entries(&self) -> Vec<ThreadEntry> {
+        let scope_matches = self.filter_matches_scope();
+        let mut entries: Vec<_> = self
+            .draft
+            .findings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, finding)| {
+                let path = finding
+                    .anchor
+                    .as_ref()
+                    .map(|anchor| anchor.path.as_str())
+                    .unwrap_or("General feedback");
+                let editing = finding.id.is_some() && finding.id == self.draft.editing_id;
+                let text = if editing {
+                    &self.draft.feedback
+                } else {
+                    &finding.observation
+                };
+                (scope_matches
+                    || self
+                        .navigation_filter
+                        .matches(&[path, text, &finding.title]))
+                .then_some(ThreadEntry::Finding(index))
+            })
+            .collect();
+        if self.composer_open && self.draft.editing_id.is_none() {
+            let path = self
+                .draft
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.path.as_str())
+                .unwrap_or("General feedback");
+            if scope_matches
+                || self
+                    .navigation_filter
+                    .matches(&[path, &self.draft.feedback, "Draft"])
+            {
+                entries.push(ThreadEntry::Draft);
+            }
+        }
+        entries
+    }
+
+    fn render_thread_row(&self, entry: ThreadEntry, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let (text, anchor, selected, draft, id) = match entry {
+            ThreadEntry::Finding(index) => {
+                let finding = &self.draft.findings[index];
+                let editing = finding.id.is_some() && finding.id == self.draft.editing_id;
+                (
+                    if editing {
+                        &self.draft.feedback
+                    } else {
+                        &finding.observation
+                    },
+                    finding.anchor.as_ref(),
+                    editing || (finding.id.is_some() && self.focused_thread == finding.id),
+                    editing,
+                    format!("thread-entry-{index}"),
+                )
+            }
+            ThreadEntry::Draft => (
+                &self.draft.feedback,
+                self.draft.anchor.as_ref(),
+                true,
+                true,
+                "draft-thread-entry".into(),
+            ),
+        };
+        let label = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("New feedback")
+            .to_owned();
+        let location = anchor
+            .map(|anchor| {
+                if anchor.start_line == anchor.end_line {
+                    format!("{}:{}", anchor.path, anchor.start_line)
+                } else {
+                    format!("{}:{}–{}", anchor.path, anchor.start_line, anchor.end_line)
+                }
+            })
+            .unwrap_or_else(|| "General feedback".into());
+        div()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id.clone())
+            .h(px(62.))
+            .w_full()
+            .p_2()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |row| row.bg(p.selected))
+            .when(!selected, |row| row.hover(|style| style.bg(p.raised)))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(label),
+                    )
+                    .when(draft, |row| {
+                        row.child(div().text_size(px(10.)).text_color(p.accent).child("Draft"))
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .truncate()
+                    .child(location),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| match entry {
+                ThreadEntry::Finding(index) => this.go_to_thread(index, window, cx),
+                ThreadEntry::Draft => this.resume_prompt(window, cx),
+            }))
+            .into_any_element()
+    }
+
+    fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let entries = self.thread_entries();
+        let count = entries.len();
+        div()
+            .debug_selector(|| "threads-pane".into())
+            .size_full()
+            .min_h_0()
+            .bg(p.panel)
+            .text_color(p.text)
+            .rounded(px(WORKSPACE_RADIUS))
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(36.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Threads"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(count.to_string()),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("new-thread")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .tooltip("General feedback")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.general_prompt(window, cx)),
+                            ),
+                    ),
+            )
+            .when(count == 0, |pane| {
+                pane.child(div().p_3().text_size(px(12.)).text_color(p.muted).child(
+                    if self.navigation_filter.is_empty() {
+                        "Click a code line to start feedback."
+                    } else {
+                        "No matching threads"
+                    },
+                ))
+            })
+            .child(
+                uniform_list(
+                    "threads",
+                    count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|index| entries.get(index).copied())
+                            .map(|entry| this.render_thread_row(entry, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .px_2(),
+            )
+            .into_any_element()
+    }
+
+    fn render_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
+        let commits = self.render_commits(cx);
+        let threads = self.render_threads(cx);
+        v_resizable("navigation-and-threads")
+            .on_resize(cx.listener(
+                |this, state: &Entity<gpui_component::resizable::ResizableState>, _, cx| {
+                    if let Some(height) = state.read(cx).sizes().first() {
+                        this.preferences.navigation_height = f32::from(*height);
+                        this.save_preferences();
+                    }
+                },
+            ))
+            .child(
+                resizable_panel()
+                    .size(px(self.preferences.navigation_height))
+                    .size_range(px(160.)..px(10000.))
+                    .child(div().size_full().pb_1().child(commits)),
+            )
+            .child(
+                resizable_panel()
+                    .size_range(px(140.)..px(10000.))
+                    .child(div().size_full().pt_1().child(threads)),
+            )
+            .into_any_element()
+    }
+
+    fn render_commits(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let branch = match &self.session.snapshot.vcs {
+            VcsSnapshot::GitButler { branch_name, .. } => branch_name.clone(),
+            VcsSnapshot::Git => self.session.snapshot.range.head_ref.clone(),
+        };
+        let repository = Path::new(&self.session.snapshot.repository.worktree)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Repository")
+            .to_owned();
+        let mut history = div()
+            .id("commit-navigation")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(30.))
+                    .child(Icon::new(IconName::FolderOpen).size_4().text_color(p.muted))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(repository)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl_5()
+                    .h(px(30.))
+                    .text_size(px(13.))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size_3()
+                            .text_color(p.muted),
+                    )
+                    .child("Main worktree"),
+            )
+            .child(
+                div()
+                    .id("review-branch")
+                    .mx_2()
+                    .rounded_md()
+                    .pl_6()
+                    .pr_2()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(self.scope.is_none(), |row| row.bg(p.selected))
+                    .hover(|style| style.bg(p.raised))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus.focus(window);
+                        this.load_scope(None, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size_3()
+                            .text_color(p.muted),
+                    )
+                    .child(div().text_color(p.accent).child("⑂"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .truncate()
+                            .child(branch),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(p.muted)
+                            .child(self.session.snapshot.commits.len().to_string()),
+                    ),
+            );
+        let mut commits = div()
+            .ml(px(43.))
+            .border_l_1()
+            .border_color(p.muted.opacity(0.2))
+            .flex()
+            .flex_col();
+        let scope_matches = self.filter_matches_scope();
+        let mut matching = 0;
+        for (index, commit) in self.session.snapshot.commits.iter().enumerate() {
+            if !scope_matches && !self.navigation_filter.matches_commit(commit) {
+                continue;
+            }
+            matching += 1;
+            let oid = commit.oid.to_string();
+            let chosen = self.scope.as_deref() == Some(oid.as_str());
+            commits = commits.child(
+                div()
+                    .id(("commit", index))
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .gap_2()
+                    .pl_3()
+                    .pr_2()
+                    .mr_1()
+                    .cursor_pointer()
+                    .when(chosen, |row| {
+                        row.bg(if self.preferences.light {
+                            p.selected
+                        } else {
+                            rgb(0xd8dee9).into()
+                        })
+                        .text_color(if self.preferences.light {
+                            p.text
+                        } else {
+                            p.background
+                        })
+                    })
+                    .when(!chosen, |row| row.hover(|style| style.bg(p.raised)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.focus.focus(window);
+                        this.load_scope(Some(oid.clone()), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(if chosen { p.background } else { p.muted })
+                            .child("•"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .truncate()
+                            .child(commit.subject.clone()),
+                    ),
+            );
+        }
+        if matching == 0 && !self.navigation_filter.is_empty() {
+            commits = commits.child(
+                div()
+                    .py_3()
+                    .pr_2()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child("No matching commits"),
+            );
+        }
+        history = history.child(commits);
+        div()
+            .debug_selector(|| "commit-pane".into())
+            .size_full()
+            .bg(p.panel)
+            .text_color(p.text)
+            .rounded(px(WORKSPACE_RADIUS))
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(history)
+            .into_any_element()
+    }
+
+    fn refresh_tree(&mut self) {
+        (self.file_totals, self.file_tree) = if self.filter_matches_scope() {
+            model::file_tree(&self.files, &self.collapsed_directories)
+        } else {
+            model::filtered_file_tree(
+                &self.files,
+                &self.collapsed_directories,
+                &self.navigation_filter,
+            )
+        };
+    }
+
+    fn render_tree_row(
+        &self,
+        row_index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let Some(entry) = self.file_tree.get(row_index).cloned() else {
+            return div().into_any_element();
+        };
+        match entry {
+            model::TreeRow::Directory {
+                path,
+                label,
+                depth,
+                stats,
+                collapsed,
+            } => {
+                let mut row = div()
+                    .id(("directory", row_index))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_md()
+                    .h(px(28.))
+                    .w_full()
+                    .pl_2()
+                    .pr_1()
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p.raised))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_directories.remove(&path) {
+                            this.collapsed_directories.insert(path.clone());
+                        }
+                        this.refresh_tree();
+                        cx.notify();
+                    }));
+                for _ in 0..depth {
+                    row = row.child(
+                        div()
+                            .w(px(14.))
+                            .h_full()
+                            .border_l_1()
+                            .border_color(p.muted.opacity(0.2)),
+                    );
+                }
+                row = row
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size_3()
+                        .text_color(p.muted),
+                    )
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::FolderClosed
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .size_4()
+                        .text_color(p.accent),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(render_stats(stats, false, p));
+                row.into_any_element()
+            }
+            model::TreeRow::File { index, depth } => {
+                let file = &self.files[index];
+                let selected = self.selected_file == Some(index);
+                let solid = selected && self.files_focus.is_focused(window);
+                let row_palette = if solid {
+                    Palette {
+                        text: p.background,
+                        muted: p.background.opacity(0.7),
+                        accent: p.background.opacity(0.7),
+                        added: p.selected_added,
+                        deleted: p.selected_deleted,
+                        ..p
+                    }
+                } else {
+                    p
+                };
+                let name = Path::new(&file.diff.file.file.path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&file.diff.file.file.path)
+                    .to_owned();
+                let mut row = div()
+                    .id(("file", index))
+                    .debug_selector(move || format!("file-row-{index}"))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .w_full()
+                    .pl_2()
+                    .pr_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_color(row_palette.text)
+                    .when(selected, |row| {
+                        row.bg(p.text.opacity(if solid { 1. } else { 0.1 }))
+                    })
+                    .when(!selected, |row| {
+                        row.hover(|style| style.bg(p.text.opacity(0.05)))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.files_focus.focus(window);
+                        this.select_file(index, true, cx);
+                    }));
+                for _ in 0..depth {
+                    row = row.child(
+                        div()
+                            .w(px(14.))
+                            .h_full()
+                            .border_l_1()
+                            .border_color(row_palette.muted.opacity(0.2)),
+                    );
+                }
+                row = row
+                    .child(div().w(px(12.)))
+                    .child(
+                        Icon::new(IconName::File)
+                            .size_3()
+                            .text_color(row_palette.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .child(name),
+                    )
+                    .child(render_stats(file.presentation.stats, false, row_palette))
+                    .when(self.is_reviewed(index), |row| {
+                        row.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(row_palette.added)
+                                .child("✓"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(12.))
+                            .text_size(px(10.))
+                            .text_color(row_palette.accent)
+                            .child(status(file.diff.file.file.status)),
+                    );
+                row.into_any_element()
+            }
+        }
+    }
+
+    fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let totals = self.file_totals;
+        let filtering = !self.filter_matches_scope();
+        let shown = self
+            .file_tree
+            .iter()
+            .filter(|row| matches!(row, model::TreeRow::File { .. }))
+            .count();
+
+        div()
+            .track_focus(&self.files_focus)
+            .debug_selector(|| "files-pane".into())
+            .size_full()
+            .bg(p.panel)
+            .text_color(p.text)
+            .border_r_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(38.))
+                    .text_size(px(12.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Files"))
+                    .child(
+                        div()
+                            .px_1()
+                            .rounded_md()
+                            .bg(p.raised)
+                            .text_size(px(10.))
+                            .child(if filtering {
+                                format!("{shown}/{}", self.files.len())
+                            } else {
+                                self.files.len().to_string()
+                            }),
+                    )
+                    .child(render_stats(totals, false, p)),
+            )
+            .when(filtering && shown == 0, |panel| {
+                panel.child(
+                    div()
+                        .p_3()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child("No matching files"),
+                )
+            })
+            .child(
+                uniform_list(
+                    "file-tree",
+                    self.file_tree.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+                        range
+                            .map(|index| this.render_tree_row(index, window, cx))
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .size_full()
+                .px_3(),
+            )
+            .into_any_element()
+    }
+
+    fn render_review_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let commit = self.scope.as_deref().and_then(|oid| {
+            self.session
+                .snapshot
+                .commits
+                .iter()
+                .find(|commit| commit.oid.as_str() == oid)
+        });
+        let (title, metadata) = match commit {
+            Some(commit) => (
+                commit.subject.clone(),
+                format!(
+                    "{} · {} · {}{}",
+                    commit.author_name,
+                    commit.authored_at,
+                    short(commit.oid.as_str()),
+                    commit
+                        .gitbutler_change_id
+                        .as_deref()
+                        .map(|id| format!(" · Change {id}"))
+                        .unwrap_or_default()
+                ),
+            ),
+            None => (
+                "Review all commits".into(),
+                format!(
+                    "{} commits · {} → {}",
+                    self.session.snapshot.commits.len(),
+                    short(self.session.snapshot.range.merge_base_oid.as_str()),
+                    short(self.session.snapshot.range.tip_oid.as_str())
+                ),
+            ),
+        };
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .truncate()
+                    .child(metadata),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("general-feedback")
+                            .small()
+                            .ghost()
+                            .label("+ General feedback")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.general_prompt(window, cx)),
+                            ),
+                    )
+                    .when(self.composer_open, |header| {
+                        header.child(
+                            Button::new("resume-feedback")
+                                .small()
+                                .ghost()
+                                .label("Resume draft")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.resume_prompt(window, cx)
+                                })),
+                        )
+                    })
+                    .children(
+                        ["Context", "Coverage", "Round", "Payload"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, label)| {
+                                Button::new(("review-details", index))
+                                    .small()
+                                    .ghost()
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_tab(index + 1, window, cx)
+                                    }))
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("review-submit")
+                            .small()
+                            .primary()
+                            .label(format!("Review & submit ({})", self.draft.findings.len()))
+                            .disabled(self.busy || self.loading)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.set_tab(0, window, cx)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Review {
+    fn render_review_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .child(field("REVIEW SUMMARY", &self.editors.summary))
+            .child(format!(
+                "{} findings · {} files viewed · {} files marked reviewed",
+                self.draft.findings.len(),
+                self.draft.coverage.viewed_files.len(),
+                self.draft.coverage.reviewed_files.len()
+            ));
+        if !self.draft.feedback.trim().is_empty() {
+            content =
+                content.child(div().text_color(p.accent).child(
+                    "You have unsaved inline feedback. Save or cancel it before submitting.",
+                ));
+        }
+        for (index, finding) in self.draft.findings.iter().enumerate() {
+            let label = finding
+                .anchor
+                .as_ref()
+                .map(|anchor| format!("{}:{}–{}", anchor.path, anchor.start_line, anchor.end_line))
+                .unwrap_or_else(|| "General feedback".into());
+            content = content.child(
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(p.raised)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.accent)
+                            .child(format!("Feedback · {label}")),
+                    )
+                    .child(finding.observation.clone())
+                    .child(
+                        div()
+                            .debug_selector(move || format!("go-to-thread-{index}"))
+                            .flex()
+                            .child(
+                                Button::new(("show-thread", index))
+                                    .small()
+                                    .ghost()
+                                    .label("Go to thread")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.go_to_thread(index, window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        content.into_any_element()
+    }
+
+    fn render_details_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.light);
+        let mut tabs = div().flex().flex_wrap().gap_1();
+        for (index, label) in ["Review", "Context", "Coverage", "Round", "Payload"]
+            .into_iter()
+            .enumerate()
+        {
+            tabs = tabs.child(
+                Button::new(("dialog-tab", index))
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .selected(self.tab == index)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_tab(index, window, cx)),
+                    ),
+            );
+        }
+        let content = match self.tab {
+            1 => div()
+                .flex()
+                .flex_col()
+                .p_4()
+                .gap_3()
+                .child(field("ORIGINAL TASK", &self.editors.task))
+                .child(field("ACCEPTANCE CRITERIA", &self.editors.task_criteria))
+                .into_any_element(),
+            2 => self.render_coverage(cx),
+            3 => self.render_round(cx),
+            4 => div()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    Button::new("copy-payload")
+                        .small()
+                        .label("Copy JSON")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                this.editors.payload.read(cx).value().to_string(),
+                            ))
+                        })),
+                )
+                .child(Input::new(&self.editors.payload).small().h(px(420.)))
+                .into_any_element(),
+            _ => self.render_review_summary(cx),
+        };
+        let mut dialog = div()
+            .w(px(760.))
+            .h(px(620.))
+            .max_h(relative(0.85))
+            .max_w(relative(0.9))
+            .rounded_lg()
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.border)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .p_3()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(tabs)
+                    .child(
+                        Button::new("close-details")
+                            .small()
+                            .ghost()
+                            .label("×")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dialog_open = false;
+                                this.focus.focus(window);
+                                cx.notify();
+                            })),
+                    ),
+            );
+        if let Some(error) = &self.error {
+            dialog = dialog.child(
+                div()
+                    .p_3()
+                    .bg(p.deleted_bg)
+                    .text_color(p.deleted)
+                    .child(error.clone()),
+            );
+        }
+        dialog = dialog
+            .child(
+                div()
+                    .id(("details-content", self.tab))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Button::new("draft-recovery")
+                            .small()
+                            .ghost()
+                            .selected(
+                                self.preferences.persist_drafts || self.session.persist_drafts,
+                            )
+                            .disabled(self.session.persist_drafts)
+                            .label(
+                                if self.preferences.persist_drafts || self.session.persist_drafts {
+                                    "✓ Recover drafts"
+                                } else {
+                                    "Enable draft recovery"
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences.persist_drafts = !this.preferences.persist_drafts;
+                                this.save_preferences();
+                                this.save_draft(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("dialog-cancel-review")
+                                    .small()
+                                    .label("Cancel review")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.request_cancel(window, cx)
+                                    })),
+                            )
+                            .when(self.tab == 0, |footer| {
+                                footer.child(
+                                    Button::new("submit-review")
+                                        .small()
+                                        .primary()
+                                        .label(if self.busy {
+                                            "Saving…"
+                                        } else {
+                                            "Submit review"
+                                        })
+                                        .disabled(self.busy || self.loading)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.finish(true, cx)),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
+        div()
+            .id("details-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000088))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(dialog)
+            .into_any_element()
+    }
+}
+
+impl Render for Review {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(self.preferences.light);
+        let commits =
+            AnyView::from(self.commits_pane.clone()).cached(StyleRefinement::default().size_full());
+        let files =
+            AnyView::from(self.files_pane.clone()).cached(StyleRefinement::default().size_full());
+        let code = self.diff_pane.clone();
+        let header = self.render_review_header(cx);
+        let main = div()
+            .rounded(px(WORKSPACE_RADIUS))
+            .border_1()
+            .border_color(p.border_subtle)
+            .overflow_hidden()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(header)
+            .child(
+                div().flex_1().min_h_0().child(
+                    h_resizable("files-and-code")
+                        .on_resize(cx.listener(
+                            |this,
+                             state: &Entity<gpui_component::resizable::ResizableState>,
+                             _,
+                             cx| {
+                                if let Some(width) = state.read(cx).sizes().first() {
+                                    this.preferences.files_width = f32::from(*width);
+                                    this.save_preferences();
+                                }
+                            },
+                        ))
+                        .child(
+                            resizable_panel()
+                                .size(px(self.preferences.files_width))
+                                .size_range(px(180.)..px(520.))
+                                .child(files),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(400.)..px(10000.))
+                                .child(code),
+                        ),
+                ),
+            );
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.canvas)
+            .text_color(p.text)
+            .text_size(px(13.))
+            .font_family(UI_FONT_FAMILY)
+            .key_context("Peeker")
+            .track_focus(&self.focus)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.finish_line_selection(window, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.finish_line_selection(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_cancel(window, cx)))
+            .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit_action(window, cx)))
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                this.dialog_open = false;
+                this.open_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+                this.dialog_open = false;
+                this.editors
+                    .filter
+                    .update(cx, |filter, cx| filter.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextMatch, _, cx| this.move_match(false, cx)))
+            .on_action(cx.listener(|this, _: &PreviousMatch, _, cx| this.move_match(true, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleTheme, window, cx| this.change_theme(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.change_split(cx)))
+            .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| this.change_wrap(cx)))
+            .on_action(cx.listener(|this, _: &ToggleReviewed, _, cx| {
+                if let Some(index) = this.selected_file {
+                    this.toggle_reviewed(index, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this
+                    .editors
+                    .filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    && !this.editors.filter.read(cx).value().is_empty()
+                {
+                    this.clear_navigation_filter(window, cx);
+                    return;
+                }
+                this.confirm_cancel = false;
+                this.dialog_open = false;
+                this.show_search = false;
+                this.focus.focus(window);
+                cx.notify();
+            }))
+            .child(self.render_topbar(cx));
+        if let Some(error) = &self.error {
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .p_2()
+                    .bg(p.deleted_bg)
+                    .text_color(p.deleted)
+                    .text_size(px(12.))
+                    .child(error.clone())
+                    .child(
+                        Button::new("dismiss-error")
+                            .small()
+                            .ghost()
+                            .label("×")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        root = root.child(div().flex_1().min_h_0().p_2().child(h_resizable("workspace-panels")
+            .on_resize(cx.listener(|this, state: &Entity<gpui_component::resizable::ResizableState>, _, cx| {
+                if let Some(width) = state.read(cx).sizes().first() { this.preferences.sidebar_width = f32::from(*width); this.save_preferences(); }
+            }))
+            .child(resizable_panel().size(px(self.preferences.sidebar_width)).size_range(px(220.)..px(500.)).child(div().size_full().pr(px(WORKSPACE_GAP)).child(commits)))
+            .child(resizable_panel().size_range(px(620.)..px(12000.)).child(main))))
+            .child(div().flex().items_center().justify_between().gap_2().px_3().h(px(28.)).flex_shrink_0().bg(p.canvas).border_t_1().border_color(p.border_subtle).text_size(px(10.)).text_color(p.muted)
+                .child(format!("{} → {} · {} commits · {} findings", short(self.session.snapshot.range.merge_base_oid.as_str()), short(self.session.snapshot.range.tip_oid.as_str()), self.session.snapshot.commits.len(), self.draft.findings.len()))
+                .child(self.notice.clone().unwrap_or_else(|| "Click a line to add feedback · Shift-click a range · ⌘F Find · F8 Reviewed".into())));
+        if self.dialog_open {
+            root = root.child(self.render_details_dialog(cx));
+        }
+        if self.confirm_cancel {
+            root = root.child(div().id("cancel-backdrop").absolute().inset_0().flex().items_center().justify_center().bg(rgba(0x00000088)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
+                div().w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
+                    .child("Cancel this review?")
+                    .child(div().text_color(p.muted).child(if self.preferences.persist_drafts || self.session.persist_drafts { "A cancellation result will be written. Your local draft will be retained." } else { "A cancellation result will be written. Draft recovery is disabled, so unsent feedback will be lost." }))
+                    .child(div().flex().justify_end().gap_2()
+                        .child(Button::new("keep-reviewing").small().label("Keep reviewing").on_click(cx.listener(|this, _, _, cx| { this.confirm_cancel = false; cx.notify(); })))
+                        .child(Button::new("confirm-cancel").small().danger().label("Cancel review").on_click(cx.listener(|this, _, _, cx| this.finish(false, cx)))))
+            ));
+        }
+        root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_matches;
+
+    #[test]
+    fn literal_search_keeps_original_utf8_coordinates_when_case_folding_expands() {
+        let matches = literal_matches("İSTANBUL and Straße", "İs", false);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0], 0..3);
+        assert_eq!(
+            literal_matches("αβ ALPHA alpha", "alpha", false),
+            [5..10, 11..16]
+        );
+        assert!(literal_matches("Alpha", "alpha", true).is_empty());
+        assert!(literal_matches("anything", "", false).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use std::path::PathBuf;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI32},
+    };
+
+    use gpui::{AppContext, Focusable, Modifiers, TestAppContext};
+    use peeker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
+    use peeker::domain::{ObjectId, ReviewResult};
+    use peeker::session::{AppState, ChangedFileResponse, FileDiffResponse};
+    use peeker::vcs::Snapshot;
+
+    use super::Review;
+    use crate::model::FileView;
+
+    fn review_window<'a>(
+        cx: &'a mut TestAppContext,
+        patch: &str,
+    ) -> (gpui::Entity<Review>, &'a mut gpui::VisualTestContext) {
+        let patch = patch.to_owned();
+        cx.update(super::initialize_ui);
+        let result: ReviewResult =
+            serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
+                .unwrap();
+        let session = Arc::new(AppState {
+            snapshot: Snapshot {
+                repository: result.repository,
+                vcs: result.vcs,
+                range: result.range,
+                commits: vec![],
+                warnings: vec![],
+            },
+            review_id: result.review_id,
+            output: PathBuf::from("unused-ui-test-output"),
+            completed: AtomicBool::new(false),
+            context: None,
+            persist_drafts: false,
+            round: None,
+        });
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let saved = slot.clone();
+        let (_root, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = Review::with_storage(
+                    session,
+                    Arc::new(AtomicI32::new(2)),
+                    None,
+                    None,
+                    window,
+                    cx,
+                );
+                view.generation += 1;
+                view.loading = false;
+                view.files = vec![FileView::new(FileDiffResponse {
+                    file: ChangedFileResponse {
+                        file: ChangedFile {
+                            path: "demo.rs".into(),
+                            previous_path: None,
+                            status: ChangeStatus::Modified,
+                        },
+                        revision_oid: ObjectId::parse("a".repeat(40)).unwrap(),
+                    },
+                    patch: parse_unified_patch(&patch).unwrap(),
+                })];
+                view.rebuild(cx);
+                view
+            });
+            *saved.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let view = slot.borrow_mut().take().unwrap();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn clicking_code_opens_a_focused_inline_prompt_and_cancel_clears_it(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, "@@ -1,2 +1,2 @@\n first\n-old\n+new\n");
+        cx.run_until_parked();
+        let file = cx.debug_bounds("file-row-0").expect("file row is rendered");
+        cx.simulate_click(file.center(), Modifiers::none());
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(0));
+            assert!(view.files_focus.is_focused(window));
+        });
+        let line = cx
+            .debug_bounds("feedback-line")
+            .expect("code line is rendered");
+        cx.simulate_click(line.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("inline-feedback-prompt").is_some());
+        cx.update(|window, cx| {
+            assert_eq!(view.read(cx).selected_file, Some(0));
+            assert!(!view.read(cx).files_focus.is_focused(window));
+            assert!(
+                view.read(cx)
+                    .editors
+                    .feedback
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window),
+                "inline editor is focused"
+            )
+        });
+        cx.simulate_input("Explain this change");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.composer_open);
+            assert_eq!(view.draft.anchor.as_ref().unwrap().start_line, 1);
+            assert_eq!(
+                view.editors.feedback.read(cx).value().as_str(),
+                "Explain this change"
+            );
+        });
+        cx.update(|window, cx| view.update(cx, |view, cx| view.cancel_prompt(window, cx)));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.composer_open);
+            assert!(view.draft.feedback.is_empty());
+            assert!(view.draft.findings.is_empty());
+        });
+    }
+
+    const RANGE_PATCH: &str = "@@ -1,5 +1,5 @@\n one\n two\n-old\n+new\n four\n five\n";
+
+    #[gpui::test]
+    fn marking_reviewed_collapses_only_that_file_and_keeps_its_mark_when_reopened(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let mut diff = view.files[0].diff.clone();
+                diff.file.file.path = "other.rs".into();
+                view.files.push(FileView::new(diff));
+                view.rebuild(cx);
+                view.select_file(0, false, cx);
+            });
+        });
+        let button = cx.debug_bounds("mark-reviewed-0").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.is_reviewed(0));
+            assert!(!view.is_reviewed(1));
+            assert!(!view.files[0].expanded);
+            assert!(view.files[1].expanded);
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, crate::model::DiffRow::Code { file: 0, .. }))
+            );
+            assert!(view.rows.contains(&crate::model::DiffRow::File(0)));
+        });
+        // Reopening a reviewed file must not clear its mark.
+        let file = cx.debug_bounds("file-row-0").unwrap().center();
+        cx.simulate_click(file, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.is_reviewed(0));
+            assert!(view.files[0].expanded);
+        });
+        // Exercise the same action dispatched by F8: unmark, then mark again.
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(super::ToggleReviewed), cx);
+        });
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.is_reviewed(0));
+            assert!(view.files[0].expanded);
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(super::ToggleReviewed), cx);
+        });
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.is_reviewed(0));
+            assert!(!view.files[0].expanded);
+            assert!(view.files[1].expanded);
+        });
+    }
+
+    #[gpui::test]
+    fn top_filter_preserves_the_diff_and_draft_and_file_crumb_restores_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.files[0].diff.file.file.path = "src/health.rs".into();
+                let mut diff = view.files[0].diff.clone();
+                diff.file.file.path = "tests/health.rs".into();
+                view.files.push(FileView::new(diff));
+                view.collapsed_directories.insert("tests".into());
+                view.refresh_tree();
+                view.rebuild(cx);
+                view.select_file(0, false, cx);
+                view.general_prompt(window, cx);
+            })
+        });
+        cx.simulate_input("Unsent feedback remains intact");
+        let before = cx.read(|cx| {
+            let view = view.read(cx);
+            (view.rows.clone(), view.draft.coverage.viewed_files.clone())
+        });
+        let filter = cx.debug_bounds("navigation-filter").unwrap().center();
+        cx.simulate_click(filter, Modifiers::none());
+        cx.simulate_input("TESTS health");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.file_tree
+                    .iter()
+                    .filter_map(|row| match row {
+                        crate::model::TreeRow::File { index, .. } => Some(*index),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                [1]
+            );
+            assert!(view.rows == before.0);
+            assert_eq!(view.draft.coverage.viewed_files, before.1);
+            assert_eq!(view.selected_file, Some(0));
+            assert_eq!(view.draft.feedback, "Unsent feedback remains intact");
+        });
+        cx.update(|window, cx| window.dispatch_action(Box::new(super::Escape), cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.navigation_filter.is_empty());
+            assert!(view.collapsed_directories.contains("tests"));
+        });
+        cx.simulate_input("missing");
+        cx.read(|cx| assert!(view.read(cx).file_tree.is_empty()));
+        let crumb = cx.debug_bounds("navigation-crumb-3").unwrap().center();
+        cx.simulate_click(crumb, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.navigation_filter.is_empty());
+            assert_eq!(view.selected_file, Some(0));
+            assert!(view.composer_open);
+            assert_eq!(view.draft.feedback, "Unsent feedback remains intact");
+        });
+        assert!(cx.debug_bounds("diff-file-header-0").is_some());
+    }
+
+    #[gpui::test]
+    fn threads_panel_jumps_to_saved_feedback_and_resumes_unsent_drafts(cx: &mut TestAppContext) {
+        let patch = format!(
+            "@@ -1,200 +1,200 @@\n{}",
+            (1..=200)
+                .map(|line| format!(" line {line}\n"))
+                .collect::<String>()
+        );
+        let (view, cx) = review_window(cx, &patch);
+        let saved = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let id = saved_thread(view, 160, None);
+                view.rebuild(cx);
+                view.general_prompt(window, cx);
+                id
+            })
+        });
+        cx.simulate_input("Explain cancellation before retrying");
+        cx.read(|cx| assert_eq!(view.read(cx).thread_entries().len(), 2));
+        let nav = cx.debug_bounds("commit-pane").unwrap();
+        let threads = cx.debug_bounds("threads-pane").unwrap();
+        assert!(threads.top() > nav.bottom());
+        let row = cx.debug_bounds("thread-entry-0").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.read(|cx| assert_eq!(view.read(cx).focused_thread, Some(saved)));
+        let feedback = cx.debug_bounds("saved-feedback-thread").unwrap();
+        let viewport = cx.debug_bounds("diff-viewport").unwrap();
+        assert!(feedback.top() >= viewport.top() && feedback.top() < viewport.bottom());
+        let draft = cx.debug_bounds("draft-thread-entry").unwrap().center();
+        cx.simulate_click(draft, Modifiers::none());
+        cx.update(|window, cx| {
+            let state = view.read(cx);
+            assert_eq!(state.draft.feedback, "Explain cancellation before retrying");
+            assert!(
+                state
+                    .editors
+                    .feedback
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.update(|window, cx| view.update(cx, |view, cx| view.add_finding(window, cx)));
+        let general = cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.draft.findings.len(), 2);
+            assert!(!view.composer_open);
+            assert_eq!(view.thread_entries().len(), 2);
+            view.draft.findings[1].id
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("thread-entry-1").is_some());
+        let filter = cx.debug_bounds("navigation-filter").unwrap().center();
+        cx.simulate_click(filter, Modifiers::none());
+        cx.simulate_input("cancellation");
+        cx.read(|cx| {
+            assert!(matches!(
+                view.read(cx).thread_entries().as_slice(),
+                [super::ThreadEntry::Finding(1)]
+            ))
+        });
+        let row = cx.debug_bounds("thread-entry-1").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.read(|cx| assert_eq!(view.read(cx).focused_thread, general));
+    }
+
+    #[gpui::test]
+    fn sidebar_jumps_to_unmeasured_files_and_expands_folded_files(cx: &mut TestAppContext) {
+        let patch = format!(
+            "@@ -1,500 +1,500 @@\n{}",
+            (1..=500)
+                .map(|line| format!(" line {line}\n"))
+                .collect::<String>()
+        );
+        let (view, cx) = review_window(cx, &patch);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                for directory in ["b", "c"] {
+                    let mut diff = view.files[0].diff.clone();
+                    diff.file.file.path = format!("{directory}/demo.rs");
+                    view.files.push(FileView::new(diff));
+                }
+                let mut short = view.files[0].diff.clone();
+                short.file.file.path = "d/demo.rs".into();
+                short.patch = parse_unified_patch(RANGE_PATCH).unwrap();
+                view.files.push(FileView::new(short));
+                view.refresh_tree();
+                view.rebuild(cx);
+            })
+        });
+        for (split, wrap) in [(false, true), (true, true), (false, false), (true, false)] {
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    view.preferences.split = split;
+                    view.preferences.wrap = wrap;
+                    view.rebuild(cx);
+                    view.list.reset(view.rows.len());
+                    view.select_file(0, true, cx);
+                })
+            });
+            let header_inset = cx.debug_bounds("diff-file-header-0").unwrap().top()
+                - cx.debug_bounds("diff-viewport").unwrap().top();
+            let target = cx.debug_bounds("file-row-2").unwrap().center();
+            cx.simulate_click(target, Modifiers::none());
+            let header = cx
+                .debug_bounds("diff-file-header-2")
+                .expect("the selected file must be painted even before its rows were measured");
+            let viewport = cx.debug_bounds("diff-viewport").unwrap();
+            assert!(
+                (header.top() - viewport.top() - header_inset).abs() < gpui::px(1.),
+                "selected header {:?}, viewport {:?}, original inset {:?}, split {split}, wrap {wrap}",
+                header,
+                viewport,
+                header_inset
+            );
+            let target = cx.debug_bounds("file-row-3").unwrap().center();
+            cx.simulate_click(target, Modifiers::none());
+            let header = cx.debug_bounds("diff-file-header-3").unwrap();
+            let viewport = cx.debug_bounds("diff-viewport").unwrap();
+            assert!(
+                (header.top() - viewport.top() - header_inset).abs() < gpui::px(1.),
+                "a short final file should also start at the top: header {header:?}, viewport {viewport:?}"
+            );
+            cx.update(|_, cx| {
+                view.update(cx, |view, cx| {
+                    assert_eq!(view.selected_file, Some(3));
+                    view.files[1].expanded = false;
+                    view.rebuild(cx);
+                })
+            });
+            let target = cx.debug_bounds("file-row-1").unwrap().center();
+            cx.simulate_click(target, Modifiers::none());
+            let header = cx.debug_bounds("diff-file-header-1").unwrap();
+            let viewport = cx.debug_bounds("diff-viewport").unwrap();
+            assert!((header.top() - viewport.top() - header_inset).abs() < gpui::px(1.));
+            cx.read(|cx| {
+                let view = view.read(cx);
+                assert_eq!(view.selected_file, Some(1));
+                assert!(view.files[1].expanded);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn selecting_headers_keeps_same_named_files_distinct_when_folded(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.files[0].diff.file.file.path = "b2c2/health_test.go".into();
+                let mut second = view.files[0].diff.clone();
+                second.file.file.path = "cumberland/health_test.go".into();
+                view.files.push(FileView::new(second));
+                view.refresh_tree();
+                view.rebuild(cx);
+                view.select_file(1, false, cx);
+            });
+        });
+        let first = cx.debug_bounds("diff-file-toggle-0").unwrap().center();
+        cx.simulate_click(first, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(0));
+            assert!(!view.files[0].expanded);
+            assert!(view.files[1].expanded);
+        });
+        let second = cx.debug_bounds("diff-file-toggle-1").unwrap().center();
+        cx.simulate_click(second, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(1));
+            assert!(!view.files[0].expanded);
+            assert!(!view.files[1].expanded);
+        });
+        let first_row = cx.debug_bounds("file-row-0").unwrap().center();
+        cx.simulate_click(first_row, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(0));
+            assert!(view.files[0].expanded);
+            assert!(!view.files[1].expanded);
+        });
+    }
+
+    #[gpui::test]
+    fn dragging_lines_keeps_the_view_stable_until_release(cx: &mut TestAppContext) {
+        use gpui::MouseButton;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let first = cx.debug_bounds("feedback-line").unwrap().center();
+        let last = cx.debug_bounds("code-0-0-new-5").unwrap().center();
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.composer_open, "the editor must not interrupt a drag");
+            let anchor = view.draft.anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (1, 5));
+        });
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::none());
+        cx.read(|cx| assert!(view.read(cx).composer_open));
+        cx.update(|window, cx| view.update(cx, |view, cx| view.cancel_prompt(window, cx)));
+        let first = cx.debug_bounds("feedback-line").unwrap().center();
+        let last = cx.debug_bounds("code-0-0-new-5").unwrap().center();
+        cx.simulate_mouse_down(last, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(first, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(first, MouseButton::Left, Modifiers::none());
+        cx.read(|cx| {
+            let anchor = view.read(cx).draft.anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (1, 5));
+        });
+    }
+
+    #[gpui::test]
+    fn shift_click_extends_and_shrinks_about_the_original_pivot(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let two = cx.debug_bounds("code-0-0-new-2").unwrap().center();
+        cx.simulate_click(two, Modifiers::none());
+        let five = cx.debug_bounds("code-0-0-new-5").unwrap().center();
+        cx.simulate_click(
+            five,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        );
+        cx.read(|cx| {
+            let anchor = view.read(cx).draft.anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (2, 5));
+        });
+        let three = cx.debug_bounds("code-0-0-new-3").unwrap().center();
+        cx.simulate_click(
+            three,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        );
+        cx.read(|cx| {
+            let anchor = view.read(cx).draft.anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (2, 3));
+        });
+    }
+
+    fn saved_thread(view: &mut Review, line: u32, commit_oid: Option<String>) -> uuid::Uuid {
+        let id = uuid::Uuid::now_v7();
+        view.draft.findings.push(peeker::session::DraftFinding {
+            id: Some(id),
+            intent: peeker::domain::FindingIntent::Feedback,
+            category: peeker::domain::FindingCategory::Other,
+            title: "Thread".into(),
+            observation: "Why does this change?".into(),
+            requested_change: "Why does this change?".into(),
+            anchor: Some(peeker::session::DraftAnchor {
+                path: "demo.rs".into(),
+                side: peeker::domain::DiffSide::New,
+                start_line: line,
+                end_line: line,
+                hunk_header: view.files[0].diff.patch.hunks[0].header.clone(),
+                commit_oid,
+            }),
+            acceptance_criteria: vec![],
+            evidence: None,
+        });
+        id
+    }
+
+    #[gpui::test]
+    fn go_to_thread_expands_the_file_and_scrolls_to_the_feedback(cx: &mut TestAppContext) {
+        let patch = format!(
+            "@@ -1,200 +1,200 @@\n{}",
+            (1..=200)
+                .map(|line| format!(" line {line}\n"))
+                .collect::<String>()
+        );
+        let (view, cx) = review_window(cx, &patch);
+        let id = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let id = saved_thread(view, 160, None);
+                view.files[0].diff.file.file.path = "src/demo.rs".into();
+                view.draft.findings[0].anchor.as_mut().unwrap().path = "src/demo.rs".into();
+                view.collapsed_directories.insert("src".into());
+                view.files[0].expanded = false;
+                view.dialog_open = true;
+                view.rebuild(cx);
+                id
+            })
+        });
+        let button = cx.debug_bounds("go-to-thread-0").unwrap();
+        cx.simulate_click(
+            button.origin + gpui::point(gpui::px(20.), gpui::px(10.)),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.files[0].expanded);
+            assert!(!view.collapsed_directories.contains("src"));
+            assert!(!view.dialog_open);
+            assert_eq!(view.focused_thread, Some(id));
+            let target = view
+                .rows
+                .iter()
+                .position(|row| matches!(row, crate::model::DiffRow::Finding(0)))
+                .unwrap();
+            assert_eq!(view.list.logical_scroll_top().item_ix, target);
+        });
+        let thread = cx
+            .debug_bounds("saved-feedback-thread")
+            .expect("target feedback is painted");
+        let viewport = cx.debug_bounds("diff-viewport").unwrap();
+        assert!(thread.top() >= viewport.top() && thread.top() < viewport.bottom());
+    }
+
+    #[gpui::test]
+    fn go_to_thread_reveals_its_target_after_another_commit_loads(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let target_scope = "a".repeat(40);
+        let (id, files) = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let id = saved_thread(view, 4, Some(target_scope.clone()));
+                let files = std::mem::take(&mut view.files);
+                view.go_to_thread(0, window, cx);
+                assert_eq!(view.pending_thread, Some(id));
+                assert_eq!(view.scope.as_deref(), Some(target_scope.as_str()));
+                // Use the same completion handler as the worker and invalidate the fixture's Git request.
+                view.generation += 1;
+                (id, files)
+            })
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.install_scope_files(files, cx)));
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.pending_thread, None);
+            assert_eq!(view.focused_thread, Some(id));
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|row| matches!(row, crate::model::DiffRow::Finding(0)))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn pixel_scrolling_uses_the_platform_distance_without_rescaling(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollWheelEvent, point, px};
+        let patch = format!(
+            "@@ -1,1000 +1,1000 @@\n{}",
+            (1..=1000)
+                .map(|line| format!(" line {line}\n"))
+                .collect::<String>()
+        );
+        let (view, cx) = review_window(cx, &patch);
+        let viewport = cx.debug_bounds("diff-viewport").unwrap();
+        let before = cx.read(|cx| view.read(cx).list.scroll_px_offset_for_scrollbar().y);
+        let renders_before = cx.read(|cx| {
+            let view = view.read(cx);
+            (
+                view.commits_pane.read(cx).render_count,
+                view.files_pane.read(cx).render_count,
+                view.diff_pane.read(cx).render_count,
+            )
+        });
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            cx.simulate_event(ScrollWheelEvent {
+                position: viewport.center(),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                ..Default::default()
+            });
+        }
+        let after = cx.read(|cx| view.read(cx).list.scroll_px_offset_for_scrollbar().y);
+        let renders_after = cx.read(|cx| {
+            let view = view.read(cx);
+            (
+                view.commits_pane.read(cx).render_count,
+                view.files_pane.read(cx).render_count,
+                view.diff_pane.read(cx).render_count,
+            )
+        });
+        assert_eq!(
+            renders_before.0, renders_after.0,
+            "scrolling redrew navigation"
+        );
+        assert_eq!(renders_before.1, renders_after.1, "scrolling redrew files");
+        assert!(renders_after.2 > renders_before.2, "diff did not redraw");
+        assert!(
+            (f32::from(after - before).abs() - 400.).abs() < 1.,
+            "scrolling should preserve 400 platform pixels, got {:?}",
+            after - before
+        );
+        eprintln!(
+            "20 native scroll frames over 1,000 lines: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_old_lines_in_a_split_diff_keeps_the_old_side(cx: &mut TestAppContext) {
+        use gpui::MouseButton;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.change_split(cx)));
+        let first = cx.debug_bounds("code-0-0-old-1").unwrap().center();
+        let last = cx.debug_bounds("code-0-0-old-5").unwrap().center();
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::none());
+        cx.read(|cx| {
+            let anchor = view.read(cx).draft.anchor.as_ref().unwrap();
+            assert_eq!(anchor.side, peeker::domain::DiffSide::Old);
+            assert_eq!((anchor.start_line, anchor.end_line), (1, 5));
+        });
+    }
+
+    #[gpui::test]
+    fn questions_are_saved_as_feedback_for_the_agent_to_interpret(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| view.update(cx, |view, cx| view.general_prompt(window, cx)));
+        cx.simulate_input("Why is cancellation retried?");
+        cx.update(|window, cx| view.update(cx, |view, cx| view.add_finding(window, cx)));
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.draft.findings.len(), 1, "{:?}", view.error);
+            assert_eq!(
+                view.draft.findings[0].intent,
+                peeker::domain::FindingIntent::Feedback
+            );
+            assert_eq!(
+                view.draft.findings[0].observation,
+                "Why is cancellation retried?"
+            );
+            assert!(!view.composer_open);
+        });
+    }
+}
+
+fn render_stats(stats: model::ChangeStats, blocks: bool, p: Palette) -> AnyElement {
+    let mut group = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(10.))
+        .flex_shrink_0();
+    if stats.added > 0 {
+        group = group.child(div().text_color(p.added).child(format!("+{}", stats.added)));
+    }
+    if stats.removed > 0 {
+        group = group.child(
+            div()
+                .text_color(p.deleted)
+                .child(format!("−{}", stats.removed)),
+        );
+    }
+    if blocks {
+        group = group.child(
+            div()
+                .flex()
+                .gap(px(1.))
+                .children(stats.blocks().into_iter().map(|kind| {
+                    div().w(px(4.)).h(px(6.)).bg(match kind {
+                        1 => p.added,
+                        -1 => p.deleted,
+                        _ => p.border,
+                    })
+                })),
+        );
+    }
+    group.into_any_element()
+}

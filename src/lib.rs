@@ -3,6 +3,7 @@ pub mod diff;
 pub mod domain;
 pub mod error;
 pub mod rounds;
+pub mod session;
 pub mod skills;
 pub mod vcs;
 

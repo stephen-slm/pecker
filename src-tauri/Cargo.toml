@@ -7,7 +7,7 @@ description = "Peeker desktop review application"
 license = "MIT"
 
 [[bin]]
-name = "peeker"
+name = "peeker-web"
 path = "src/main.rs"
 
 [build-dependencies]
