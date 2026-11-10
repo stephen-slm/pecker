@@ -186,3 +186,18 @@ fn valid_result() -> ReviewResult {
 fn oid(character: char) -> ObjectId {
     ObjectId::parse(character.to_string().repeat(40)).unwrap()
 }
+
+#[test]
+fn unclassified_feedback_round_trips_without_guessing_its_intent() {
+    let mut result = valid_result();
+    result.findings[0].intent = peeker::domain::FindingIntent::Feedback;
+    result.findings[0].observation = "Why does cancellation retry? Keep it cancellable.".into();
+    result.findings[0].requested_change = result.findings[0].observation.clone();
+    assert!(result.validate().is_empty());
+    let json = serde_json::to_value(&result).unwrap();
+    assert_eq!(json["findings"][0]["intent"], "feedback");
+    assert_eq!(
+        serde_json::from_value::<ReviewResult>(json).unwrap(),
+        result
+    );
+}

@@ -43,9 +43,9 @@ Use finding `evidence`, `acceptance_criteria`, result `context`, and `coverage` 
 - Any other non-zero exit means Peeker failed. Report the diagnostic rather than claiming a review occurred.
 - Confirm the JSON `decision` agrees with the exit code before acting on it. Preserve a journal reported on stderr after cancellation or failure; an interrupted round can contain a snapshot and receipts without a submitted result.
 - Treat each finding's `observation` and `requested_change` as one feedback message when their text is identical.
-- Preserve anchors, file paths, line ranges, intent, and category while implementing feedback.
-- For every finding with intent `question`, investigate it and include a direct, clearly labeled answer in the final response. State any remaining uncertainty and the evidence needed to resolve it. Do not silently treat a question as a code-change request; only change code when the finding explicitly requests a change or the answer confirms a defect that should be fixed.
-- For other intents, implement or otherwise action the requested change and summarize the outcome; a separate question-and-answer response is not required.
+- Preserve anchors, file paths, line ranges, and finding IDs while implementing feedback. New native reviews use the single intent `feedback`; infer whether each message requests a change, asks a question, or does both from its text and context. Do not require the reviewer to classify it. Legacy intent and category values remain readable as context.
+- For every feedback message that asks a question, including legacy findings with intent `question`, investigate it and include a direct, clearly labeled answer in the final response. State any remaining uncertainty and the evidence needed to resolve it. Do not silently treat a question as a code-change request; only change code when the finding explicitly requests a change or the answer confirms a defect that should be fixed.
+- For feedback requesting changes, implement or otherwise action the requested change and summarize the outcome; a separate question-and-answer response is not required.
 - After a submitted review, address the findings, run the relevant checks, and commit the completed task changes without asking for separate confirmation, unless the user explicitly requested otherwise. Follow the completion rules below.
 - Ask before pushing or opening a pull request unless the user already requested that action.
 
@@ -68,7 +68,7 @@ Questions to answer
 - List every requested change exactly once, combining only genuinely duplicate findings.
 - Order actions by dependency: investigation and decisions first, shared implementation before callers, then focused verification and broader follow-up.
 - Keep each item concrete and outcome-oriented. Include the relevant file, anchor, or finding context when available.
-- Include every finding with intent `question`, plus any uncertainty that must be resolved to action the feedback correctly.
+- Include every question identified in the feedback text, legacy findings with intent `question`, and any uncertainty that must be resolved to action the feedback correctly.
 - Mark a question `Blocking` only when implementation requires a user decision that cannot be answered from the repository or available evidence. Ask those questions before editing; investigate non-blocking questions while continuing the work.
 - Write `Questions to answer: None` when there are no questions.
 - Use the same question numbers in the final response under a clearly labeled `Answers` section. Give each question a direct answer, or state the remaining uncertainty and what evidence is needed.
@@ -93,7 +93,7 @@ The receipt JSON contains:
 - A `findings` array with one entry per finding being answered. Each entry has its original `finding_id`, `disposition`, `explanation`, `changed_paths`, `commit_oids`, `checks`, `addressed_criteria`, `unresolved_criteria`, and `next_action`.
 - Each check records `command` as an argument array, `working_directory`, `exit_code`, `output`, optional `log_artifact`, `revision_oid`, `source`, and `environment`. Include output or a retained log artifact; keep referenced logs outside temporary files scheduled for cleanup.
 
-Use `fix_proposed` for an implemented change, `answered` for an explicit question answer, `cannot_fix` for a blocker, and `disputed` for a reasoned disagreement. Questions cannot use `fix_proposed` in place of an answer. Addressed criteria are claims supported by evidence; keep unaddressed criteria explicit. Partial receipts are allowed and missing findings remain Open. Preserve failed check results.
+Use `fix_proposed` for an implemented change, `answered` for an explicit question answer, `cannot_fix` for a blocker, and `disputed` for a reasoned disagreement. Question-only feedback must use `answered` with a direct answer. If a message both asks a question and requests a fix, include the direct answer in the explanation even when using `fix_proposed`. Do not let the generic `feedback` intent hide unanswered questions. Addressed criteria are claims supported by evidence; keep unaddressed criteria explicit. Partial receipts are allowed and missing findings remain Open. Preserve failed check results.
 
 Use `source: "committed_snapshot"` only when the checked code matches the exact proposed tip and record that tip as `revision_oid`. Checks against dirty code use `source: "working_tree"` and the checked working tree's committed tip. If checks ran before committing or amending, rerun them on the clean proposed revision before claiming committed evidence. Record the environment; do not relabel an earlier result or fabricate a passing check. `commit_oids` must belong to the proposed branch range.
 

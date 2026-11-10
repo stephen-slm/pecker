@@ -161,4 +161,4 @@ When Peeker detects the invoking agent, it installs directly into that agent's g
 peeker --skills --install --agent codex --agent claude-code
 ```
 
-Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately. The skill requires agents to investigate and directly answer every finding marked as a question.
+Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately. Native reviews use a single Feedback type. The skill requires agents to infer questions and change requests from the feedback text, investigate questions, and answer them directly. Legacy typed findings remain readable.

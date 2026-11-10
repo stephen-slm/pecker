@@ -421,6 +421,7 @@
     "FindingIntent": {
       "type": "string",
       "enum": [
+        "feedback",
         "must_fix",
         "should_fix",
         "question",
