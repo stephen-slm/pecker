@@ -12,7 +12,7 @@ use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    resizable::{h_resizable, resizable_panel, v_resizable},
+    resizable::{h_resizable, resizable_panel},
     scroll::Scrollbar,
 };
 use peeker::diff::{ChangeStatus, PatchLine, PatchLineKind};
@@ -39,6 +39,7 @@ const UI_FONT_FAMILY: &str = "Inter";
 const WORKSPACE_RADIUS: f32 = 10.;
 const WORKSPACE_GAP: f32 = 12.;
 const FILE_HEADER_HEIGHT: f32 = 38.;
+const PINNED_HEADER_INSET: f32 = 12.;
 static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
     let mut font = font(CODE_FONT_FAMILY);
     font.features = FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]));
@@ -353,6 +354,8 @@ struct Review {
     draft: Draft,
     threads: BTreeMap<Uuid, Thread>,
     show_resolved_threads: bool,
+    sidebar_resize: Option<(Pixels, f32)>,
+    navigation_resize: Option<(Pixels, f32)>,
     editors: Editors,
     focus: FocusHandle,
     files_focus: FocusHandle,
@@ -444,7 +447,7 @@ impl NavigationPane {
 }
 
 impl Render for NavigationPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.render_count += 1;
@@ -454,7 +457,7 @@ impl Render for NavigationPane {
                 if self.files {
                     review.render_files(cx)
                 } else {
-                    review.render_navigation(cx)
+                    review.render_navigation(window, cx)
                 }
             })
             .unwrap_or_else(|_| div().into_any_element())
@@ -635,6 +638,8 @@ impl Review {
             draft,
             threads,
             show_resolved_threads: false,
+            sidebar_resize: None,
+            navigation_resize: None,
             editors,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -888,6 +893,7 @@ impl Review {
         self.files = files;
         self.refresh_tree();
         self.restore_marks();
+        self.collapse_reviewed_files();
         self.rebuild(cx);
         if self.pending_thread.is_some() {
             self.reveal_pending_thread(cx);
@@ -902,7 +908,11 @@ impl Review {
                         .position(|file| file.diff.file.file.path == anchor.path)
                 })
                 .unwrap_or(0);
-            self.select_file(target, false, cx);
+            if self.is_reviewed(target) {
+                self.selected_file = Some(target);
+            } else {
+                self.select_file(target, false, cx);
+            }
             if self.composer_open {
                 self.reveal_composer();
             }
@@ -947,6 +957,14 @@ impl Review {
                         self.error = Some(format!("Could not load review marks: {error}"))
                     }
                 }
+            }
+        }
+    }
+
+    fn collapse_reviewed_files(&mut self) {
+        for index in 0..self.files.len() {
+            if self.is_reviewed(index) {
+                self.files[index].expanded = false;
             }
         }
     }
@@ -1077,7 +1095,7 @@ impl Review {
             self.list.scroll_to(ListOffset {
                 item_ix,
                 offset_in_item: if self.draft.findings[index].anchor.is_some() {
-                    px(-FILE_HEADER_HEIGHT)
+                    px(-(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET))
                 } else {
                     px(0.)
                 },
@@ -2223,7 +2241,7 @@ impl Review {
         let (header, file) = self.file_headers[section];
         if !self.files[file].expanded
             || matches!(self.rows.get(top.item_ix), None | Some(DiffRow::ScrollEnd))
-            || (top.item_ix == header && top.offset_in_item <= px(12.))
+            || (top.item_ix == header && top.offset_in_item <= px(0.))
         {
             return None;
         }
@@ -2231,11 +2249,11 @@ impl Review {
             .file_headers
             .get(section + 1)
             .map_or(self.rows.len() - 2, |(row, _)| row - 1);
+        let height = px(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET);
         let lift = self.list.bounds_for_item(end).map_or(px(0.), |bounds| {
-            (bounds.top() - self.list.viewport_bounds().top() - px(FILE_HEADER_HEIGHT))
-                .clamp(px(-FILE_HEADER_HEIGHT), px(0.))
+            (bounds.top() - self.list.viewport_bounds().top() - height).clamp(-height, px(0.))
         });
-        (lift > px(-FILE_HEADER_HEIGHT)).then_some((file, lift))
+        (lift > -height).then_some((file, lift))
     }
 
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2426,7 +2444,7 @@ impl Review {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(FILE_HEADER_HEIGHT))
+                            .h(px(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET))
                             .overflow_hidden()
                             .child(
                                 div()
@@ -2435,6 +2453,7 @@ impl Review {
                                     .top(lift)
                                     .left_0()
                                     .right_0()
+                                    .pt(px(PINNED_HEADER_INSET))
                                     .px(px(12.))
                                     .bg(p.background)
                                     .block_mouse_except_scroll()
@@ -2695,7 +2714,7 @@ impl Review {
             .first()
             .is_some_and(|(row, _)| *row < index)
         {
-            px(FILE_HEADER_HEIGHT)
+            px(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET)
         } else {
             px(0.)
         };
@@ -3485,29 +3504,38 @@ impl Review {
             .into_any_element()
     }
 
-    fn render_navigation(&self, cx: &mut Context<Self>) -> AnyElement {
-        let commits = self.render_commits(cx);
-        let threads = self.render_threads(cx);
-        v_resizable("navigation-and-threads")
-            .on_resize(cx.listener(
-                |this, state: &Entity<gpui_component::resizable::ResizableState>, _, cx| {
-                    if let Some(height) = state.read(cx).sizes().first() {
-                        this.preferences.navigation_height = f32::from(*height);
-                        this.save_preferences();
-                    }
-                },
-            ))
+    fn render_navigation(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // Leave room for the window chrome and the Threads panel at short heights.
+        let max = (f32::from(window.viewport_size().height) - 240.).max(160.);
+        let height = self.preferences.navigation_height.clamp(160., max);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
             .child(
-                resizable_panel()
-                    .size(px(self.preferences.navigation_height))
-                    .size_range(px(160.)..px(10000.))
-                    .child(div().size_full().pb_1().child(commits)),
+                div()
+                    .h(px(height))
+                    .flex_shrink_0()
+                    .child(self.render_commits(cx)),
             )
             .child(
-                resizable_panel()
-                    .size_range(px(140.)..px(10000.))
-                    .child(div().size_full().pt_1().child(threads)),
+                div()
+                    .id("navigation-resize-handle")
+                    .debug_selector(|| "navigation-resize-handle".into())
+                    .h(px(8.))
+                    .flex_shrink_0()
+                    .w_full()
+                    .cursor_row_resize()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.navigation_resize = Some((event.position.y, height));
+                            cx.stop_propagation();
+                        }),
+                    ),
             )
+            .child(div().flex_1().min_h_0().child(self.render_threads(cx)))
             .into_any_element()
     }
 
@@ -4270,6 +4298,7 @@ impl Review {
 
 impl Render for Review {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar_width = self.preferences.sidebar_width.clamp(220., 500.);
         let p = Palette::new(self.preferences.light);
         let commits =
             AnyView::from(self.commits_pane.clone()).cached(StyleRefinement::default().size_full());
@@ -4278,6 +4307,7 @@ impl Render for Review {
         let code = self.diff_pane.clone();
         let header = self.render_review_header(cx);
         let main = div()
+            .debug_selector(|| "review-workspace".into())
             .rounded(px(WORKSPACE_RADIUS))
             .border_1()
             .border_color(p.border_subtle)
@@ -4325,15 +4355,39 @@ impl Render for Review {
             .font_family(UI_FONT_FAMILY)
             .key_context("Peeker")
             .track_focus(&self.focus)
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if let Some((origin, width)) = this.sidebar_resize {
+                    let max = (f32::from(window.viewport_size().width) - 640.).clamp(220., 500.);
+                    this.preferences.sidebar_width =
+                        (width + f32::from(event.position.x - origin)).clamp(220., max);
+                    cx.notify();
+                }
+                if let Some((origin, height)) = this.navigation_resize {
+                    let max = (f32::from(window.viewport_size().height) - 240.).max(160.);
+                    this.preferences.navigation_height =
+                        (height + f32::from(event.position.y - origin)).clamp(160., max);
+                    cx.notify();
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    let horizontal = this.sidebar_resize.take().is_some();
+                    let vertical = this.navigation_resize.take().is_some();
+                    if horizontal || vertical {
+                        this.save_preferences();
+                    }
                     this.finish_line_selection(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    let horizontal = this.sidebar_resize.take().is_some();
+                    let vertical = this.navigation_resize.take().is_some();
+                    if horizontal || vertical {
+                        this.save_preferences();
+                    }
                     this.finish_line_selection(window, cx);
                 }),
             )
@@ -4404,12 +4458,20 @@ impl Render for Review {
                     ),
             );
         }
-        root = root.child(div().flex_1().min_h_0().p_2().child(h_resizable("workspace-panels")
-            .on_resize(cx.listener(|this, state: &Entity<gpui_component::resizable::ResizableState>, _, cx| {
-                if let Some(width) = state.read(cx).sizes().first() { this.preferences.sidebar_width = f32::from(*width); this.save_preferences(); }
-            }))
-            .child(resizable_panel().size(px(self.preferences.sidebar_width)).size_range(px(220.)..px(500.)).child(div().size_full().pr(px(WORKSPACE_GAP)).child(commits)))
-            .child(resizable_panel().size_range(px(620.)..px(12000.)).child(main))))
+        root = root.child(div().flex_1().min_h_0().p_2().child(
+            div().size_full().flex()
+                .child(div().relative().w(px(sidebar_width)).flex_shrink_0().h_full()
+                    .child(div().size_full().pr(px(WORKSPACE_GAP)).child(commits))
+                    .child(div().id("sidebar-resize-handle")
+                        .debug_selector(|| "sidebar-resize-handle".into())
+                        .absolute().right_0().top_0().bottom_0().w(px(WORKSPACE_GAP))
+                        .cursor_col_resize().occlude()
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.sidebar_resize = Some((event.position.x, sidebar_width));
+                            cx.stop_propagation();
+                        }))))
+                .child(div().flex_1().min_w_0().h_full().child(main))
+        ))
             .child(div().flex().items_center().justify_between().gap_2().px_3().h(px(28.)).flex_shrink_0().bg(p.canvas).border_t_1().border_color(p.border_subtle).text_size(px(10.)).text_color(p.muted)
                 .child(format!("{} → {} · {} commits · {} open threads", short(self.session.snapshot.range.merge_base_oid.as_str()), short(self.session.snapshot.range.tip_oid.as_str()), self.session.snapshot.commits.len(), self.open_thread_count()))
                 .child(self.notice.clone().unwrap_or_else(|| "Click a line to add feedback · Shift-click a range · ⌘F Find · F8 Reviewed".into())));
@@ -4585,6 +4647,21 @@ mod interaction_tests {
     const RANGE_PATCH: &str = "@@ -1,5 +1,5 @@\n one\n two\n-old\n+new\n four\n five\n";
 
     #[gpui::test]
+    fn navigation_and_threads_resize_without_a_divider_line(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, point, px};
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let handle = cx.debug_bounds("navigation-resize-handle").unwrap();
+        let before = cx.debug_bounds("threads-pane").unwrap();
+        let to = handle.center() + point(px(0.), px(40.));
+        cx.simulate_mouse_down(handle.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let after = cx.debug_bounds("threads-pane").unwrap();
+        assert_eq!(after.top() - before.top(), px(40.));
+        cx.read(|cx| assert!(view.read(cx).navigation_resize.is_none()));
+    }
+
+    #[gpui::test]
     fn header_overflow_can_copy_the_file_path(cx: &mut TestAppContext) {
         let (_view, cx) = review_window(cx, RANGE_PATCH);
         let menu = cx.debug_bounds("file-menu-0").unwrap().center();
@@ -4596,6 +4673,75 @@ mod interaction_tests {
                 Some("demo.rs".into())
             );
         });
+    }
+
+    #[gpui::test]
+    fn restored_review_marks_start_collapsed_including_the_initial_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let store = crate::model::Store::at(
+                    directory.path().into(),
+                    &view.session.snapshot,
+                    "feature",
+                );
+                let mut files = Vec::new();
+                for (index, path) in ["demo.rs", "other.rs", "unreviewed.rs"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut diff = view.files[0].diff.clone();
+                    diff.file.file.path = path.into();
+                    if index < 2 {
+                        store.mark_reviewed(&diff.file, None, true).unwrap();
+                    }
+                    files.push(FileView::new(diff));
+                }
+                view.store = Some(store);
+                view.install_scope_files(files, cx);
+            })
+        });
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(0));
+            assert!(view.is_reviewed(0) && view.is_reviewed(1));
+            assert!(!view.files[0].expanded && !view.files[1].expanded);
+            assert!(view.files[2].expanded);
+            assert!(
+                !view
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, crate::model::DiffRow::Code { file: 0 | 1, .. }))
+            );
+        });
+        let row = cx.debug_bounds("file-row-0").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.files[0].expanded && view.is_reviewed(0));
+            assert!(!view.files[1].expanded);
+        });
+    }
+
+    #[gpui::test]
+    fn workspace_resizes_from_the_gap_without_a_border_crossing_the_corner(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{MouseButton, point, px};
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let handle = cx.debug_bounds("sidebar-resize-handle").unwrap();
+        let before = cx.debug_bounds("review-workspace").unwrap();
+        assert_eq!(handle.right(), before.left());
+        let to = handle.center() + point(px(60.), px(0.));
+        cx.simulate_mouse_down(handle.center(), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        let after = cx.debug_bounds("review-workspace").unwrap();
+        assert_eq!(after.left() - before.left(), px(60.));
+        cx.read(|cx| assert!(view.read(cx).sidebar_resize.is_none()));
     }
 
     #[gpui::test]
@@ -4699,7 +4845,10 @@ mod interaction_tests {
             cx.run_until_parked();
             let viewport = cx.debug_bounds("diff-viewport").unwrap();
             let header = cx.debug_bounds("sticky-file-header-0").unwrap();
-            assert_eq!(header.top(), viewport.top());
+            assert_eq!(
+                header.top(),
+                viewport.top() + px(super::PINNED_HEADER_INSET)
+            );
             cx.read(|cx| {
                 let view = view.read(cx);
                 assert_eq!(
@@ -4778,7 +4927,7 @@ mod interaction_tests {
             cx.run_until_parked();
             assert_eq!(
                 cx.debug_bounds("sticky-file-header-1").unwrap().top(),
-                viewport.top()
+                viewport.top() + px(super::PINNED_HEADER_INSET)
             );
         }
         let reviewed = cx.debug_bounds("sticky-mark-reviewed-1").unwrap().center();
@@ -5230,7 +5379,9 @@ mod interaction_tests {
             .expect("target feedback is painted");
         let viewport = cx.debug_bounds("diff-viewport").unwrap();
         assert!(
-            thread.top() >= viewport.top() + gpui::px(super::FILE_HEADER_HEIGHT)
+            thread.top()
+                >= viewport.top()
+                    + gpui::px(super::FILE_HEADER_HEIGHT + super::PINNED_HEADER_INSET)
                 && thread.top() < viewport.bottom()
         );
         cx.update(|window, cx| view.update(cx, |view, cx| view.open_search(window, cx)));
@@ -5244,7 +5395,11 @@ mod interaction_tests {
                 .list
                 .bounds_for_item(view.matches[0].row)
                 .expect("search target is rendered");
-            assert!(target.top() >= viewport.top() + gpui::px(super::FILE_HEADER_HEIGHT));
+            assert!(
+                target.top()
+                    >= viewport.top()
+                        + gpui::px(super::FILE_HEADER_HEIGHT + super::PINNED_HEADER_INSET)
+            );
             assert!(target.bottom() <= viewport.bottom());
         });
     }
