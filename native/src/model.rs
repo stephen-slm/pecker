@@ -40,6 +40,7 @@ impl Default for Preferences {
 pub struct Draft {
     pub findings: Vec<DraftFinding>,
     pub editing_id: Option<uuid::Uuid>,
+    pub replying_id: Option<uuid::Uuid>,
     pub summary: String,
     pub context: ReviewContext,
     pub coverage: ReviewCoverage,
@@ -68,7 +69,7 @@ impl Store {
         ))
     }
 
-    fn at(directory: PathBuf, snapshot: &Snapshot, branch: &str) -> Self {
+    pub(crate) fn at(directory: PathBuf, snapshot: &Snapshot, branch: &str) -> Self {
         let branch_key = digest(&(snapshot.repository.worktree.as_str(), branch));
         let review_key = digest(&(
             &branch_key,
@@ -99,6 +100,63 @@ impl Store {
 
     pub fn save_preferences(&self, value: &Preferences) -> anyhow::Result<()> {
         self.write("preferences.json", value)
+    }
+
+    pub fn threads(&self) -> anyhow::Result<Vec<crate::threads::Thread>> {
+        let directory = self.directory.join("threads").join(&self.branch_key);
+        let files = match std::fs::read_dir(directory) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(error) => return Err(error.into()),
+        };
+        let mut threads = Vec::new();
+        for file in files {
+            let path = file?.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                threads.push(serde_json::from_slice(&std::fs::read(path)?)?);
+            }
+        }
+        threads.sort_by_key(|thread: &crate::threads::Thread| thread.id);
+        Ok(threads)
+    }
+
+    pub fn save_thread(
+        &self,
+        thread: &crate::threads::Thread,
+    ) -> anyhow::Result<crate::threads::Thread> {
+        let name = format!("threads/{}/{}.json", self.branch_key, thread.id);
+        let path = self.directory.join(&name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let mut merged = self
+            .read::<crate::threads::Thread>(&name)?
+            .unwrap_or_else(|| thread.clone());
+        let new_messages: Vec<_> = thread
+            .messages
+            .iter()
+            .filter(|message| !merged.messages.iter().any(|saved| saved.id == message.id))
+            .collect();
+        if merged.resolved()
+            && new_messages
+                .iter()
+                .any(|message| message.author == peeker::domain::ThreadAuthor::Reviewer)
+            && !new_messages
+                .iter()
+                .any(|message| message.resolved == Some(false))
+        {
+            anyhow::bail!(
+                "This thread was resolved in another session. Reopen it before replying."
+            );
+        }
+        merged.merge(thread);
+        self.write(&name, &merged)?;
+        Ok(merged)
     }
 
     pub fn draft(&self) -> anyhow::Result<Option<Draft>> {
@@ -317,9 +375,12 @@ pub fn review_rows(
             && !(composer_open && draft.editing_id.is_some() && finding.id == draft.editing_id)
         {
             output.push(DiffRow::Finding(index));
+            if composer_open && draft.replying_id == finding.id {
+                output.push(DiffRow::Composer);
+            }
         }
     }
-    if composer_open && draft.anchor.is_none() {
+    if composer_open && draft.anchor.is_none() && draft.replying_id.is_none() {
         output.push(DiffRow::Composer);
     }
     for row in rows(files, split) {
@@ -355,10 +416,17 @@ pub fn review_rows(
                     findings.push(index);
                 }
             }
-            composer = composer_open && draft.anchor.as_ref().is_some_and(matches);
+            composer = composer_open
+                && draft.replying_id.is_none()
+                && draft.anchor.as_ref().is_some_and(matches);
         }
         output.push(row);
-        output.extend(findings.into_iter().map(DiffRow::Finding));
+        for index in findings {
+            output.push(DiffRow::Finding(index));
+            if composer_open && draft.replying_id == draft.findings[index].id {
+                output.push(DiffRow::Composer);
+            }
+        }
         if composer {
             output.push(DiffRow::Composer);
         }
@@ -588,6 +656,8 @@ mod tests {
     fn finding(anchor: Option<DraftAnchor>) -> DraftFinding {
         DraftFinding {
             id: Some(uuid::Uuid::now_v7()),
+            thread_id: None,
+            conversation: vec![],
             intent: peeker::domain::FindingIntent::ShouldFix,
             category: peeker::domain::FindingCategory::Other,
             title: "Feedback".into(),
@@ -648,6 +718,26 @@ mod tests {
         assert!(
             matches!(&matching[thread - 1], DiffRow::Code { new: Some(line), .. } if line.new_line == Some(2))
         );
+    }
+
+    #[test]
+    fn replying_keeps_the_original_thread_before_the_new_editor() {
+        let mut draft = anchored_draft(peeker::domain::DiffSide::New, 2);
+        draft.findings.push(finding(draft.anchor.clone()));
+        draft.replying_id = draft.findings[0].id;
+        let rows = review_rows(&[file()], false, &draft, true, None);
+        let thread = rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Finding(0)))
+            .unwrap();
+        assert!(matches!(rows[thread + 1], DiffRow::Composer));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, DiffRow::Composer))
+                .count(),
+            1
+        );
+        assert_eq!(draft.findings[0].observation, "Explain the change");
     }
 
     #[test]

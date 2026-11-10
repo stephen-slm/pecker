@@ -303,6 +303,12 @@
         "category": {
           "$ref": "#/definitions/FindingCategory"
         },
+        "conversation": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ThreadMessage"
+          }
+        },
         "evidence": {
           "anyOf": [
             {
@@ -340,6 +346,13 @@
             "string",
             "null"
           ]
+        },
+        "thread_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "uuid"
         },
         "title": {
           "type": "string"
@@ -642,6 +655,46 @@
         "session_id": {
           "type": "string",
           "format": "uuid"
+        }
+      }
+    },
+    "ThreadAuthor": {
+      "type": "string",
+      "enum": [
+        "reviewer",
+        "agent",
+        "system"
+      ]
+    },
+    "ThreadMessage": {
+      "type": "object",
+      "required": [
+        "author",
+        "body",
+        "id"
+      ],
+      "properties": {
+        "author": {
+          "$ref": "#/definitions/ThreadAuthor"
+        },
+        "body": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "resolved": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     },

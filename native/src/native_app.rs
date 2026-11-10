@@ -27,6 +27,7 @@ use peeker::session::{
 use uuid::Uuid;
 
 use crate::model::{self, DiffRow, Draft, FileView, Preferences, Store};
+use crate::threads::Thread;
 use crate::{navigation, nord, presentation, syntax};
 
 // GitButler's native medium code size and number-cell metrics.
@@ -350,6 +351,8 @@ struct Review {
     store: Option<Store>,
     preferences: Preferences,
     draft: Draft,
+    threads: BTreeMap<Uuid, Thread>,
+    show_resolved_threads: bool,
     editors: Editors,
     focus: FocusHandle,
     files_focus: FocusHandle,
@@ -519,10 +522,49 @@ impl Review {
         let notice = recovered
             .as_ref()
             .map(|_| "Recovered draft for this exact snapshot".to_owned());
-        let draft = recovered.unwrap_or_else(|| Draft {
+        let mut draft = recovered.unwrap_or_else(|| Draft {
             context: session.context.clone().unwrap_or_default(),
             ..Default::default()
         });
+        let mut threads: BTreeMap<Uuid, Thread> =
+            match store.as_ref().map(Store::threads).transpose() {
+                Ok(records) => records
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|thread| (thread.id, thread))
+                    .collect(),
+                Err(e) => {
+                    error = Some(format!("Could not load conversations: {e}"));
+                    BTreeMap::new()
+                }
+            };
+        if let Some(round) = &session.round {
+            match round.lock() {
+                Ok(round) => crate::threads::import_journal(&mut threads, &round.journal),
+                Err(e) => error = Some(format!("Could not load review responses: {e}")),
+            }
+        }
+        let tip = session.snapshot.range.tip_oid.as_str();
+        for finding in &mut draft.findings {
+            let record = Thread::new(finding.clone(), tip.into());
+            finding.thread_id = Some(record.id);
+            threads.entry(record.id).or_insert(record);
+        }
+        for thread in threads.values_mut() {
+            if let Some(store) = &store {
+                match store.save_thread(thread) {
+                    Ok(saved) => *thread = saved,
+                    Err(e) => error = Some(format!("Could not save conversation: {e}")),
+                }
+            }
+            if !draft
+                .findings
+                .iter()
+                .any(|finding| finding.thread_id == Some(thread.id))
+            {
+                draft.findings.push(thread.projection(tip));
+            }
+        }
         let editors = Editors {
             filter: editor("", "Filter", 1, window, cx),
             feedback: editor(&draft.feedback, "Write your feedback…", 4, window, cx),
@@ -591,6 +633,8 @@ impl Review {
             store,
             preferences,
             draft,
+            threads,
+            show_resolved_threads: false,
             editors,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -1053,6 +1097,15 @@ impl Review {
         extend: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.draft.replying_id.is_some() {
+            if !self.editors.feedback.read(cx).value().trim().is_empty() {
+                self.error =
+                    Some("Save or cancel your reply before selecting another section.".into());
+                cx.notify();
+                return;
+            }
+            self.draft.replying_id = None;
+        }
         let compatible = self.selection_pivot.is_some_and(|(file, hunk, side, _)| {
             (file, hunk, side) == (location.0, location.1, location.2)
         });
@@ -1242,6 +1295,31 @@ impl Review {
             cx.notify();
             return;
         }
+        if let Some(id) = self.draft.replying_id {
+            let Some(index) = self
+                .draft
+                .findings
+                .iter()
+                .position(|finding| finding.id == Some(id))
+            else {
+                return;
+            };
+            let Some(mut thread) = self.conversation(index).cloned() else {
+                return;
+            };
+            if thread.resolved() {
+                self.error = Some("This thread is resolved. Reopen it before replying.".into());
+                cx.notify();
+                return;
+            }
+            thread.reply(self.draft.feedback.trim().into());
+            if !self.save_conversation(thread) {
+                cx.notify();
+                return;
+            }
+            self.cancel_prompt(window, cx);
+            return;
+        }
         let observation = self.draft.feedback.trim().to_owned();
         let title = observation
             .lines()
@@ -1262,8 +1340,10 @@ impl Review {
                 sources: lines(&self.draft.sources),
             })
         };
-        let finding = DraftFinding {
+        let mut finding = DraftFinding {
             id: self.draft.editing_id.or_else(|| Some(Uuid::now_v7())),
+            thread_id: None,
+            conversation: vec![],
             intent: FindingIntent::Feedback,
             category: FindingCategory::Other,
             title,
@@ -1299,6 +1379,15 @@ impl Review {
         {
             self.set_reviewed(index, false);
         }
+        let thread = Thread::new(
+            finding.clone(),
+            self.session.snapshot.range.tip_oid.as_str().into(),
+        );
+        finding.thread_id = Some(thread.id);
+        if !self.save_conversation(thread) {
+            cx.notify();
+            return;
+        }
         if let Some(index) = self
             .draft
             .findings
@@ -1310,6 +1399,7 @@ impl Review {
             self.draft.findings.push(finding);
         }
         self.draft.editing_id = None;
+        self.draft.replying_id = None;
         self.draft.anchor = None;
         self.composer_open = false;
         self.selection_pivot = None;
@@ -1327,11 +1417,78 @@ impl Review {
         self.rebuild(cx);
     }
 
+    fn conversation(&self, index: usize) -> Option<&Thread> {
+        let finding = &self.draft.findings[index];
+        finding
+            .thread_id
+            .or(finding.id)
+            .and_then(|id| self.threads.get(&id))
+    }
+
+    fn save_conversation(&mut self, thread: Thread) -> bool {
+        let saved = match &self.store {
+            Some(store) => match store.save_thread(&thread) {
+                Ok(saved) => saved,
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Could not save conversation; your text is retained: {error}"
+                    ));
+                    return false;
+                }
+            },
+            None => thread,
+        };
+        self.threads.insert(saved.id, saved);
+        true
+    }
+
+    fn thread_resolved(&self, index: usize) -> bool {
+        self.conversation(index).is_some_and(Thread::resolved)
+    }
+
+    fn open_thread_count(&self) -> usize {
+        (0..self.draft.findings.len())
+            .filter(|index| !self.thread_resolved(*index))
+            .count()
+    }
+
+    fn resolve_thread(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.draft.replying_id == self.draft.findings[index].id {
+            if !self.editors.feedback.read(cx).value().trim().is_empty() {
+                self.error = Some("Save or cancel your reply before resolving this thread.".into());
+                cx.notify();
+                return;
+            }
+            self.composer_open = false;
+            self.draft.replying_id = None;
+            self.draft.anchor = None;
+        }
+        let mut thread = self.conversation(index).cloned().unwrap_or_else(|| {
+            Thread::new(
+                self.draft.findings[index].clone(),
+                self.session.snapshot.range.tip_oid.as_str().into(),
+            )
+        });
+        thread.set_resolved(!thread.resolved());
+        self.save_conversation(thread);
+        self.rebuild(cx);
+    }
+
     fn request(&mut self, cx: &App) -> FinalizeRequest {
         self.capture(cx);
         FinalizeRequest {
             summary: Some(self.draft.summary.clone()),
-            findings: self.draft.findings.clone(),
+            findings: self
+                .draft
+                .findings
+                .iter()
+                .enumerate()
+                .filter_map(|(index, finding)| match self.conversation(index) {
+                    Some(thread) if thread.resolved() => None,
+                    Some(thread) => Some(thread.payload(finding.clone())),
+                    None => Some(finding.clone()),
+                })
+                .collect(),
             context: Some(self.draft.context.clone()),
             coverage: Some(self.draft.coverage.clone()),
         }
@@ -2571,6 +2728,7 @@ impl Review {
         }
         self.draft.anchor = None;
         self.draft.editing_id = None;
+        self.draft.replying_id = None;
         self.composer_open = true;
         self.dialog_open = false;
         self.rebuild(cx);
@@ -2603,6 +2761,7 @@ impl Review {
         self.drag_selection = None;
         self.draft.anchor = None;
         self.draft.editing_id = None;
+        self.draft.replying_id = None;
         for input in [
             &self.editors.feedback,
             &self.editors.criteria,
@@ -2616,53 +2775,46 @@ impl Review {
         self.rebuild(cx);
     }
 
-    fn edit_finding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn reply_to_finding(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.capture(cx);
         if self.composer_open && !self.draft.feedback.trim().is_empty() {
-            self.error =
-                Some("Save or cancel your current feedback before editing another thread.".into());
+            self.error = Some(
+                "Save or cancel your current feedback before replying to another thread.".into(),
+            );
             cx.notify();
             return;
         }
-        let finding = self.draft.findings[index].clone();
-        self.draft.editing_id = finding.id;
-        self.draft.anchor = finding.anchor;
-        self.confidence = finding
-            .evidence
-            .as_ref()
-            .and_then(|evidence| {
-                CONFIDENCES
-                    .iter()
-                    .position(|confidence| *confidence == evidence.confidence)
-            })
-            .unwrap_or(0);
-        let evidence = finding.evidence;
-        let values = [
-            (&self.editors.feedback, finding.observation),
-            (
-                &self.editors.criteria,
-                finding.acceptance_criteria.join("\n"),
-            ),
-            (
-                &self.editors.scenario,
-                evidence
-                    .as_ref()
-                    .map(|evidence| evidence.failure_scenario.clone())
-                    .unwrap_or_default(),
-            ),
-            (
-                &self.editors.sources,
-                evidence
-                    .map(|evidence| evidence.sources.join("\n"))
-                    .unwrap_or_default(),
-            ),
-        ];
-        for (input, value) in values {
-            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        if self.thread_resolved(index) {
+            return;
         }
+        if self.conversation(index).is_none() {
+            let thread = Thread::new(
+                self.draft.findings[index].clone(),
+                self.session.snapshot.range.tip_oid.as_str().into(),
+            );
+            if !self.save_conversation(thread) {
+                cx.notify();
+                return;
+            }
+        }
+        self.draft.replying_id = self.draft.findings[index].id;
+        self.draft.editing_id = None;
+        self.draft.anchor = self.draft.findings[index].anchor.clone();
         self.composer_open = true;
-        self.resume_prompt(window, cx);
-        self.save_draft(cx);
+        self.composer_details = false;
+        self.dialog_open = false;
+        self.focused_thread = self.draft.findings[index].id;
+        for input in [
+            &self.editors.feedback,
+            &self.editors.criteria,
+            &self.editors.scenario,
+            &self.editors.sources,
+        ] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.rebuild(cx);
+        self.reveal_composer();
+        self.focus_feedback(window, cx);
     }
 
     fn submit_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2709,7 +2861,7 @@ impl Review {
             .border_color(p.accent)
             .child(div().text_size(px(12.)).text_color(p.accent).child(title));
         form = form.child(Input::new(&self.editors.feedback).small());
-        if self.composer_details {
+        if self.composer_details && self.draft.replying_id.is_none() {
             form = form
                 .child(field("ACCEPTANCE CRITERIA", &self.editors.criteria))
                 .child(field("FAILURE SCENARIO", &self.editors.scenario))
@@ -2737,21 +2889,23 @@ impl Review {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    Button::new("feedback-details")
-                        .small()
-                        .ghost()
-                        .label(if self.composer_details {
-                            "Hide details"
-                        } else {
-                            "Evidence & criteria"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.composer_details = !this.composer_details;
-                            this.invalidate_composer();
-                            cx.notify();
-                        })),
-                )
+                .when(self.draft.replying_id.is_none(), |row| {
+                    row.child(
+                        Button::new("feedback-details")
+                            .small()
+                            .ghost()
+                            .label(if self.composer_details {
+                                "Hide details"
+                            } else {
+                                "Evidence & criteria"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.composer_details = !this.composer_details;
+                                this.invalidate_composer();
+                                cx.notify();
+                            })),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -2776,7 +2930,9 @@ impl Review {
                             Button::new("save-feedback")
                                 .small()
                                 .primary()
-                                .label(if self.draft.editing_id.is_some() {
+                                .label(if self.draft.replying_id.is_some() {
+                                    "Reply"
+                                } else if self.draft.editing_id.is_some() {
                                     "Save changes"
                                 } else {
                                     "Add feedback"
@@ -2825,39 +2981,70 @@ impl Review {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_color(p.accent)
-                            .text_size(px(11.))
-                            .child("You · Feedback"),
-                    )
+                    .child(div().text_color(p.accent).text_size(px(11.)).child(
+                        if self.thread_resolved(index) {
+                            "Resolved thread"
+                        } else {
+                            "Open thread"
+                        },
+                    ))
                     .child(
                         div()
                             .flex()
                             .gap_1()
                             .child(
                                 Button::new(("edit-feedback", index))
+                                    .debug_selector(move || format!("reply-to-thread-{index}"))
                                     .small()
                                     .ghost()
-                                    .label("Edit")
+                                    .label("Reply")
+                                    .disabled(self.thread_resolved(index))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.edit_finding(index, window, cx)
+                                        this.reply_to_finding(index, window, cx)
                                     })),
                             )
                             .child(
                                 Button::new(("remove-feedback", index))
+                                    .debug_selector(move || format!("resolve-thread-{index}"))
                                     .small()
                                     .ghost()
-                                    .label("Remove")
+                                    .label(if self.thread_resolved(index) {
+                                        "Reopen"
+                                    } else {
+                                        "Resolve"
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.draft.findings.remove(index);
-                                        this.save_draft(cx);
-                                        this.rebuild(cx);
+                                        this.resolve_thread(index, cx);
                                     })),
                             ),
                     ),
-            )
-            .child(finding.observation.clone());
+            );
+        if let Some(conversation) = self.conversation(index) {
+            if finding.anchor.is_none()
+                && let Some(anchor) = &conversation.finding.anchor
+            {
+                thread = thread.child(div().text_size(px(11.)).text_color(p.muted)
+                    .child(format!("Original location: {}:{}–{}. The code changed; this conversation remains available here.", anchor.path, anchor.start_line, anchor.end_line)));
+            }
+            for message in &conversation.messages {
+                let author = match message.author {
+                    peeker::domain::ThreadAuthor::Reviewer => "You",
+                    peeker::domain::ThreadAuthor::Agent => "AI",
+                    peeker::domain::ThreadAuthor::System => "Status",
+                };
+                thread = thread.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .py_2()
+                        .child(div().text_size(px(11.)).text_color(p.accent).child(author))
+                        .child(message.body.clone()),
+                );
+            }
+        } else {
+            thread = thread.child(finding.observation.clone());
+        }
         for criterion in &finding.acceptance_criteria {
             thread = thread.child(
                 div()
@@ -3056,25 +3243,46 @@ impl Review {
             .iter()
             .enumerate()
             .filter_map(|(index, finding)| {
+                if self.thread_resolved(index) && !self.show_resolved_threads {
+                    return None;
+                }
                 let path = finding
                     .anchor
                     .as_ref()
+                    .or_else(|| {
+                        self.conversation(index)
+                            .and_then(|thread| thread.finding.anchor.as_ref())
+                    })
                     .map(|anchor| anchor.path.as_str())
                     .unwrap_or("General feedback");
-                let editing = finding.id.is_some() && finding.id == self.draft.editing_id;
+                let editing = finding.id.is_some()
+                    && (finding.id == self.draft.editing_id
+                        || finding.id == self.draft.replying_id);
                 let text = if editing {
                     &self.draft.feedback
                 } else {
                     &finding.observation
                 };
+                let conversation = self
+                    .conversation(index)
+                    .map(|thread| {
+                        thread
+                            .messages
+                            .iter()
+                            .map(|message| message.body.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
                 (scope_matches
                     || self
                         .navigation_filter
-                        .matches(&[path, text, &finding.title]))
+                        .matches(&[path, text, &finding.title, &conversation]))
                 .then_some(ThreadEntry::Finding(index))
             })
             .collect();
-        if self.composer_open && self.draft.editing_id.is_none() {
+        if self.composer_open && self.draft.editing_id.is_none() && self.draft.replying_id.is_none()
+        {
             let path = self
                 .draft
                 .anchor
@@ -3097,7 +3305,9 @@ impl Review {
         let (text, anchor, selected, draft, id) = match entry {
             ThreadEntry::Finding(index) => {
                 let finding = &self.draft.findings[index];
-                let editing = finding.id.is_some() && finding.id == self.draft.editing_id;
+                let editing = finding.id.is_some()
+                    && (finding.id == self.draft.editing_id
+                        || finding.id == self.draft.replying_id);
                 (
                     if editing {
                         &self.draft.feedback
@@ -3172,7 +3382,15 @@ impl Review {
                     .child(location),
             )
             .on_click(cx.listener(move |this, _, window, cx| match entry {
-                ThreadEntry::Finding(index) => this.go_to_thread(index, window, cx),
+                ThreadEntry::Finding(index) => {
+                    if this.draft.replying_id.is_some()
+                        && this.draft.replying_id == this.draft.findings[index].id
+                    {
+                        this.resume_prompt(window, cx);
+                    } else {
+                        this.go_to_thread(index, window, cx);
+                    }
+                }
                 ThreadEntry::Draft => this.resume_prompt(window, cx),
             }))
             .into_any_element()
@@ -3203,6 +3421,26 @@ impl Review {
                     .items_center()
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Threads"))
+                    .child(
+                        Button::new("show-resolved-threads")
+                            .small()
+                            .ghost()
+                            .debug_selector(|| "show-resolved-threads".into())
+                            .icon(if self.show_resolved_threads {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            })
+                            .tooltip(if self.show_resolved_threads {
+                                "Hide resolved threads"
+                            } else {
+                                "Show resolved threads"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_resolved_threads = !this.show_resolved_threads;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .text_size(px(11.))
@@ -3779,7 +4017,7 @@ impl Review {
                         Button::new("review-submit")
                             .small()
                             .primary()
-                            .label(format!("Review & submit ({})", self.draft.findings.len()))
+                            .label(format!("Review & submit ({})", self.open_thread_count()))
                             .disabled(self.busy || self.loading)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.set_tab(0, window, cx)),
@@ -3801,7 +4039,7 @@ impl Review {
             .child(field("REVIEW SUMMARY", &self.editors.summary))
             .child(format!(
                 "{} findings · {} files viewed · {} files marked reviewed",
-                self.draft.findings.len(),
+                self.open_thread_count(),
                 self.draft.coverage.viewed_files.len(),
                 self.draft.coverage.reviewed_files.len()
             ));
@@ -3812,6 +4050,9 @@ impl Review {
                 ));
         }
         for (index, finding) in self.draft.findings.iter().enumerate() {
+            if self.thread_resolved(index) {
+                continue;
+            }
             let label = finding
                 .anchor
                 .as_ref()
@@ -4086,11 +4327,15 @@ impl Render for Review {
             .track_focus(&self.focus)
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.finish_line_selection(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.finish_line_selection(window, cx);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.finish_line_selection(window, cx)),
+                cx.listener(|this, _, window, cx| {
+                    this.finish_line_selection(window, cx);
+                }),
             )
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_cancel(window, cx)))
             .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit_action(window, cx)))
@@ -4166,7 +4411,7 @@ impl Render for Review {
             .child(resizable_panel().size(px(self.preferences.sidebar_width)).size_range(px(220.)..px(500.)).child(div().size_full().pr(px(WORKSPACE_GAP)).child(commits)))
             .child(resizable_panel().size_range(px(620.)..px(12000.)).child(main))))
             .child(div().flex().items_center().justify_between().gap_2().px_3().h(px(28.)).flex_shrink_0().bg(p.canvas).border_t_1().border_color(p.border_subtle).text_size(px(10.)).text_color(p.muted)
-                .child(format!("{} → {} · {} commits · {} findings", short(self.session.snapshot.range.merge_base_oid.as_str()), short(self.session.snapshot.range.tip_oid.as_str()), self.session.snapshot.commits.len(), self.draft.findings.len()))
+                .child(format!("{} → {} · {} commits · {} open threads", short(self.session.snapshot.range.merge_base_oid.as_str()), short(self.session.snapshot.range.tip_oid.as_str()), self.session.snapshot.commits.len(), self.open_thread_count()))
                 .child(self.notice.clone().unwrap_or_else(|| "Click a line to add feedback · Shift-click a range · ⌘F Find · F8 Reviewed".into())));
         if self.dialog_open {
             root = root.child(self.render_details_dialog(cx));
@@ -4224,6 +4469,14 @@ mod interaction_tests {
         cx: &'a mut TestAppContext,
         patch: &str,
     ) -> (gpui::Entity<Review>, &'a mut gpui::VisualTestContext) {
+        review_window_with_store(cx, patch, None)
+    }
+
+    fn review_window_with_store<'a>(
+        cx: &'a mut TestAppContext,
+        patch: &str,
+        store: Option<crate::model::Store>,
+    ) -> (gpui::Entity<Review>, &'a mut gpui::VisualTestContext) {
         let patch = patch.to_owned();
         cx.update(super::initialize_ui);
         let result: ReviewResult =
@@ -4251,7 +4504,7 @@ mod interaction_tests {
                 let mut view = Review::with_storage(
                     session,
                     Arc::new(AtomicI32::new(2)),
-                    None,
+                    store,
                     None,
                     window,
                     cx,
@@ -4343,6 +4596,71 @@ mod interaction_tests {
                 Some("demo.rs".into())
             );
         });
+    }
+
+    #[gpui::test]
+    fn conversations_reload_without_draft_recovery_and_resolve_without_losing_history(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let snapshot = cx.read(|cx| view.read(cx).session.snapshot.clone());
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.store = Some(crate::model::Store::at(
+                    directory.path().into(),
+                    &snapshot,
+                    "feature",
+                ));
+                view.general_prompt(window, cx);
+            })
+        });
+        cx.simulate_input("Why does cancellation retry?");
+        cx.dispatch_action(super::Submit);
+        let original_id = cx.read(|cx| view.read(cx).draft.findings[0].id);
+        let reply = cx.debug_bounds("reply-to-thread-0").unwrap().center();
+        cx.simulate_click(reply, Modifiers::none());
+        cx.simulate_input("Please also cover a closed connection.");
+        cx.dispatch_action(super::Submit);
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.draft.findings.len(), 1);
+            assert_eq!(view.conversation(0).unwrap().messages.len(), 2);
+            assert!(!view.composer_open);
+            assert!(!view.preferences.persist_drafts);
+        });
+        let mut app = cx.cx.clone();
+        let store = crate::model::Store::at(directory.path().into(), &snapshot, "feature");
+        let (reopened, cx) = review_window_with_store(&mut app, RANGE_PATCH, Some(store));
+        let payload = cx.update(|_, cx| reopened.update(cx, |view, cx| view.request(cx)));
+        assert_eq!(payload.findings.len(), 1);
+        assert_ne!(payload.findings[0].id, original_id);
+        assert_eq!(payload.findings[0].thread_id, original_id);
+        assert_eq!(payload.findings[0].conversation.len(), 2);
+        assert_eq!(
+            payload.findings[0].requested_change,
+            "Please also cover a closed connection."
+        );
+        let resolve = cx.debug_bounds("resolve-thread-0").unwrap().center();
+        cx.simulate_click(resolve, Modifiers::none());
+        let payload = cx.update(|_, cx| reopened.update(cx, |view, cx| view.request(cx)));
+        assert!(
+            payload.findings.is_empty(),
+            "closed conversations are not submitted as open feedback"
+        );
+        cx.read(|cx| {
+            let view = reopened.read(cx);
+            assert!(view.thread_entries().is_empty());
+            assert_eq!(view.conversation(0).unwrap().messages.len(), 3);
+        });
+        let history = cx.debug_bounds("show-resolved-threads").unwrap().center();
+        cx.simulate_click(history, Modifiers::none());
+        cx.read(|cx| assert_eq!(reopened.read(cx).thread_entries().len(), 1));
+        let saved = crate::model::Store::at(directory.path().into(), &snapshot, "feature")
+            .threads()
+            .unwrap();
+        assert!(saved[0].resolved());
+        assert_eq!(saved[0].messages.len(), 3);
     }
 
     #[gpui::test]
@@ -4846,6 +5164,8 @@ mod interaction_tests {
         let id = uuid::Uuid::now_v7();
         view.draft.findings.push(peeker::session::DraftFinding {
             id: Some(id),
+            thread_id: None,
+            conversation: vec![],
             intent: peeker::domain::FindingIntent::Feedback,
             category: peeker::domain::FindingCategory::Other,
             title: "Thread".into(),

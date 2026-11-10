@@ -105,6 +105,10 @@ pub struct FinalizeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DraftFinding {
     pub id: Option<Uuid>,
+    #[serde(default)]
+    pub thread_id: Option<Uuid>,
+    #[serde(default)]
+    pub conversation: Vec<crate::domain::ThreadMessage>,
     pub intent: FindingIntent,
     pub category: FindingCategory,
     pub title: String,
@@ -566,6 +570,8 @@ pub fn build_findings(state: &AppState, drafts: Vec<DraftFinding>) -> Result<Vec
             };
             Ok(Finding {
                 id: finding_id,
+                thread_id: draft.thread_id,
+                conversation: draft.conversation,
                 kind,
                 intent: draft.intent,
                 category: draft.category,
@@ -979,6 +985,8 @@ mod tests {
             summary: None,
             findings: vec![DraftFinding {
                 id: Some(Uuid::now_v7()),
+                thread_id: None,
+                conversation: vec![],
                 intent: FindingIntent::ShouldFix,
                 category: FindingCategory::Correctness,
                 title: "Check wording".to_owned(),

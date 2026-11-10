@@ -420,6 +420,7 @@ fn round_info(path: &Path, journal: &SessionJournal) -> RoundInfo {
 pub fn carried_findings(journal: &SessionJournal, current_tip: &ObjectId) -> Vec<CarriedFinding> {
     let mut findings = Vec::<CarriedFinding>::new();
     let mut positions = HashMap::new();
+    let mut thread_positions = HashMap::new();
     for round in &journal.rounds {
         if let Some(receipts) = &round.resolutions {
             for receipt in &receipts.findings {
@@ -445,14 +446,21 @@ pub fn carried_findings(journal: &SessionJournal, current_tip: &ObjectId) -> Vec
             .filter(|result| result.decision == Decision::Submit)
         {
             for finding in &result.findings {
-                positions.insert(finding.id, findings.len());
-                findings.push(CarriedFinding {
+                let thread_id = finding.thread_id.unwrap_or(finding.id);
+                let index = *thread_positions.entry(thread_id).or_insert(findings.len());
+                positions.insert(finding.id, index);
+                let carried = CarriedFinding {
                     finding: finding.clone(),
                     source_review_id: result.review_id,
                     state: FindingState::Open,
                     resolution: None,
                     proposed_tip_oid: None,
-                });
+                };
+                if index == findings.len() {
+                    findings.push(carried);
+                } else {
+                    findings[index] = carried;
+                }
             }
         }
     }

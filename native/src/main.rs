@@ -5,6 +5,7 @@ mod navigation;
 mod nord;
 mod presentation;
 mod syntax;
+mod threads;
 
 use std::error::Error;
 use std::fs;

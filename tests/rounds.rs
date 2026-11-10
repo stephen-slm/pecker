@@ -109,6 +109,39 @@ impl Session {
 }
 
 #[test]
+fn continued_conversations_keep_a_stable_thread_without_reusing_finding_ids() {
+    let session = Session::new();
+    let mut round = session.continue_plan('d', None).unwrap().begin().unwrap();
+    let mut result = session.first.clone();
+    result.review_id = round.info().review_id;
+    result.range = session.snapshot('d').range;
+    result.round = Some(round.reference());
+    result.findings[0].thread_id = Some(session.first.findings[0].id);
+    result.findings[0].id = Uuid::now_v7();
+    result.findings[0].anchor = None;
+    result.findings[0].kind = peeker::domain::FindingKind::General;
+    result.findings[0].conversation = vec![peeker::domain::ThreadMessage {
+        id: Uuid::now_v7(),
+        author: peeker::domain::ThreadAuthor::Reviewer,
+        body: "Please verify the closed connection case as well.".into(),
+        source: None,
+        resolved: None,
+    }];
+    round.finish(&result).unwrap();
+    let info = round.info();
+    assert_eq!(info.findings.len(), 1);
+    assert_eq!(info.findings[0].finding.id, result.findings[0].id);
+    assert_eq!(
+        info.findings[0].finding.thread_id,
+        Some(session.first.findings[0].id)
+    );
+    assert_eq!(
+        round.journal.rounds[0].result.as_ref(),
+        Some(&session.first)
+    );
+}
+
+#[test]
 fn original_result_survives_transport_cleanup_and_receipts_preserve_finding_ids() {
     let session = Session::new();
     let original_bytes = fs::read(&session.round.path).unwrap();

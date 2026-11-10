@@ -1,0 +1,405 @@
+use peeker::domain::{Finding, GitPath, ThreadAuthor, ThreadMessage};
+use peeker::rounds::{AgentResolutions, FindingResolution};
+use peeker::session::{DraftAnchor, DraftFinding};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: Uuid,
+    pub finding: DraftFinding,
+    pub origin_tip: String,
+    pub messages: Vec<ThreadMessage>,
+}
+
+pub fn import_journal(
+    threads: &mut BTreeMap<Uuid, Thread>,
+    journal: &peeker::rounds::SessionJournal,
+) {
+    let mut finding_threads = BTreeMap::new();
+    for round in &journal.rounds {
+        if let Some(receipts) = &round.resolutions {
+            for reply in &receipts.findings {
+                if let Some(thread) = finding_threads
+                    .get(&reply.finding_id)
+                    .and_then(|id| threads.get_mut(id))
+                {
+                    thread.import_reply(receipts, reply);
+                }
+            }
+        }
+        if let Some(result) = round
+            .result
+            .as_ref()
+            .filter(|result| result.decision == peeker::domain::Decision::Submit)
+        {
+            for finding in &result.findings {
+                let thread = Thread::from_result(finding, result.range.tip_oid.as_str().into());
+                finding_threads.insert(finding.id, thread.id);
+                threads
+                    .entry(thread.id)
+                    .and_modify(|saved| saved.merge(&thread))
+                    .or_insert(thread);
+            }
+        }
+    }
+}
+
+impl Thread {
+    pub fn new(mut finding: DraftFinding, tip: String) -> Self {
+        let id = finding
+            .thread_id
+            .or(finding.id)
+            .unwrap_or_else(Uuid::now_v7);
+        finding.thread_id = Some(id);
+        let messages = if finding.conversation.is_empty() {
+            vec![ThreadMessage {
+                id,
+                author: ThreadAuthor::Reviewer,
+                body: finding.observation.clone(),
+                source: None,
+                resolved: None,
+            }]
+        } else {
+            finding.conversation.clone()
+        };
+        finding.conversation.clear();
+        Self {
+            id,
+            finding,
+            origin_tip: tip,
+            messages,
+        }
+    }
+
+    pub fn from_result(finding: &Finding, tip: String) -> Self {
+        Self::new(
+            DraftFinding {
+                id: Some(finding.id),
+                thread_id: finding.thread_id,
+                conversation: finding.conversation.clone(),
+                intent: finding.intent,
+                category: finding.category,
+                title: finding.title.clone(),
+                observation: finding.observation.clone(),
+                requested_change: finding.requested_change.clone(),
+                anchor: finding.anchor.as_ref().and_then(|anchor| {
+                    let path = match anchor
+                        .file
+                        .new_path
+                        .as_ref()
+                        .or(anchor.file.old_path.as_ref())?
+                    {
+                        GitPath::Utf8(path) => path.clone(),
+                        _ => return None,
+                    };
+                    Some(DraftAnchor {
+                        path,
+                        side: anchor.side,
+                        start_line: anchor.start_line,
+                        end_line: anchor.end_line,
+                        hunk_header: anchor.hunk_header.clone(),
+                        commit_oid: anchor.origin_commit_oid.as_ref().map(ToString::to_string),
+                    })
+                }),
+                acceptance_criteria: finding.acceptance_criteria.clone(),
+                evidence: finding.evidence.clone(),
+            },
+            tip,
+        )
+    }
+
+    pub fn resolved(&self) -> bool {
+        self.messages
+            .iter()
+            .rev()
+            .find_map(|message| message.resolved)
+            .unwrap_or(false)
+    }
+
+    pub fn reply(&mut self, body: String) {
+        self.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::Reviewer,
+            body,
+            source: None,
+            resolved: None,
+        });
+    }
+
+    pub fn set_resolved(&mut self, resolved: bool) {
+        self.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::System,
+            body: if resolved {
+                "Thread resolved"
+            } else {
+                "Thread reopened"
+            }
+            .into(),
+            source: None,
+            resolved: Some(resolved),
+        });
+    }
+
+    pub fn import_reply(&mut self, receipts: &AgentResolutions, response: &FindingResolution) {
+        let source = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    receipts.source_review_id,
+                    &receipts.proposed_snapshot.tip_oid,
+                    response
+                ))
+                .expect("serializable receipt")
+            )
+        );
+        if self
+            .messages
+            .iter()
+            .any(|message| message.source.as_ref() == Some(&source))
+        {
+            return;
+        }
+        let mut body = format!(
+            "{}\n\n{:?} · {}",
+            response.explanation, response.disposition, receipts.agent
+        );
+        for check in &response.checks {
+            body.push_str(&format!(
+                "\n\n{} · exit {}\n{}",
+                check.command.join(" "),
+                check.exit_code,
+                check.output
+            ));
+        }
+        if !response.unresolved_criteria.is_empty() {
+            body.push_str(&format!(
+                "\n\nStill open: {}",
+                response.unresolved_criteria.join("; ")
+            ));
+        }
+        if !response.next_action.is_empty() {
+            body.push_str(&format!("\n\nNext: {}", response.next_action));
+        }
+        self.messages.push(ThreadMessage {
+            id: Uuid::now_v7(),
+            author: ThreadAuthor::Agent,
+            body,
+            source: Some(source),
+            resolved: None,
+        });
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        for message in &other.messages {
+            if !self.messages.iter().any(|saved| {
+                saved.id == message.id
+                    || (message.source.is_some() && saved.source == message.source)
+            }) {
+                self.messages.push(message.clone());
+            }
+        }
+        self.messages.sort_by_key(|message| message.id);
+    }
+
+    pub fn projection(&self, tip: &str) -> DraftFinding {
+        let mut finding = self.finding.clone();
+        finding.id = Some(Uuid::now_v7());
+        finding.thread_id = Some(self.id);
+        if self.origin_tip != tip {
+            finding.anchor = None;
+        }
+        finding
+    }
+
+    pub fn payload(&self, mut finding: DraftFinding) -> DraftFinding {
+        finding.thread_id = Some(self.id);
+        finding.conversation = self.messages.clone();
+        if let Some(latest) = self
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.author == ThreadAuthor::Reviewer)
+        {
+            finding.requested_change = latest.body.clone();
+        }
+        finding
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Store;
+    use peeker::domain::{ObjectId, ReviewResult};
+    use peeker::rounds::{ProposedSnapshot, ResolutionDisposition, ReviewRound, SessionJournal};
+    use peeker::vcs::Snapshot;
+
+    fn fixture() -> (Snapshot, ReviewResult) {
+        let result: ReviewResult =
+            serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
+                .unwrap();
+        (
+            Snapshot {
+                repository: result.repository.clone(),
+                vcs: result.vcs.clone(),
+                range: result.range.clone(),
+                commits: vec![],
+                warnings: vec![],
+            },
+            result,
+        )
+    }
+
+    #[test]
+    fn conversations_survive_new_revisions_and_preserve_concurrent_replies() {
+        let directory = tempfile::tempdir().unwrap();
+        let (snapshot, result) = fixture();
+        let original =
+            Thread::from_result(&result.findings[0], snapshot.range.tip_oid.as_str().into());
+        let store = Store::at(directory.path().into(), &snapshot, "feature");
+        store.save_thread(&original).unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            for text in [
+                "Keep cancellation immediate",
+                "Also test a closed connection",
+            ] {
+                let mut thread = original.clone();
+                let snapshot = snapshot.clone();
+                let directory = directory.path();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    thread.reply(text.into());
+                    barrier.wait();
+                    Store::at(directory.into(), &snapshot, "feature")
+                        .save_thread(&thread)
+                        .unwrap();
+                });
+            }
+        });
+        let mut next = snapshot.clone();
+        next.range.tip_oid = ObjectId::parse("f".repeat(40)).unwrap();
+        let next_store = Store::at(directory.path().into(), &next, "feature");
+        let mut saved = next_store.threads().unwrap().pop().unwrap();
+        assert_eq!(saved.messages.len(), 3);
+        assert!(
+            saved
+                .messages
+                .iter()
+                .any(|message| message.body == "Keep cancellation immediate")
+        );
+        assert!(
+            saved
+                .messages
+                .iter()
+                .any(|message| message.body == "Also test a closed connection")
+        );
+        assert!(
+            saved
+                .projection(next.range.tip_oid.as_str())
+                .anchor
+                .is_none()
+        );
+        assert!(
+            saved.finding.anchor.is_some(),
+            "the original location remains in history"
+        );
+        saved.set_resolved(true);
+        next_store.save_thread(&saved).unwrap();
+        assert!(store.threads().unwrap()[0].resolved());
+        let mut stale_reply = original.clone();
+        stale_reply.reply("A reply from an older window".into());
+        assert!(store.save_thread(&stale_reply).is_err());
+        assert!(
+            Store::at(directory.path().into(), &next, "other-branch")
+                .threads()
+                .unwrap()
+                .is_empty()
+        );
+        next.repository.worktree = "/another/repository".into();
+        assert!(
+            Store::at(directory.path().into(), &next, "feature")
+                .threads()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn agent_receipts_append_once_and_only_the_reviewer_resolves() {
+        let (snapshot, result) = fixture();
+        let reply = FindingResolution {
+            finding_id: result.findings[0].id,
+            disposition: ResolutionDisposition::FixProposed,
+            explanation: "Cancellation now returns without retrying.".into(),
+            changed_paths: vec![],
+            commit_oids: vec![],
+            checks: vec![],
+            addressed_criteria: vec![],
+            unresolved_criteria: vec![],
+            next_action: "Verify the new cancellation path.".into(),
+        };
+        let receipts = AgentResolutions {
+            schema_version: 1,
+            session_id: Uuid::now_v7(),
+            source_review_id: result.review_id,
+            agent: "coding agent".into(),
+            proposed_snapshot: ProposedSnapshot::new(&snapshot, "feature"),
+            findings: vec![reply],
+        };
+        let journal = SessionJournal {
+            schema_version: 1,
+            session_id: receipts.session_id,
+            revision: 2,
+            rounds: vec![
+                ReviewRound {
+                    review_id: result.review_id,
+                    number: 1,
+                    source_review_id: None,
+                    snapshot: snapshot.clone(),
+                    branch_identity: "feature".into(),
+                    resolutions: None,
+                    result: Some(result.clone()),
+                },
+                ReviewRound {
+                    review_id: Uuid::now_v7(),
+                    number: 2,
+                    source_review_id: Some(result.review_id),
+                    snapshot: snapshot.clone(),
+                    branch_identity: "feature".into(),
+                    resolutions: Some(receipts),
+                    result: None,
+                },
+            ],
+        };
+        let mut threads = BTreeMap::new();
+        import_journal(&mut threads, &journal);
+        import_journal(&mut threads, &journal);
+        let id = result.findings[0].id;
+        let thread = threads.get_mut(&id).unwrap();
+        assert_eq!(thread.messages.len(), 2);
+        assert_eq!(thread.messages[1].author, ThreadAuthor::Agent);
+        assert!(
+            !thread.resolved(),
+            "a proposed fix is not reviewer approval"
+        );
+        thread.set_resolved(true);
+        import_journal(&mut threads, &journal);
+        assert!(threads[&id].resolved());
+        let payload =
+            threads[&id].payload(threads[&id].projection(snapshot.range.tip_oid.as_str()));
+        assert_eq!(payload.thread_id, Some(id));
+        assert_ne!(
+            payload.id,
+            Some(id),
+            "each review keeps a distinct finding ID"
+        );
+        assert_eq!(payload.conversation.len(), 3);
+    }
+
+    use std::sync::Arc;
+}

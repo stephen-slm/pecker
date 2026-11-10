@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+fs2 = "0.4"
 clap = { version = "=4.5.4", features = ["derive"] }
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = { version = "=0.5.1", default-features = false }

@@ -137,6 +137,8 @@ fn valid_result() -> ReviewResult {
         summary: Some("Cancellation needs correction.".to_owned()),
         findings: vec![Finding {
             id: Uuid::parse_str("0198d4f2-0cb1-7fb3-a020-c198da30ca22").unwrap(),
+            thread_id: None,
+            conversation: vec![],
             kind: FindingKind::Line,
             intent: FindingIntent::MustFix,
             category: FindingCategory::Correctness,
@@ -193,9 +195,18 @@ fn unclassified_feedback_round_trips_without_guessing_its_intent() {
     result.findings[0].intent = peeker::domain::FindingIntent::Feedback;
     result.findings[0].observation = "Why does cancellation retry? Keep it cancellable.".into();
     result.findings[0].requested_change = result.findings[0].observation.clone();
+    result.findings[0].thread_id = Some(Uuid::now_v7());
+    result.findings[0].conversation = vec![peeker::domain::ThreadMessage {
+        id: Uuid::now_v7(),
+        author: peeker::domain::ThreadAuthor::Reviewer,
+        body: result.findings[0].observation.clone(),
+        source: None,
+        resolved: None,
+    }];
     assert!(result.validate().is_empty());
     let json = serde_json::to_value(&result).unwrap();
     assert_eq!(json["findings"][0]["intent"], "feedback");
+    assert_eq!(json["findings"][0]["conversation"][0]["author"], "reviewer");
     assert_eq!(
         serde_json::from_value::<ReviewResult>(json).unwrap(),
         result
