@@ -771,12 +771,16 @@ impl Review {
         if self.file_tree.is_empty() && !self.files.is_empty() {
             self.refresh_tree();
         }
+        let locations: Vec<_> = (0..self.draft.findings.len())
+            .map(|index| self.finding_location(index))
+            .collect();
         let rows = model::review_rows(
             &self.files,
             self.preferences.split,
             &self.draft,
             self.composer_open,
             self.scope.as_deref(),
+            &locations,
         );
         let prefix = self
             .rows
@@ -1039,11 +1043,11 @@ impl Review {
             cx.notify();
             return;
         };
-        let scope = finding
-            .anchor
+        let location = self.finding_location(index);
+        let scope = location
             .as_ref()
             .and_then(|anchor| anchor.commit_oid.clone());
-        let anchored = finding.anchor.is_some();
+        let anchored = location.is_some();
         self.dialog_open = false;
         self.pending_thread = Some(id);
         self.focus.focus(window);
@@ -1068,24 +1072,15 @@ impl Review {
             self.pending_thread = None;
             return;
         };
-        if let Some(anchor) = &self.draft.findings[index].anchor {
+        if let Some(anchor) = self.finding_location(index) {
             let path = anchor.path.clone();
-            let Some(file) = self
-                .files
-                .iter()
-                .position(|file| file.diff.file.file.path == path)
-            else {
-                self.error = Some(format!(
-                    "The thread's file {path} is not present in this scope."
-                ));
-                self.pending_thread = None;
-                return;
-            };
-            self.files[file].expanded = true;
-            self.collapsed_directories
-                .retain(|directory| !path.starts_with(&format!("{directory}/")));
-            self.refresh_tree();
-            self.select_file(file, false, cx);
+            if let Some(file) = model::thread_file(&self.files, &path) {
+                self.files[file].expanded = true;
+                self.collapsed_directories
+                    .retain(|directory| !path.starts_with(&format!("{directory}/")));
+                self.refresh_tree();
+                self.select_file(file, false, cx);
+            }
         }
         self.rebuild(cx);
         let target = self.rows.iter().position(|row| match row {
@@ -1435,6 +1430,25 @@ impl Review {
         self.error = None;
         self.save_draft(cx);
         self.rebuild(cx);
+    }
+
+    fn finding_location(&self, index: usize) -> Option<DraftAnchor> {
+        // A stale anchor is unsuitable for submission, but still locates its conversation.
+        if let Some(anchor) = &self.draft.findings[index].anchor {
+            return Some(anchor.clone());
+        }
+        let mut anchor = self.conversation(index)?.finding.anchor.clone()?;
+        if anchor.commit_oid.as_ref().is_some_and(|oid| {
+            !self
+                .session
+                .snapshot
+                .commits
+                .iter()
+                .any(|commit| commit.oid.as_str() == oid)
+        }) {
+            anchor.commit_oid = None;
+        }
+        Some(anchor)
     }
 
     fn conversation(&self, index: usize) -> Option<&Thread> {
@@ -2048,7 +2062,7 @@ impl Review {
             }
             DiffRow::Finding(finding) => {
                 let thread = self.render_inline_finding(finding, cx);
-                if self.draft.findings[finding].anchor.is_none() {
+                if self.finding_location(finding).is_none() {
                     return thread;
                 }
                 thread
@@ -2834,7 +2848,7 @@ impl Review {
         }
         self.draft.replying_id = self.draft.findings[index].id;
         self.draft.editing_id = None;
-        self.draft.anchor = self.draft.findings[index].anchor.clone();
+        self.draft.anchor = self.finding_location(index);
         self.composer_open = true;
         self.composer_details = false;
         self.dialog_open = false;
@@ -3375,7 +3389,10 @@ impl Review {
                     } else {
                         &finding.observation
                     },
-                    finding.anchor.as_ref(),
+                    finding.anchor.as_ref().or_else(|| {
+                        self.conversation(index)
+                            .and_then(|thread| thread.finding.anchor.as_ref())
+                    }),
                     editing || (finding.id.is_some() && self.focused_thread == finding.id),
                     editing,
                     format!("thread-entry-{index}"),
@@ -4878,6 +4895,71 @@ mod interaction_tests {
             .unwrap();
         assert!(saved[0].resolved());
         assert_eq!(saved[0].messages.len(), 3);
+    }
+
+    #[gpui::test]
+    fn restored_conversations_stay_inline_after_the_tip_and_hunk_change(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let snapshot = cx.read(|cx| view.read(cx).session.snapshot.clone());
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.store = Some(crate::model::Store::at(
+                    directory.path().into(),
+                    &snapshot,
+                    "feature",
+                ));
+                for (line, resolved) in [(2, false), (4, true)] {
+                    saved_thread(view, line, Some("f".repeat(40)));
+                    let mut finding = view.draft.findings.last().unwrap().clone();
+                    finding.anchor.as_mut().unwrap().hunk_header =
+                        "@@ -1,5 +1,5 @@ previous revision".into();
+                    let mut thread = crate::threads::Thread::new(finding, "f".repeat(40));
+                    if resolved {
+                        thread.set_resolved(true);
+                    }
+                    assert!(view.save_conversation(thread));
+                }
+            })
+        });
+        let mut app = cx.cx.clone();
+        let store = crate::model::Store::at(directory.path().into(), &snapshot, "feature");
+        let (reopened, cx) = review_window_with_store(&mut app, RANGE_PATCH, Some(store));
+        cx.read(|cx| {
+            let view = reopened.read(cx);
+            assert_eq!(view.draft.findings.len(), 2);
+            for (index, line) in [(0, 2), (1, 4)] {
+                assert!(view.draft.findings[index].anchor.is_none());
+                let row = view.rows.iter().position(|row| {
+                    matches!(row, crate::model::DiffRow::Finding(i) if *i == index)
+                }).unwrap();
+                assert!(matches!(&view.rows[row - 1], crate::model::DiffRow::Code { new: Some(code), .. } if code.new_line == Some(line)));
+                assert!(view.finding_location(index).unwrap().commit_oid.is_none());
+            }
+            assert!(view.thread_resolved(1));
+        });
+        cx.update(|window, cx| {
+            reopened.update(cx, |view, cx| {
+                view.files[0].expanded = false;
+                view.rebuild(cx);
+                view.go_to_thread(0, window, cx);
+                assert!(view.files[0].expanded);
+                assert_eq!(view.focused_thread, view.draft.findings[0].id);
+                view.reply_to_finding(0, window, cx);
+                let row = view
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, crate::model::DiffRow::Finding(0)))
+                    .unwrap();
+                assert!(matches!(
+                    view.rows[row + 1],
+                    crate::model::DiffRow::Composer
+                ));
+                let payload = view.request(cx);
+                assert_eq!(payload.findings.len(), 1);
+                assert!(payload.findings[0].anchor.is_none());
+            })
+        });
     }
 
     #[gpui::test]

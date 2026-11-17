@@ -365,18 +365,90 @@ pub fn rows(files: &[FileView], split: bool) -> Vec<DiffRow> {
     rows
 }
 
+pub fn thread_file(files: &[FileView], path: &str) -> Option<usize> {
+    files
+        .iter()
+        .position(|file| file.diff.file.file.path == path)
+        .or_else(|| {
+            files.iter().position(|file| {
+                file.diff.file.file.status == peeker::diff::ChangeStatus::Renamed
+                    && file.diff.file.file.previous_path.as_deref() == Some(path)
+            })
+        })
+}
+
 pub fn review_rows(
     files: &[FileView],
     split: bool,
     draft: &Draft,
     composer_open: bool,
     scope: Option<&str>,
+    locations: &[Option<DraftAnchor>],
 ) -> Vec<DiffRow> {
+    #[derive(PartialEq, Eq)]
+    enum Placement {
+        Hidden,
+        General,
+        After(usize),
+    }
+    let location = |index: usize| {
+        locations
+            .get(index)
+            .and_then(Option::as_ref)
+            .or(draft.findings[index].anchor.as_ref())
+    };
+    let base = rows(files, split);
+    let targets: Vec<_> = draft
+        .findings
+        .iter()
+        .enumerate()
+        .map(|(index, finding)| {
+            if composer_open && draft.editing_id.is_some() && finding.id == draft.editing_id {
+                return Placement::Hidden;
+            }
+            let Some(anchor) = location(index) else {
+                return Placement::General;
+            };
+            if anchor.commit_oid.as_deref() != scope {
+                return Placement::Hidden;
+            }
+            let Some(file) = thread_file(files, &anchor.path) else {
+                return Placement::General;
+            };
+            if !files[file].expanded {
+                return Placement::Hidden;
+            }
+            let target = base
+                .iter()
+                .position(|row| match row {
+                    DiffRow::Code {
+                        file: row_file,
+                        old,
+                        new,
+                        ..
+                    } => {
+                        *row_file == file
+                            && match anchor.side {
+                                peeker::domain::DiffSide::Old => {
+                                    old.as_ref().and_then(|line| line.old_line)
+                                }
+                                peeker::domain::DiffSide::New => {
+                                    new.as_ref().and_then(|line| line.new_line)
+                                }
+                            } == Some(anchor.end_line)
+                    }
+                    _ => false,
+                })
+                .or_else(|| {
+                    base.iter()
+                        .position(|row| matches!(row, DiffRow::File(index) if *index == file))
+                });
+            target.map(Placement::After).unwrap_or(Placement::Hidden)
+        })
+        .collect();
     let mut output = Vec::new();
     for (index, finding) in draft.findings.iter().enumerate() {
-        if finding.anchor.is_none()
-            && !(composer_open && draft.editing_id.is_some() && finding.id == draft.editing_id)
-        {
+        if targets[index] == Placement::General {
             output.push(DiffRow::Finding(index));
             if composer_open && draft.replying_id == finding.id {
                 output.push(DiffRow::Composer);
@@ -386,8 +458,7 @@ pub fn review_rows(
     if composer_open && draft.anchor.is_none() && draft.replying_id.is_none() {
         output.push(DiffRow::Composer);
     }
-    for row in rows(files, split) {
-        let mut findings = Vec::new();
+    for (row_index, row) in base.into_iter().enumerate() {
         let mut composer = false;
         if let DiffRow::Code {
             file,
@@ -410,21 +481,14 @@ pub fn review_rows(
                         }
                     } == Some(anchor.end_line)
             };
-            for (index, finding) in draft.findings.iter().enumerate() {
-                if finding.anchor.as_ref().is_some_and(matches)
-                    && !(composer_open
-                        && draft.editing_id.is_some()
-                        && finding.id == draft.editing_id)
-                {
-                    findings.push(index);
-                }
-            }
             composer = composer_open
                 && draft.replying_id.is_none()
                 && draft.anchor.as_ref().is_some_and(matches);
         }
         output.push(row);
-        for index in findings {
+        for index in
+            (0..draft.findings.len()).filter(|index| targets[*index] == Placement::After(row_index))
+        {
             output.push(DiffRow::Finding(index));
             if composer_open && draft.replying_id == draft.findings[index].id {
                 output.push(DiffRow::Composer);
@@ -675,7 +739,7 @@ mod tests {
     #[test]
     fn inline_prompt_follows_the_end_of_the_selected_range() {
         let draft = anchored_draft(peeker::domain::DiffSide::New, 3);
-        let rows = review_rows(&[file()], false, &draft, true, None);
+        let rows = review_rows(&[file()], false, &draft, true, None, &[]);
         let composer = rows
             .iter()
             .position(|row| matches!(row, DiffRow::Composer))
@@ -694,7 +758,7 @@ mod tests {
     #[test]
     fn split_prompt_anchors_to_the_old_side_of_a_replacement() {
         let draft = anchored_draft(peeker::domain::DiffSide::Old, 2);
-        let rows = review_rows(&[file()], true, &draft, true, None);
+        let rows = review_rows(&[file()], true, &draft, true, None, &[]);
         let composer = rows
             .iter()
             .position(|row| matches!(row, DiffRow::Composer))
@@ -710,10 +774,10 @@ mod tests {
         draft.anchor.as_mut().unwrap().commit_oid = Some("a".repeat(40));
         draft.findings = vec![finding(draft.anchor.clone()), finding(None)];
         let files = [file()];
-        let other = review_rows(&files, false, &draft, false, Some(&"b".repeat(40)));
+        let other = review_rows(&files, false, &draft, false, Some(&"b".repeat(40)), &[]);
         assert!(!other.iter().any(|row| matches!(row, DiffRow::Finding(0))));
         assert!(matches!(other[0], DiffRow::Finding(1)));
-        let matching = review_rows(&files, false, &draft, false, Some(&"a".repeat(40)));
+        let matching = review_rows(&files, false, &draft, false, Some(&"a".repeat(40)), &[]);
         let thread = matching
             .iter()
             .position(|row| matches!(row, DiffRow::Finding(0)))
@@ -724,11 +788,72 @@ mod tests {
     }
 
     #[test]
+    fn restored_locations_follow_lines_even_when_the_hunk_header_changes() {
+        for split in [false, true] {
+            for side in [peeker::domain::DiffSide::Old, peeker::domain::DiffSide::New] {
+                let mut anchor = anchored_draft(side, 2).anchor.unwrap();
+                anchor.hunk_header = "@@ -1,3 +1,3 @@ old context".into();
+                let locations = [Some(anchor)];
+                let draft = Draft {
+                    findings: vec![finding(None)],
+                    ..Draft::default()
+                };
+                let rows = review_rows(&[file()], split, &draft, false, None, &locations);
+                let thread = rows
+                    .iter()
+                    .position(|row| matches!(row, DiffRow::Finding(0)))
+                    .unwrap();
+                assert!(matches!(&rows[thread - 1], DiffRow::Code { old, new, .. }
+                    if match side {
+                        peeker::domain::DiffSide::Old => old.as_ref().and_then(|line| line.old_line),
+                        peeker::domain::DiffSide::New => new.as_ref().and_then(|line| line.new_line),
+                    } == Some(2)));
+                assert_eq!(
+                    rows.iter()
+                        .filter(|row| matches!(row, DiffRow::Finding(0)))
+                        .count(),
+                    1
+                );
+                assert!(
+                    draft.findings[0].anchor.is_none(),
+                    "display must not revive a stale submission anchor"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_lines_keep_restored_threads_under_their_file_header() {
+        let locations = [anchored_draft(peeker::domain::DiffSide::New, 99).anchor];
+        let mut draft = Draft {
+            findings: vec![finding(None)],
+            ..Draft::default()
+        };
+        draft.replying_id = draft.findings[0].id;
+        let mut renamed = file();
+        renamed.diff.file.file.status = ChangeStatus::Renamed;
+        renamed.diff.file.file.previous_path = Some("demo.rs".into());
+        renamed.diff.file.file.path = "renamed.rs".into();
+        let rows = review_rows(&[renamed], false, &draft, true, None, &locations);
+        assert!(matches!(rows[0], DiffRow::File(0)));
+        assert!(matches!(rows[1], DiffRow::Finding(0)));
+        assert!(matches!(rows[2], DiffRow::Composer));
+        let mut collapsed = file();
+        collapsed.expanded = false;
+        let rows = review_rows(&[collapsed], false, &draft, true, None, &locations);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, DiffRow::Finding(_) | DiffRow::Composer))
+        );
+    }
+
+    #[test]
     fn replying_keeps_the_original_thread_before_the_new_editor() {
         let mut draft = anchored_draft(peeker::domain::DiffSide::New, 2);
         draft.findings.push(finding(draft.anchor.clone()));
         draft.replying_id = draft.findings[0].id;
-        let rows = review_rows(&[file()], false, &draft, true, None);
+        let rows = review_rows(&[file()], false, &draft, true, None, &[]);
         let thread = rows
             .iter()
             .position(|row| matches!(row, DiffRow::Finding(0)))
@@ -749,10 +874,10 @@ mod tests {
         draft.findings.push(finding(draft.anchor.clone()));
         draft.editing_id = draft.findings[0].id;
         let files = [file()];
-        let editing = review_rows(&files, false, &draft, true, None);
+        let editing = review_rows(&files, false, &draft, true, None, &[]);
         assert!(editing.iter().any(|row| matches!(row, DiffRow::Composer)));
         assert!(!editing.iter().any(|row| matches!(row, DiffRow::Finding(0))));
-        let cancelled = review_rows(&files, false, &draft, false, None);
+        let cancelled = review_rows(&files, false, &draft, false, None, &[]);
         assert!(
             cancelled
                 .iter()
