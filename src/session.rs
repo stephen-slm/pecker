@@ -217,13 +217,56 @@ pub fn get_file_diff(
                 request.path
             )
         })?;
-    let patch = GitBackend
-        .diff_file(repository, &base, &head, Path::new(&file.path))
-        .map_err(|error| error.to_string())?;
+    let patch = patch_for_changed_file(repository, &base, &head, &file)?;
     Ok(FileDiffResponse {
         file: changed_file_response(repository, &base, &head, file)?,
         patch,
     })
+}
+
+pub fn get_scope_diff(
+    state: &AppState,
+    request: DiffScopeRequest,
+) -> Result<Vec<FileDiffResponse>, String> {
+    let (base, head) = revisions_for_scope(state, request.commit_oid.as_deref())?;
+    GitBackend
+        .diff_files(Path::new(&state.snapshot.repository.worktree), &base, &head)
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|diff| FileDiffResponse {
+                    file: ChangedFileResponse {
+                        file: diff.file,
+                        revision_oid: diff.revision_oid,
+                    },
+                    patch: diff.patch,
+                })
+                .collect()
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn patch_for_changed_file(
+    repository: &Path,
+    base: &ObjectId,
+    head: &ObjectId,
+    file: &ChangedFile,
+) -> Result<FilePatch, String> {
+    if file.previous_path.is_some() {
+        // A path-limited diff loses rename detection, including the old side's
+        // line coordinates. Use the same range-wide pairing as the displayed diff.
+        GitBackend
+            .diff_files(repository, base, head)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|diff| diff.file.path == file.path)
+            .map(|diff| diff.patch)
+            .ok_or_else(|| format!("{} is not changed in the selected review scope", file.path))
+    } else {
+        GitBackend
+            .diff_file(repository, base, head, Path::new(&file.path))
+            .map_err(|error| error.to_string())
+    }
 }
 
 pub fn get_file_context(
@@ -247,9 +290,7 @@ pub fn get_file_context(
                 request.path
             )
         })?;
-    let patch = GitBackend
-        .diff_file(repository, &base, &head, Path::new(&file.path))
-        .map_err(|error| error.to_string())?;
+    let patch = patch_for_changed_file(repository, &base, &head, &file)?;
 
     expand_file_context(
         repository,
@@ -420,14 +461,7 @@ pub fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, Stri
         .into_iter()
         .find(|file| file.path == draft.path)
         .ok_or_else(|| format!("{} is not changed in the selected review scope", draft.path))?;
-    let patch = GitBackend
-        .diff_file(
-            repository,
-            &diff_base_oid,
-            &diff_head_oid,
-            Path::new(&file.path),
-        )
-        .map_err(|error| error.to_string())?;
+    let patch = patch_for_changed_file(repository, &diff_base_oid, &diff_head_oid, &file)?;
 
     let (hunk_header, context) = patch
         .hunks

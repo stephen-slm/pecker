@@ -65,6 +65,12 @@ pub fn parse_unified_patch(input: &str) -> Result<FilePatch> {
     let mut current: Option<HunkBuilder> = None;
 
     for line in input.lines() {
+        if line.starts_with("diff --git ") {
+            if let Some(builder) = current.take() {
+                hunks.push(builder.finish()?);
+            }
+            continue;
+        }
         if line.starts_with("@@ ") {
             if let Some(builder) = current.take() {
                 hunks.push(builder.finish()?);

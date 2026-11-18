@@ -74,4 +74,8 @@ These patterns are implemented with GPUI elements and Rust state. The dependency
 
 Scrolling uses the platform’s pixel deltas directly. Text, syntax and word highlights, line widths, and file statistics are prepared before rendering. The code viewport and file tree render visible rows; inserting a thread preserves measured row heights. The diff has its own GPUI entity so scrolling does not redraw the surrounding navigation.
 
+Immutable diff loading reads file metadata, blob IDs, and patches together in one `git diff --raw -z --patch` process. It avoids repeating the full range scan and blob lookup for every file. Up to eight workers prepare independent files in parallel, following GitButler's [range loading](https://github.com/gitbutlerapp/gitbutler/blob/12a26f517dc6d902cdc1164e24eeca693ddf7213/crates/but-gpui/src/backend/diff.rs#L102) approach. Each side's syntax is parsed once for both themes. Rename pairing is shared by the display, context expansion, and feedback anchors.
+
+Run `cargo test -p peeker --test diff_loading profile_immutable_diff_loading -- --ignored --nocapture` to compare bulk loading with the previous per-file path on 200 changed files. The native `immutable_diff_loading_workload` ignored test measures Git loading and serial/parallel presentation separately; set `PEEKER_PROFILE_REPO`, `PEEKER_PROFILE_BASE`, and `PEEKER_PROFILE_HEAD` to select a committed range.
+
 File navigation addresses virtual rows directly, including rows that have never been drawn. Space below the final file lets even a short diff's header align at the top of the viewport.

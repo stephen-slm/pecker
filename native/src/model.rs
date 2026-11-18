@@ -297,6 +297,30 @@ impl FileView {
     }
 }
 
+pub fn prepare_files(files: Vec<FileDiffResponse>) -> Vec<FileView> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(files.len());
+    if workers <= 1 {
+        return files.into_iter().map(FileView::new).collect();
+    }
+    let chunk_size = files.len().div_ceil(workers);
+    let mut remaining = files.into_iter();
+    std::thread::scope(|scope| {
+        let tasks = (0..workers)
+            .map(|_| {
+                let chunk: Vec<_> = remaining.by_ref().take(chunk_size).collect();
+                scope.spawn(move || chunk.into_iter().map(FileView::new).collect::<Vec<_>>())
+            })
+            .collect::<Vec<_>>();
+        tasks
+            .into_iter()
+            .flat_map(|task| task.join().expect("diff preparation worker panicked"))
+            .collect()
+    })
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum DiffRow {
     File(usize),
@@ -1209,6 +1233,36 @@ mod presentation_tests {
     }
 
     #[test]
+    fn parallel_preparation_keeps_file_order_and_both_themes_identical() {
+        let files: Vec<_> = (0..19).map(|index| {
+            file(&format!("src/file-{index}.rs"), &format!(
+                "@@ -1,3 +1,3 @@\n /* comment\n  * continued */\n-let café = {index};\n+let coffee = {};\n", index + 1
+            ))
+        }).collect();
+        let parallel = prepare_files(files.iter().map(|file| file.diff.clone()).collect());
+        assert_eq!(files.len(), parallel.len());
+        for (serial, parallel) in files.iter().zip(parallel) {
+            assert_eq!(serial.diff.file.file, parallel.diff.file.file);
+            assert_eq!(serial.presentation.stats, parallel.presentation.stats);
+            assert_eq!(
+                serial.presentation.max_columns,
+                parallel.presentation.max_columns
+            );
+            assert_eq!(
+                serial.presentation.lines.len(),
+                parallel.presentation.lines.len()
+            );
+            for (key, serial) in &serial.presentation.lines {
+                let parallel = &parallel.presentation.lines[key];
+                assert_eq!(serial.text, parallel.text);
+                assert_eq!(serial.dark, parallel.dark);
+                assert_eq!(serial.light, parallel.light);
+            }
+        }
+        assert!(prepare_files(vec![]).is_empty());
+    }
+
+    #[test]
     fn nested_file_tree_rolls_line_totals_up_to_each_directory() {
         let files = [
             file("pkg/venue/a.rs", "@@ -1 +1,2 @@\n-old\n+new\n+extra\n"),
@@ -1317,6 +1371,56 @@ mod scroll_profile {
         domain::DiffSide,
     };
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "manual immutable diff and presentation benchmark; set PEEKER_PROFILE_REPO/BASE/HEAD"]
+    fn immutable_diff_loading_workload() {
+        use peeker::vcs::{ReviewRequest, VcsBackend, git::GitBackend};
+        let repository = std::env::var_os("PEEKER_PROFILE_REPO")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
+        let snapshot = GitBackend
+            .snapshot(&ReviewRequest {
+                repository: repository.clone(),
+                base: std::env::var("PEEKER_PROFILE_BASE").unwrap_or_else(|_| "HEAD~1".into()),
+                head: std::env::var("PEEKER_PROFILE_HEAD").unwrap_or_else(|_| "HEAD".into()),
+            })
+            .unwrap();
+        let started = Instant::now();
+        let files = GitBackend
+            .diff_files(
+                &repository,
+                &snapshot.range.merge_base_oid,
+                &snapshot.range.tip_oid,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|diff| FileDiffResponse {
+                file: ChangedFileResponse {
+                    file: diff.file,
+                    revision_oid: diff.revision_oid,
+                },
+                patch: diff.patch,
+            })
+            .collect::<Vec<_>>();
+        let git = started.elapsed();
+        if let Some(file) = files.first() {
+            black_box(FileView::new(file.clone()));
+        }
+        let serial_files = files.clone();
+        let started = Instant::now();
+        let serial: Vec<_> = serial_files.into_iter().map(FileView::new).collect();
+        let before = started.elapsed();
+        let started = Instant::now();
+        let parallel = prepare_files(files);
+        let after = started.elapsed();
+        assert_eq!(serial.len(), parallel.len());
+        eprintln!(
+            "{} files: Git {git:?}; serial preparation {before:?}; parallel preparation {after:?}",
+            serial.len()
+        );
+        black_box(parallel);
+    }
 
     #[test]
     #[ignore = "manual scrolling workload measurement"]

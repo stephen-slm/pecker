@@ -17,7 +17,44 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GitBackend;
 
+#[derive(Debug)]
+pub struct GitFileDiff {
+    pub file: ChangedFile,
+    pub revision_oid: ObjectId,
+    pub patch: FilePatch,
+}
+
 impl GitBackend {
+    /// Read metadata, blob identities and patches together for an immutable range.
+    pub fn diff_files(
+        &self,
+        repository: &Path,
+        base: &ObjectId,
+        head: &ObjectId,
+    ) -> Result<Vec<GitFileDiff>> {
+        let output = run_git(
+            repository,
+            [
+                "diff",
+                "--raw",
+                "-z",
+                "--no-abbrev",
+                "--patch",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-relative",
+                "--submodule=short",
+                "--find-renames=50%",
+                "--unified=3",
+                base.as_str(),
+                head.as_str(),
+                "--",
+            ],
+        )?;
+        parse_diff_files(&output)
+    }
+
     pub fn shares_history(
         &self,
         repository: &Path,
@@ -337,16 +374,7 @@ fn parse_changed_files(output: &[u8]) -> Result<Vec<ChangedFile>> {
                 detail: "missing change status".to_owned(),
             }
         })?;
-        let status = match status_code {
-            b'A' => ChangeStatus::Added,
-            b'M' => ChangeStatus::Modified,
-            b'D' => ChangeStatus::Deleted,
-            b'R' => ChangeStatus::Renamed,
-            b'C' => ChangeStatus::Copied,
-            b'T' => ChangeStatus::TypeChanged,
-            b'U' => ChangeStatus::Unmerged,
-            _ => ChangeStatus::Unknown,
-        };
+        let status = change_status(status_code);
 
         let first_path = next_changed_path(&mut fields)?;
         let (path, previous_path) =
@@ -363,6 +391,108 @@ fn parse_changed_files(output: &[u8]) -> Result<Vec<ChangedFile>> {
     }
 
     Ok(files)
+}
+
+fn parse_diff_files(output: &[u8]) -> Result<Vec<GitFileDiff>> {
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    let malformed = || PeekerError::MalformedGitOutput {
+        operation: "range diff",
+        detail: "raw metadata and patches do not match".to_owned(),
+    };
+    let mut remaining = output;
+    let mut next_field = || {
+        let end = remaining.iter().position(|byte| *byte == 0)?;
+        let field = &remaining[..end];
+        remaining = &remaining[end + 1..];
+        Some(field)
+    };
+    let mut files = Vec::new();
+    loop {
+        let header = next_field().ok_or_else(malformed)?;
+        if header.is_empty() {
+            break;
+        }
+        let header = parse_text(header, "raw diff metadata")?;
+        let fields: Vec<_> = header.split_whitespace().collect();
+        if fields.len() != 5 || !fields[0].starts_with(':') {
+            return Err(malformed());
+        }
+        let path = parse_text(next_field().ok_or_else(malformed)?, "changed file path")?;
+        let renamed = fields[4].starts_with(['R', 'C']);
+        let (path, previous_path) = if renamed {
+            (
+                parse_text(next_field().ok_or_else(malformed)?, "changed file path")?,
+                Some(path.to_owned()),
+            )
+        } else {
+            (path, None)
+        };
+        let status = change_status(fields[4].as_bytes()[0]);
+        let revision_oid = parse_oid(if status == ChangeStatus::Deleted {
+            fields[2]
+        } else {
+            fields[3]
+        })?;
+        // Git emits a deletion and an addition when the object's type changes.
+        let sections = if status == ChangeStatus::TypeChanged {
+            2
+        } else {
+            1
+        };
+        files.push((
+            ChangedFile {
+                path: path.to_owned(),
+                previous_path,
+                status,
+            },
+            revision_oid,
+            sections,
+        ));
+    }
+
+    let patches = parse_text(remaining, "range patches")?;
+    let mut boundaries: Vec<_> = patches
+        .match_indices("diff --git ")
+        .filter(|(index, _)| *index == 0 || patches.as_bytes()[index - 1] == b'\n')
+        .map(|(index, _)| index)
+        .collect();
+    if boundaries.first() != Some(&0) {
+        return Err(malformed());
+    }
+    boundaries.push(patches.len());
+    let mut section = 0;
+    let result = files
+        .into_iter()
+        .map(|(file, revision_oid, sections)| {
+            let start = *boundaries.get(section).ok_or_else(malformed)?;
+            section += sections;
+            let end = *boundaries.get(section).ok_or_else(malformed)?;
+            Ok(GitFileDiff {
+                file,
+                revision_oid,
+                patch: parse_unified_patch(&patches[start..end])?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if section + 1 != boundaries.len() {
+        return Err(malformed());
+    }
+    Ok(result)
+}
+
+fn change_status(code: u8) -> ChangeStatus {
+    match code {
+        b'A' => ChangeStatus::Added,
+        b'M' => ChangeStatus::Modified,
+        b'D' => ChangeStatus::Deleted,
+        b'R' => ChangeStatus::Renamed,
+        b'C' => ChangeStatus::Copied,
+        b'T' => ChangeStatus::TypeChanged,
+        b'U' => ChangeStatus::Unmerged,
+        _ => ChangeStatus::Unknown,
+    }
 }
 
 fn next_changed_path<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> Result<String> {

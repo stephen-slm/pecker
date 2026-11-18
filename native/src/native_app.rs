@@ -22,7 +22,7 @@ use peeker::domain::{
 };
 use peeker::session::{
     self, AppState, ContextDirection, DiffScopeRequest, DraftAnchor, DraftFinding,
-    FileContextRequest, FileDiffRequest, FinalizeRequest,
+    FileContextRequest, FinalizeRequest,
 };
 use uuid::Uuid;
 
@@ -970,26 +970,13 @@ impl Review {
             let loaded = cx
                 .background_executor()
                 .spawn(async move {
-                    let files = session::list_changed_files(
+                    let files = session::get_scope_diff(
                         &session,
                         DiffScopeRequest {
                             commit_oid: scope.clone(),
                         },
                     )?;
-                    files
-                        .files
-                        .into_iter()
-                        .map(|file| {
-                            session::get_file_diff(
-                                &session,
-                                FileDiffRequest {
-                                    path: file.file.path,
-                                    commit_oid: scope.clone(),
-                                },
-                            )
-                            .map(FileView::new)
-                        })
-                        .collect::<Result<Vec<_>, String>>()
+                    Ok::<_, String>(model::prepare_files(files))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {

@@ -5,9 +5,11 @@ use std::sync::LazyLock;
 
 use peeker::diff::{FilePatch, PatchLine, PatchLineKind};
 use syntect::{
-    easy::HighlightLines,
-    highlighting::{Color, StyleModifier, Theme, ThemeItem, ThemeSettings},
-    parsing::SyntaxSet,
+    highlighting::{
+        Color, HighlightState, Highlighter, RangedHighlightIterator, StyleModifier, Theme,
+        ThemeItem, ThemeSettings,
+    },
+    parsing::{ParseState, ScopeStack, SyntaxSet},
 };
 
 use crate::{light, nord};
@@ -119,9 +121,12 @@ pub fn highlight_lines(path: &str, lines: &[PatchLine], output: &mut Highlights)
                 .flatten()
         })
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+    let dark = Highlighter::new(&NORD);
+    let light = Highlighter::new(&LIGHT);
     for old in [true, false] {
-        let mut dark = HighlightLines::new(syntax, &NORD);
-        let mut light = HighlightLines::new(syntax, &LIGHT);
+        let mut parser = ParseState::new(syntax);
+        let mut dark_state = HighlightState::new(&dark, ScopeStack::new());
+        let mut light_state = HighlightState::new(&light, ScopeStack::new());
         for line in lines {
             let number = if old { line.old_line } else { line.new_line };
             let Some(number) = number else {
@@ -135,38 +140,25 @@ pub fn highlight_lines(path: &str, lines: &[PatchLine], output: &mut Highlights)
             if source.len() > 16_384 {
                 continue;
             }
-            let (Ok(dark), Ok(light)) = (
-                dark.highlight_line(&source, &SYNTAXES),
-                light.highlight_line(&source, &SYNTAXES),
-            ) else {
+            let Ok(ops) = parser.parse_line(&source, &SYNTAXES) else {
                 continue;
             };
-            let mut position = 0;
-            let mut light_position = 0;
-            let light_runs: Vec<_> = light
-                .into_iter()
-                .map(|(style, text)| {
-                    let start = light_position;
-                    light_position += text.len();
-                    (start..light_position, style.foreground)
+            // Both themes use the same syntax operations and token boundaries.
+            // Parse once, then pair their colors without scanning every run again.
+            let dark_runs = RangedHighlightIterator::new(&mut dark_state, &ops, &source, &dark);
+            let light_runs = RangedHighlightIterator::new(&mut light_state, &ops, &source, &light);
+            let spans = dark_runs
+                .zip(light_runs)
+                .filter_map(|((dark, _, range), (light, _, light_range))| {
+                    debug_assert_eq!(range, light_range);
+                    let end = range.end.min(line.content.len());
+                    (range.start < end).then_some(Span {
+                        range: range.start..end,
+                        dark: rgb(dark.foreground),
+                        light: rgb(light.foreground),
+                    })
                 })
                 .collect();
-            let mut spans = Vec::new();
-            for (style, text) in dark {
-                let start = position;
-                position += text.len();
-                for (range, color) in &light_runs {
-                    let start = start.max(range.start);
-                    let end = position.min(range.end).min(line.content.len());
-                    if start < end {
-                        spans.push(Span {
-                            range: start..end,
-                            dark: rgb(style.foreground),
-                            light: rgb(*color),
-                        });
-                    }
-                }
-            }
             output.insert((old, number), spans);
         }
     }
@@ -187,6 +179,53 @@ pub fn display_offset(content: &str, offset: usize) -> usize {
 mod tests {
     use super::*;
     use peeker::diff::parse_unified_patch;
+
+    #[test]
+    fn shared_parsing_matches_independent_themes_across_multiline_changes() {
+        use syntect::easy::HighlightLines;
+        let patch = parse_unified_patch(
+            "@@ -1,5 +1,5 @@\n /* comment\n- * before\n+ * after\n  */\n-let café = \"before\";\n+let coffee = \"after\";\n // done\n"
+        ).unwrap();
+        for extension in ["rs", "go", "js", "py", "txt"] {
+            let actual = highlight_patch(&format!("demo.{extension}"), &patch);
+            let syntax = SYNTAXES
+                .find_syntax_by_extension(extension)
+                .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
+            for old in [true, false] {
+                for (theme, is_light) in [(&*NORD, false), (&*LIGHT, true)] {
+                    let mut reference = HighlightLines::new(syntax, theme);
+                    for line in &patch.hunks[0].lines {
+                        let Some(number) = (if old { line.old_line } else { line.new_line }) else {
+                            continue;
+                        };
+                        let source = format!("{}\n", line.content);
+                        let colors: Vec<_> = reference
+                            .highlight_line(&source, &SYNTAXES)
+                            .unwrap()
+                            .into_iter()
+                            .flat_map(|(style, text)| {
+                                std::iter::repeat_n(rgb(style.foreground), text.len())
+                            })
+                            .collect();
+                        let actual_colors: Vec<_> = actual[&(old, number)]
+                            .iter()
+                            .flat_map(|span| {
+                                std::iter::repeat_n(
+                                    if is_light { span.light } else { span.dark },
+                                    span.range.len(),
+                                )
+                            })
+                            .collect();
+                        assert_eq!(
+                            actual_colors,
+                            colors[..line.content.len()],
+                            "{extension}, old={old}, light={is_light}, line={number}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn tabs_and_unicode_keep_search_highlights_on_the_displayed_text() {
