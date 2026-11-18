@@ -1905,6 +1905,18 @@ fn field(label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
 }
 
 impl Review {
+    fn open_in_zed(&mut self, file: usize, cx: &mut Context<Self>) {
+        let path = Path::new(&self.session.snapshot.repository.worktree)
+            .join(&self.files[file].diff.file.file.path);
+        match url::Url::from_file_path(&path) {
+            Ok(url) => cx.open_url(&format!("zed://file{}", url.path())),
+            Err(()) => {
+                self.error = Some(format!("Could not open {} in Zed", path.display()));
+                cx.notify();
+            }
+        }
+    }
+
     fn render_file_header(
         &self,
         file: usize,
@@ -2039,6 +2051,24 @@ impl Review {
                     .mx(px(2.))
                     .flex_shrink_0()
                     .bg(p.border_subtle),
+            )
+            .child(
+                Button::new(("open-in-zed", file))
+                    .debug_selector(move || {
+                        format!("{}open-in-zed-{file}", if sticky { "sticky-" } else { "" })
+                    })
+                    .ghost()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .label("Zed")
+                    .text_color(p.muted)
+                    .disabled(view.diff.file.file.status == ChangeStatus::Deleted)
+                    .tooltip(if view.diff.file.file.status == ChangeStatus::Deleted {
+                        "Deleted files have no working-tree file to open"
+                    } else {
+                        "Open working-tree file in Zed"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_in_zed(file, cx))),
             )
             .child(
                 Button::new(("header-reviewed", file))
@@ -5320,6 +5350,32 @@ mod interaction_tests {
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("demo.rs".into())
             );
+        });
+    }
+
+    #[gpui::test]
+    fn zed_button_opens_the_repository_file_without_changing_its_review_state(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.files[0].diff.file.file.path = "src/café #1?.rs".into();
+                view.set_reviewed(0, true);
+                view.files[0].expanded = false;
+                view.rebuild(cx);
+            });
+        });
+        let button = cx.debug_bounds("open-in-zed-0").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("zed://file/repo/peeker/src/caf%C3%A9%20%231%3F.rs")
+        );
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.is_reviewed(0));
+            assert!(!view.files[0].expanded);
         });
     }
 
