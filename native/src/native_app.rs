@@ -14,6 +14,7 @@ use gpui_component::{
     menu::{DropdownMenu, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     scroll::Scrollbar,
+    tooltip::Tooltip,
 };
 use peeker::diff::{ChangeStatus, PatchLine, PatchLineKind};
 use peeker::domain::{
@@ -3985,15 +3986,16 @@ impl Review {
             .border_color(p.muted.opacity(0.2))
             .flex()
             .flex_col();
-        let scope_matches = self.filter_matches_scope();
         let mut matching = 0;
-        for (index, commit) in self.session.snapshot.commits.iter().enumerate() {
-            if !scope_matches && !self.navigation_filter.matches_commit(commit) {
-                continue;
-            }
+        for index in self.visible_commits() {
+            let commit = &self.session.snapshot.commits[index];
             matching += 1;
             let cursor = matching;
             let oid = commit.oid.to_string();
+            let timestamp = chrono::DateTime::parse_from_rfc3339(&commit.authored_at)
+                .map(|date| date.format("%b %-d %H:%M").to_string())
+                .unwrap_or_default();
+            let full_timestamp = commit.authored_at.clone();
             let chosen = if self.commits_focus.is_focused(window) {
                 self.commit_cursor == cursor
             } else {
@@ -4048,6 +4050,22 @@ impl Review {
                             .text_size(px(13.))
                             .truncate()
                             .child(ui::matched(&commit.subject, &self.navigation_filter)),
+                    )
+                    .child(
+                        div()
+                            .id(("commit-time", index))
+                            .debug_selector(move || format!("commit-time-{index}"))
+                            .flex_shrink_0()
+                            .text_size(px(10.))
+                            .text_color(if chosen && !self.preferences.light {
+                                p.background
+                            } else {
+                                p.muted
+                            })
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(full_timestamp.clone()).build(window, cx)
+                            })
+                            .child(timestamp),
                     ),
             );
         }
@@ -4144,6 +4162,7 @@ impl Review {
             .commits
             .iter()
             .enumerate()
+            .rev()
             .filter(|(_, commit)| scope_matches || self.navigation_filter.matches_commit(commit))
             .map(|(index, _)| index)
             .collect()
@@ -6281,7 +6300,7 @@ mod interaction_tests {
                         parent_oids: vec![],
                         author_name: "Reviewer".into(),
                         author_email: "reviewer@example.com".into(),
-                        authored_at: "2026-11-18T12:00:00Z".into(),
+                        authored_at: format!("2026-11-18T{}:00:00Z", 11 + index),
                         subject: subject.into(),
                     })
                     .collect();
@@ -6298,6 +6317,11 @@ mod interaction_tests {
                 cx.notify();
             })
         });
+        assert!(
+            cx.debug_bounds("commit-row-1").unwrap().top()
+                < cx.debug_bounds("commit-row-0").unwrap().top()
+        );
+        assert!(cx.debug_bounds("commit-time-1").unwrap().size.width > gpui::px(0.));
         cx.simulate_keystrokes("down j");
         cx.read(|cx| {
             let view = view.read(cx);
@@ -6308,7 +6332,7 @@ mod interaction_tests {
         cx.read(|cx| {
             assert_eq!(
                 view.read(cx).scope.as_deref(),
-                Some("a".repeat(40).as_str())
+                Some("b".repeat(40).as_str())
             )
         });
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
@@ -6316,10 +6340,10 @@ mod interaction_tests {
         } else {
             "ctrl-f"
         });
-        cx.simulate_input("Second");
+        cx.simulate_input("First");
         cx.update(|window, cx| {
             view.update(cx, |view, _| {
-                assert_eq!(view.visible_commits(), [1]);
+                assert_eq!(view.visible_commits(), [0]);
                 assert_eq!(view.commit_cursor, 0);
                 view.commits_focus.focus(window);
             })
@@ -6328,7 +6352,7 @@ mod interaction_tests {
         cx.read(|cx| {
             assert_eq!(
                 view.read(cx).scope.as_deref(),
-                Some("b".repeat(40).as_str())
+                Some("a".repeat(40).as_str())
             )
         });
     }

@@ -5517,6 +5517,7 @@ name = "peeker-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "fs2",
  "gpui",
