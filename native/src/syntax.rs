@@ -6,48 +6,83 @@ use std::sync::LazyLock;
 use peeker::diff::{FilePatch, PatchLine, PatchLineKind};
 use syntect::{
     easy::HighlightLines,
-    highlighting::{Color, StyleModifier, Theme, ThemeItem, ThemeSet, ThemeSettings},
+    highlighting::{Color, StyleModifier, Theme, ThemeItem, ThemeSettings},
     parsing::SyntaxSet,
 };
 
-use crate::nord;
+use crate::{light, nord};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
-static THEMES: LazyLock<ThemeSet> = LazyLock::new(ThemeSet::load_defaults);
-static NORD: LazyLock<Theme> = LazyLock::new(|| Theme {
-    name: Some("GitButler Nord".into()),
-    settings: ThemeSettings {
-        foreground: Some(color(nord::FOREGROUND)),
-        background: Some(color(nord::BACKGROUND)),
-        ..Default::default()
-    },
-    scopes: [
-        ("comment", nord::COMMENT),
-        ("string", nord::ADDED),
-        ("constant, variable.language", nord::ACCENT),
-        ("keyword, storage", nord::KEYWORD),
-        (
-            "entity.name.function, support.function, variable.function",
+static NORD: LazyLock<Theme> = LazyLock::new(|| {
+    semantic_theme(
+        "GitButler Nord",
+        nord::FOREGROUND,
+        nord::BACKGROUND,
+        [
+            nord::COMMENT,
+            nord::ADDED,
+            nord::ACCENT,
+            nord::KEYWORD,
             nord::FUNCTION,
-        ),
-        (
-            "entity.name.type, entity.name.class, support.type, support.class, storage.type",
             nord::TYPE,
-        ),
-        ("storage.type.function, storage.type.class", nord::KEYWORD),
-        ("entity.name.tag", nord::TAG),
-    ]
-    .into_iter()
-    .map(|(scope, foreground)| ThemeItem {
-        scope: scope.parse().expect("valid built-in syntax selector"),
-        style: StyleModifier {
+            nord::TAG,
+        ],
+    )
+});
+static LIGHT: LazyLock<Theme> = LazyLock::new(|| {
+    semantic_theme(
+        "GitButler Light",
+        light::FOREGROUND,
+        light::BACKGROUND,
+        [
+            light::COMMENT,
+            light::STRING,
+            light::CONSTANT,
+            light::KEYWORD,
+            light::FUNCTION,
+            light::TYPE,
+            light::TAG,
+        ],
+    )
+});
+
+fn semantic_theme(name: &str, foreground: u32, background: u32, tokens: [u32; 7]) -> Theme {
+    let [comment, string, constant, keyword, function, type_name, tag] = tokens;
+    Theme {
+        name: Some(name.into()),
+        settings: ThemeSettings {
             foreground: Some(color(foreground)),
+            background: Some(color(background)),
             ..Default::default()
         },
-    })
-    .collect(),
-    ..Default::default()
-});
+        scopes: [
+            ("comment", comment),
+            ("string", string),
+            ("constant, variable.language", constant),
+            ("keyword, storage", keyword),
+            (
+                "entity.name.function, support.function, variable.function",
+                function,
+            ),
+            (
+                "entity.name.type, entity.name.class, support.type, support.class, storage.type",
+                type_name,
+            ),
+            ("storage.type.function, storage.type.class", keyword),
+            ("entity.name.tag", tag),
+        ]
+        .into_iter()
+        .map(|(scope, foreground)| ThemeItem {
+            scope: scope.parse().expect("valid built-in syntax selector"),
+            style: StyleModifier {
+                foreground: Some(color(foreground)),
+                ..Default::default()
+            },
+        })
+        .collect(),
+        ..Default::default()
+    }
+}
 
 fn color(hex: u32) -> Color {
     let [_, r, g, b] = hex.to_be_bytes();
@@ -86,7 +121,7 @@ pub fn highlight_lines(path: &str, lines: &[PatchLine], output: &mut Highlights)
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
     for old in [true, false] {
         let mut dark = HighlightLines::new(syntax, &NORD);
-        let mut light = HighlightLines::new(syntax, &THEMES.themes["InspiredGitHub"]);
+        let mut light = HighlightLines::new(syntax, &LIGHT);
         for line in lines {
             let number = if old { line.old_line } else { line.new_line };
             let Some(number) = number else {
@@ -173,22 +208,23 @@ mod tests {
     }
 
     #[test]
-    fn go_syntax_uses_gitbutler_nord_semantic_colors() {
+    fn go_syntax_uses_gitbutler_semantic_colors_in_both_themes() {
         let patch = parse_unified_patch(
             "@@ -0,0 +1,3 @@\n+package main\n+var message = \"hello\"\n+// note\n",
         )
         .unwrap();
         let highlighted = highlight_patch("main.go", &patch);
-        for (number, offset, expected) in [
-            (1, 0, nord::KEYWORD),
-            (2, 15, nord::ADDED),
-            (3, 3, nord::COMMENT),
+        for (number, offset, dark, light) in [
+            (1, 0, nord::KEYWORD, light::KEYWORD),
+            (2, 15, nord::ADDED, light::STRING),
+            (3, 3, nord::COMMENT, light::COMMENT),
         ] {
             let span = highlighted[&(false, number)]
                 .iter()
                 .find(|span| span.range.contains(&offset))
                 .unwrap();
-            assert_eq!(span.dark, expected, "line {number}, byte {offset}");
+            assert_eq!(span.dark, dark, "dark line {number}, byte {offset}");
+            assert_eq!(span.light, light, "light line {number}, byte {offset}");
         }
     }
 }

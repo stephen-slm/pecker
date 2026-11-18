@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::model::{self, Appearance, DiffRow, Draft, FileView, Preferences, Store};
 use crate::threads::Thread;
-use crate::{navigation, nord, presentation, syntax, ui};
+use crate::{light, navigation, nord, presentation, syntax, ui};
 
 // GitButler's native medium code size and number-cell metrics.
 const CODE_TEXT_SIZE: f32 = 12.;
@@ -258,29 +258,29 @@ impl Palette {
         let c = |value| rgb(value).into();
         if light {
             Self {
-                background: c(0xfafafa),
-                canvas: c(0xf0f1f3),
-                panel: c(0xf0f1f3),
-                raised: c(0xffffff),
-                text: c(0x242831),
-                muted: c(0x646c7c),
-                code_muted: c(0x646c7c),
-                border: c(0xdfe2e7),
-                border_subtle: c(0xdfe2e7),
-                accent: c(0x42649a),
-                selected: c(0xdde7f5),
-                selected_added: c(presentation::DARK_ADDED),
-                selected_deleted: c(nord::TAG),
-                added_mark: c(0x397342),
-                deleted_mark: c(0xa9434c),
-                warning_mark: c(0x906300),
-                added_on_soft: c(0x326338),
-                deleted_on_soft: c(0x963b43),
-                added: c(presentation::LIGHT_ADDED),
-                added_bg: c(0xe1efdf),
-                deleted: c(presentation::LIGHT_REMOVED),
+                background: c(light::BACKGROUND),
+                canvas: c(light::CANVAS),
+                panel: c(light::BACKGROUND),
+                raised: c(light::MUTED),
+                text: c(light::FOREGROUND),
+                muted: c(light::MUTED_FOREGROUND),
+                code_muted: c(light::DIFF_MUTED),
+                border: c(light::BORDER),
+                border_subtle: c(light::BORDER_SUBTLE),
+                accent: c(light::PRIMARY_TEXT),
+                selected: rgba(light::SELECTED_INACTIVE).into(),
+                selected_added: c(light::SUCCESS_ON_SOLID),
+                selected_deleted: c(light::DANGER_ON_SOLID),
+                added_mark: c(light::SUCCESS_MARK),
+                deleted_mark: c(light::DANGER_MARK),
+                warning_mark: c(light::WARNING_MARK),
+                added_on_soft: c(light::SUCCESS_ON_SOFT),
+                deleted_on_soft: c(light::DANGER_ON_SOFT),
+                added: c(light::SUCCESS_TEXT),
+                added_bg: c(light::DIFF_ADDED_BG),
+                deleted: c(light::DANGER_TEXT),
                 diff_removed: c(presentation::LIGHT_REMOVED),
-                deleted_bg: c(0xf7e0e2),
+                deleted_bg: c(light::DIFF_REMOVED_BG),
             }
         } else {
             Self {
@@ -345,6 +345,31 @@ fn apply_theme(preferences: &Preferences, window: &mut Window, cx: &mut App) {
     theme.colors.accent_foreground = p.text;
     theme.colors.ring = p.accent;
     theme.colors.caret = p.accent;
+    if preferences.light {
+        let c = |value| Hsla::from(rgb(value));
+        theme.colors.primary = c(light::PRIMARY);
+        theme.colors.primary_hover = c(light::PRIMARY_HOVER);
+        theme.colors.primary_active = c(light::PRIMARY_HOVER);
+        theme.colors.primary_foreground = c(light::PRIMARY_FOREGROUND);
+        theme.colors.secondary = rgba(light::SECONDARY).into();
+        theme.colors.secondary_hover = rgba(light::HOVER).into();
+        theme.colors.input = rgba(light::INPUT).into();
+        theme.colors.ring = rgba(light::RING).into();
+        theme.colors.popover = p.background;
+        theme.colors.popover_foreground = p.text;
+        theme.colors.list = p.background;
+        theme.colors.list_hover = rgba(light::HOVER).into();
+        theme.colors.list_active = p.selected;
+        theme.colors.scrollbar_thumb = rgba(light::SCROLLBAR_THUMB).into();
+        theme.colors.scrollbar_thumb_hover = rgba(light::SCROLLBAR_THUMB_HOVER).into();
+        theme.colors.danger = c(light::DANGER);
+        theme.colors.danger_hover = c(light::DANGER_HOVER);
+        theme.colors.danger_active = c(light::DANGER_HOVER);
+        theme.colors.danger_foreground = c(light::PRIMARY_FOREGROUND);
+        theme.colors.success = c(light::SUCCESS);
+        theme.colors.info = c(light::INFO);
+        theme.colors.link = c(light::INFO_TEXT);
+    }
 }
 
 fn system_is_light(window: &Window) -> bool {

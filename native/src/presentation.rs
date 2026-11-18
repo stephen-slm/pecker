@@ -8,8 +8,8 @@ use std::{collections::BTreeMap, ops::Range};
 
 pub const DARK_ADDED: u32 = crate::nord::ADDED;
 pub const DARK_REMOVED: u32 = crate::nord::REMOVED;
-pub const LIGHT_ADDED: u32 = 0x397342;
-pub const LIGHT_REMOVED: u32 = 0xa9434c;
+pub const LIGHT_ADDED: u32 = crate::light::DIFF_ADDED;
+pub const LIGHT_REMOVED: u32 = crate::light::DIFF_REMOVED;
 
 pub struct PreparedLine {
     pub text: SharedString,

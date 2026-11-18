@@ -1,4 +1,5 @@
 mod file_icons;
+mod light;
 mod model;
 mod native_app;
 mod navigation;
