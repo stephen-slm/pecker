@@ -1010,8 +1010,9 @@ impl Review {
     fn toggle_reviewed(&mut self, index: usize, cx: &mut Context<Self>) {
         let reviewed = !self.is_reviewed(index);
         self.set_reviewed(index, reviewed);
-        if reviewed && self.files[index].expanded {
-            self.files[index].expanded = false;
+        let expanded = !reviewed;
+        if self.files[index].expanded != expanded {
+            self.files[index].expanded = expanded;
             self.rebuild(cx);
         }
         self.save_draft(cx);
@@ -5128,6 +5129,22 @@ mod interaction_tests {
             );
             assert!(view.rows.contains(&crate::model::DiffRow::File(0)));
         });
+        let button = cx.debug_bounds("mark-reviewed-0").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.is_reviewed(0));
+            assert!(view.files[0].expanded);
+            assert!(!view.is_reviewed(1));
+            assert!(view.files[1].expanded);
+            assert!(
+                view.rows
+                    .iter()
+                    .any(|row| matches!(row, crate::model::DiffRow::Code { file: 0, .. }))
+            );
+        });
+        let button = cx.debug_bounds("mark-reviewed-0").unwrap().center();
+        cx.simulate_click(button, Modifiers::none());
         // Reopening a reviewed file must not clear its mark.
         let file = cx.debug_bounds("file-row-0").unwrap().center();
         cx.simulate_click(file, Modifiers::none());
@@ -5152,6 +5169,15 @@ mod interaction_tests {
             let view = view.read(cx);
             assert!(view.is_reviewed(0));
             assert!(!view.files[0].expanded);
+            assert!(view.files[1].expanded);
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(super::ToggleReviewed), cx);
+        });
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.is_reviewed(0));
+            assert!(view.files[0].expanded);
             assert!(view.files[1].expanded);
         });
     }
