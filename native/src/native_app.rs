@@ -474,6 +474,7 @@ struct Review {
     composer_details: bool,
     dialog_open: bool,
     collapsed_directories: HashSet<String>,
+    reviewed_directories: HashSet<String>,
     confidence: usize,
     check_outcome: usize,
     navigation_filter: navigation::Filter,
@@ -711,6 +712,7 @@ impl Review {
             composer_details,
             dialog_open: false,
             collapsed_directories: HashSet::new(),
+            reviewed_directories: HashSet::new(),
             confidence: draft.confidence.min(2),
             session,
             exit_code,
@@ -1087,6 +1089,7 @@ impl Review {
                 self.files[index].expanded = false;
             }
         }
+        self.refresh_reviewed_directories();
     }
 
     fn is_reviewed(&self, file: usize) -> bool {
@@ -1166,6 +1169,44 @@ impl Review {
         {
             self.error = Some(format!("Could not save review mark: {error}"));
         }
+        self.refresh_reviewed_directories();
+    }
+
+    fn refresh_reviewed_directories(&mut self) {
+        let reviewed_files: HashSet<_> = self
+            .draft
+            .coverage
+            .reviewed_files
+            .iter()
+            .filter(|entry| {
+                entry.commit_oid.as_ref().map(|oid| oid.as_str()) == self.scope.as_deref()
+            })
+            .map(|entry| (entry.path.as_str(), entry.revision_oid.as_str()))
+            .collect();
+        let mut directories = BTreeMap::new();
+        for file in &self.files {
+            let path = &file.diff.file.file.path;
+            let reviewed =
+                reviewed_files.contains(&(path.as_str(), file.diff.file.revision_oid.as_str()));
+            for (separator, _) in path.match_indices('/') {
+                let complete = directories
+                    .entry(path[..separator].to_owned())
+                    .or_insert(true);
+                *complete &= reviewed;
+            }
+        }
+        let reviewed: HashSet<_> = directories
+            .into_iter()
+            .filter_map(|(path, complete)| complete.then_some(path))
+            .collect();
+        for path in reviewed.difference(&self.reviewed_directories) {
+            self.collapsed_directories.insert(path.clone());
+        }
+        for path in self.reviewed_directories.difference(&reviewed) {
+            self.collapsed_directories.remove(path);
+        }
+        self.reviewed_directories = reviewed;
+        self.refresh_tree();
     }
 
     fn go_to_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4033,6 +4074,29 @@ impl Review {
                 &self.navigation_filter,
             )
         };
+        // Filtering reveals ordinary collapsed folders, but completed folders stay tucked away.
+        let mut hidden_below = None;
+        self.file_tree.retain_mut(|row| {
+            let depth = match row {
+                model::TreeRow::Directory { depth, .. } | model::TreeRow::File { depth, .. } => {
+                    *depth
+                }
+            };
+            if hidden_below.is_some_and(|parent| depth > parent) {
+                return false;
+            }
+            hidden_below = None;
+            if let model::TreeRow::Directory {
+                path, collapsed, ..
+            } = row
+                && self.reviewed_directories.contains(path)
+                && self.collapsed_directories.contains(path)
+            {
+                *collapsed = true;
+                hidden_below = Some(depth);
+            }
+            true
+        });
         self.tree_cursor = self.file_tree.iter().position(|row| match (&cursor, row) {
             (
                 Some(model::TreeRow::Directory { path: before, .. }),
@@ -4221,8 +4285,10 @@ impl Review {
                 stats,
                 collapsed,
             } => {
+                let reviewed = self.reviewed_directories.contains(&path);
                 let mut row = div()
                     .id(("directory", row_index))
+                    .debug_selector(move || format!("directory-row-{row_index}"))
                     .flex()
                     .items_center()
                     .gap_0()
@@ -4276,11 +4342,23 @@ impl Review {
                             .ml(px(6.))
                             .text_color(p.muted),
                     )
-                    .when(collapsed, |row| row.child(render_stats(stats, false, p)));
+                    .when(collapsed, |row| row.child(render_stats(stats, false, p)))
+                    .when(reviewed, |row| {
+                        row.child(
+                            div()
+                                .w(px(20.))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_center()
+                                .debug_selector(move || format!("reviewed-directory-{row_index}"))
+                                .child(Icon::new(IconName::Check).size_3().text_color(p.muted)),
+                        )
+                    });
                 row.into_any_element()
             }
             model::TreeRow::File { index, .. } => {
                 let file = &self.files[index];
+                let reviewed = self.is_reviewed(index);
                 let selected = if self.files_focus.is_focused(window) {
                     self.tree_cursor == Some(row_index)
                 } else {
@@ -4298,6 +4376,16 @@ impl Review {
                         deleted_mark: p.selected_deleted,
                         warning_mark: p.background,
                         border_subtle: p.background.opacity(0.35),
+                        ..p
+                    }
+                } else if reviewed && !selected {
+                    Palette {
+                        text: p.muted,
+                        accent: p.muted,
+                        added: p.muted,
+                        deleted: p.muted,
+                        added_mark: p.muted,
+                        deleted_mark: p.muted,
                         ..p
                     }
                 } else {
@@ -4338,7 +4426,10 @@ impl Review {
                             .w(px(if guides.is_empty() { 20. } else { 6. }))
                             .flex_shrink_0(),
                     )
-                    .child(crate::file_icons::file_icon(&file.diff.file.file.path))
+                    .child(
+                        crate::file_icons::file_icon(&file.diff.file.file.path)
+                            .when(reviewed && !selected, |icon| icon.opacity(0.55)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4347,9 +4438,7 @@ impl Review {
                             .text_size(px(13.))
                             .ml(px(6.))
                             .mr(px(8.))
-                            .when(self.is_reviewed(index) && !selected, |label| {
-                                label.text_color(p.muted)
-                            })
+                            .when(reviewed && !selected, |label| label.text_color(p.muted))
                             .child(ui::matched(&name, &self.navigation_filter)),
                     )
                     .child(render_stats(file.presentation.stats, false, row_palette))
@@ -4370,7 +4459,7 @@ impl Review {
                                 Icon::new(IconName::TriangleAlert)
                                     .size_3()
                                     .into_any_element()
-                            } else if self.is_reviewed(index) {
+                            } else if reviewed {
                                 Icon::new(IconName::Check)
                                     .size_3()
                                     .text_color(row_palette.added_mark)
@@ -5893,6 +5982,127 @@ mod interaction_tests {
                 assert!(view.files[1].expanded);
             });
         }
+    }
+
+    #[gpui::test]
+    fn completed_folders_collapse_across_all_descendants_and_reopen_when_unreviewed(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let original = view.files[0].diff.clone();
+                view.files = [
+                    "src/venue/a.rs",
+                    "src/venue/b.rs",
+                    "src/models/c.rs",
+                    "src-other/d.rs",
+                ]
+                .into_iter()
+                .map(|path| {
+                    let mut diff = original.clone();
+                    diff.file.file.path = path.into();
+                    FileView::new(diff)
+                })
+                .collect();
+                view.refresh_tree();
+                view.set_reviewed(0, true);
+                assert!(!view.reviewed_directories.contains("src/venue"));
+                view.navigation_filter = crate::navigation::Filter::new("a.rs");
+                view.refresh_tree();
+                assert!(!view.reviewed_directories.contains("src/venue"));
+                view.set_reviewed(1, true);
+                assert!(view.reviewed_directories.contains("src/venue"));
+                assert!(view.collapsed_directories.contains("src/venue"));
+                assert!(!view.reviewed_directories.contains("src"));
+                assert!(
+                    !view
+                        .file_tree
+                        .iter()
+                        .any(|row| matches!(row, crate::model::TreeRow::File { .. }))
+                );
+                view.navigation_filter = Default::default();
+                view.refresh_tree();
+                view.set_reviewed(2, true);
+                assert!(view.reviewed_directories.contains("src"));
+                assert!(view.collapsed_directories.contains("src"));
+                assert!(!view.reviewed_directories.contains("src-other"));
+                view.rebuild(cx);
+            })
+        });
+        assert!(cx.debug_bounds("reviewed-directory-0").is_some());
+        let folder = cx.debug_bounds("directory-row-0").unwrap().center();
+        cx.simulate_click(folder, Modifiers::none());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(!view.collapsed_directories.contains("src"));
+                view.set_reviewed(3, true);
+                assert!(
+                    !view.collapsed_directories.contains("src"),
+                    "an unrelated mark preserves a manual expansion"
+                );
+                view.set_reviewed(0, false);
+                assert!(!view.reviewed_directories.contains("src"));
+                assert!(!view.reviewed_directories.contains("src/venue"));
+                assert!(!view.collapsed_directories.contains("src/venue"));
+                assert!(
+                    view.file_tree
+                        .iter()
+                        .any(|row| matches!(row, crate::model::TreeRow::File { index: 0, .. }))
+                );
+                view.rebuild(cx);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn restored_marks_collapse_reviewed_folders_and_changed_content_reopens_them(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let store = crate::model::Store::at(
+                    directory.path().into(),
+                    &view.session.snapshot,
+                    "feature",
+                );
+                let original = view.files[0].diff.clone();
+                let files: Vec<_> = ["pkg/a.rs", "pkg/b.rs"]
+                    .into_iter()
+                    .map(|path| {
+                        let mut diff = original.clone();
+                        diff.file.file.path = path.into();
+                        store.mark_reviewed(&diff.file, None, true).unwrap();
+                        FileView::new(diff)
+                    })
+                    .collect();
+                view.store = Some(store);
+                view.install_scope_files(files, cx);
+                assert!(view.reviewed_directories.contains("pkg"));
+                assert!(view.collapsed_directories.contains("pkg"));
+                assert_eq!(view.file_tree.len(), 1);
+                let changed = view
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| {
+                        let mut diff = file.diff.clone();
+                        if index == 0 {
+                            diff.file.revision_oid = ObjectId::parse("b".repeat(40)).unwrap();
+                        }
+                        FileView::new(diff)
+                    })
+                    .collect();
+                view.install_scope_files(changed, cx);
+                assert!(!view.reviewed_directories.contains("pkg"));
+                assert!(!view.collapsed_directories.contains("pkg"));
+                assert!(view.is_reviewed(1));
+                assert!(!view.is_reviewed(0));
+                assert!(view.files[0].expanded);
+            })
+        });
     }
 
     #[gpui::test]
