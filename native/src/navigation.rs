@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{ops::Range, path::Path};
 
 use peeker::{
     domain::VcsSnapshot,
@@ -38,6 +38,69 @@ impl Filter {
             commit.gitbutler_change_id.as_deref().unwrap_or_default(),
         ])
     }
+
+    pub fn ranges(&self, text: &str) -> Vec<Range<usize>> {
+        if self.is_empty() {
+            return Vec::new();
+        }
+        let folded = text.to_lowercase();
+        let mut original = Vec::new();
+        for (start, ch) in text.char_indices() {
+            for lower in ch.to_lowercase() {
+                original.extend(std::iter::repeat_n(
+                    start..start + ch.len_utf8(),
+                    lower.len_utf8(),
+                ));
+            }
+        }
+        let mut found = Vec::new();
+        for term in &self.terms {
+            for (start, _) in folded.match_indices(term) {
+                found.push(original[start].start..original[start + term.len() - 1].end);
+            }
+        }
+        found.sort_by_key(|range| range.start);
+        let mut merged: Vec<Range<usize>> = Vec::new();
+        for range in found {
+            if let Some(last) = merged.last_mut().filter(|last| last.end >= range.start) {
+                last.end = last.end.max(range.end);
+            } else {
+                merged.push(range);
+            }
+        }
+        merged
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guide {
+    Line,
+    Last,
+    Blank,
+}
+
+pub fn tree_guides(depths: &[usize]) -> Vec<Vec<Guide>> {
+    let mut followed = Vec::new();
+    let mut rows = Vec::with_capacity(depths.len());
+    for &depth in depths.iter().rev() {
+        rows.push(
+            (0..depth)
+                .map(|level| {
+                    if followed.get(level + 1).copied().unwrap_or(false) {
+                        Guide::Line
+                    } else if level + 1 == depth {
+                        Guide::Last
+                    } else {
+                        Guide::Blank
+                    }
+                })
+                .collect(),
+        );
+        followed.resize(depth + 1, false);
+        followed[depth] = true;
+    }
+    rows.reverse();
+    rows
 }
 
 pub fn repository_name(snapshot: &Snapshot) -> String {
@@ -148,6 +211,35 @@ mod tests {
         }
         assert!(!Filter::new("retry missing").matches_commit(&commit));
         assert!(Filter::new("  ").matches(&[]));
+    }
+
+    #[test]
+    fn highlights_preserve_unicode_byte_ranges_and_merge_overlaps() {
+        assert_eq!(
+            Filter::new("ÄLICE rs").ranges("Älice/Älice.rs"),
+            [0..6, 7..13, 14..16]
+        );
+        assert_eq!(Filter::new("i").ranges("İ.rs"), [0..2]);
+        assert_eq!(Filter::new("ος").ranges("ΟΣ/file.rs"), [0..4]);
+        assert_eq!(Filter::new("heal health").ranges("health.rs"), [0..6]);
+        assert!(Filter::default().ranges("health.rs").is_empty());
+    }
+
+    #[test]
+    fn guides_end_at_the_last_sibling_and_skip_finished_ancestors() {
+        use Guide::*;
+        assert_eq!(
+            tree_guides(&[0, 1, 2, 2, 1, 2, 0]),
+            vec![
+                vec![],
+                vec![Line],
+                vec![Line, Line],
+                vec![Line, Last],
+                vec![Last],
+                vec![Blank, Last],
+                vec![],
+            ]
+        );
     }
 
     #[test]

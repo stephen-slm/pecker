@@ -6,6 +6,7 @@ mod nord;
 mod presentation;
 mod syntax;
 mod threads;
+mod ui;
 
 use std::error::Error;
 use std::fs;

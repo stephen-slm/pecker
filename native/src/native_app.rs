@@ -26,9 +26,9 @@ use peeker::session::{
 };
 use uuid::Uuid;
 
-use crate::model::{self, DiffRow, Draft, FileView, Preferences, Store};
+use crate::model::{self, Appearance, DiffRow, Draft, FileView, Preferences, Store};
 use crate::threads::Thread;
-use crate::{navigation, nord, presentation, syntax};
+use crate::{navigation, nord, presentation, syntax, ui};
 
 // GitButler's native medium code size and number-cell metrics.
 const CODE_TEXT_SIZE: f32 = 12.;
@@ -48,6 +48,7 @@ static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
 
 fn initialize_ui(cx: &mut App) {
     gpui_component::init(cx);
+    bind_review_keys(cx);
     cx.text_system()
         .add_fonts(vec![
             std::borrow::Cow::Borrowed(
@@ -82,9 +83,52 @@ actions!(
         ToggleSplit,
         ToggleWrap,
         ToggleReviewed,
-        FocusFilter
+        FocusFilter,
+        NextRow,
+        PreviousRow,
+        CollapseRow,
+        ExpandRow,
+        ActivateRow,
+        ToggleFold
     ]
 );
+
+fn bind_review_keys(cx: &mut App) {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    cx.bind_keys([
+        KeyBinding::new(&format!("{modifier}-q"), Quit, None),
+        KeyBinding::new(&format!("{modifier}-w"), Quit, None),
+        KeyBinding::new(&format!("{modifier}-enter"), Submit, None),
+        KeyBinding::new(&format!("{modifier}-enter"), Submit, Some("Input")),
+        KeyBinding::new("escape", Escape, Some("Input")),
+        KeyBinding::new(&format!("{modifier}-f"), Find, None),
+        KeyBinding::new(&format!("{modifier}-shift-f"), FocusFilter, None),
+        KeyBinding::new(&format!("{modifier}-g"), NextMatch, None),
+        KeyBinding::new(&format!("{modifier}-shift-g"), PreviousMatch, None),
+        KeyBinding::new("escape", Escape, Some("Peeker")),
+        KeyBinding::new("f8", ToggleReviewed, Some("Peeker && !Input")),
+        KeyBinding::new("z", ToggleFold, Some("PeekerDiff && !Input")),
+    ]);
+    for context in ["PeekerFiles", "PeekerCommits"] {
+        cx.bind_keys([
+            KeyBinding::new("down", NextRow, Some(context)),
+            KeyBinding::new("j", NextRow, Some(context)),
+            KeyBinding::new("up", PreviousRow, Some(context)),
+            KeyBinding::new("k", PreviousRow, Some(context)),
+            KeyBinding::new("left", CollapseRow, Some(context)),
+            KeyBinding::new("h", CollapseRow, Some(context)),
+            KeyBinding::new("right", ExpandRow, Some(context)),
+            KeyBinding::new("l", ExpandRow, Some(context)),
+            KeyBinding::new("enter", ActivateRow, Some(context)),
+            KeyBinding::new(&format!("{modifier}-f"), FocusFilter, Some(context)),
+        ]);
+    }
+    cx.bind_keys([KeyBinding::new("enter", ToggleFold, Some("PeekerDiff"))]);
+}
 
 pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
     let state = Arc::new(state);
@@ -95,24 +139,6 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx| {
             initialize_ui(cx);
-            let modifier = if cfg!(target_os = "macos") {
-                "cmd"
-            } else {
-                "ctrl"
-            };
-            cx.bind_keys([
-                KeyBinding::new(&format!("{modifier}-q"), Quit, None),
-                KeyBinding::new(&format!("{modifier}-w"), Quit, None),
-                KeyBinding::new(&format!("{modifier}-enter"), Submit, None),
-                KeyBinding::new(&format!("{modifier}-enter"), Submit, Some("Input")),
-                KeyBinding::new("escape", Escape, Some("Input")),
-                KeyBinding::new(&format!("{modifier}-f"), Find, None),
-                KeyBinding::new(&format!("{modifier}-shift-f"), FocusFilter, None),
-                KeyBinding::new(&format!("{modifier}-g"), NextMatch, None),
-                KeyBinding::new(&format!("{modifier}-shift-g"), PreviousMatch, None),
-                KeyBinding::new("escape", Escape, Some("Peeker")),
-                KeyBinding::new("f8", ToggleReviewed, Some("Peeker")),
-            ]);
             cx.set_menus(vec![
                 Menu {
                     name: "Peeker".into(),
@@ -142,7 +168,7 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                 Menu {
                     name: "View".into(),
                     items: vec![
-                        MenuItem::action("Toggle Light / Dark", ToggleTheme),
+                        MenuItem::action("Cycle System / Light / Dark", ToggleTheme),
                         MenuItem::action("Toggle Split Diff", ToggleSplit),
                         MenuItem::action("Toggle Line Wrapping", ToggleWrap),
                     ],
@@ -215,6 +241,11 @@ struct Palette {
     selected: Hsla,
     selected_added: Hsla,
     selected_deleted: Hsla,
+    added_mark: Hsla,
+    deleted_mark: Hsla,
+    warning_mark: Hsla,
+    added_on_soft: Hsla,
+    deleted_on_soft: Hsla,
     added: Hsla,
     added_bg: Hsla,
     deleted: Hsla,
@@ -240,6 +271,11 @@ impl Palette {
                 selected: c(0xdde7f5),
                 selected_added: c(presentation::DARK_ADDED),
                 selected_deleted: c(nord::TAG),
+                added_mark: c(0x397342),
+                deleted_mark: c(0xa9434c),
+                warning_mark: c(0x906300),
+                added_on_soft: c(0x326338),
+                deleted_on_soft: c(0x963b43),
                 added: c(presentation::LIGHT_ADDED),
                 added_bg: c(0xe1efdf),
                 deleted: c(presentation::LIGHT_REMOVED),
@@ -263,6 +299,11 @@ impl Palette {
                     .blend(Hsla::from(rgb(nord::FOREGROUND)).opacity(0.1)),
                 selected_added: c(nord::SAFE_ON_SOLID),
                 selected_deleted: c(nord::DANGER_ON_SOLID),
+                added_mark: c(nord::ADDED),
+                deleted_mark: c(nord::TAG),
+                warning_mark: c(nord::TYPE),
+                added_on_soft: c(0xb3cc9d),
+                deleted_on_soft: c(0xe7b0b7),
                 added: c(presentation::DARK_ADDED),
                 added_bg: c(nord::ADDED_BG),
                 deleted: c(nord::TAG),
@@ -304,6 +345,13 @@ fn apply_theme(preferences: &Preferences, window: &mut Window, cx: &mut App) {
     theme.colors.accent_foreground = p.text;
     theme.colors.ring = p.accent;
     theme.colors.caret = p.accent;
+}
+
+fn system_is_light(window: &Window) -> bool {
+    matches!(
+        window.appearance(),
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    )
 }
 
 struct Editors {
@@ -360,6 +408,12 @@ struct Review {
     editors: Editors,
     focus: FocusHandle,
     files_focus: FocusHandle,
+    commits_focus: FocusHandle,
+    files_scroll: UniformListScrollHandle,
+    commits_scroll: ScrollHandle,
+    tree_cursor: Option<usize>,
+    commit_cursor: usize,
+    tree_guides: Vec<Vec<navigation::Guide>>,
     subscriptions: Vec<Subscription>,
     diff_pane: Entity<DiffPane>,
     commits_pane: Entity<NavigationPane>,
@@ -498,7 +552,7 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let preferences = store
+        let mut preferences = store
             .as_ref()
             .and_then(|store| match store.preferences() {
                 Ok(preferences) => Some(preferences),
@@ -508,6 +562,7 @@ impl Review {
                 }
             })
             .unwrap_or_default();
+        preferences.light = preferences.appearance().is_light(system_is_light(window));
         apply_theme(&preferences, window, cx);
         let recover = preferences.persist_drafts || session.persist_drafts;
         let recovered = if recover {
@@ -645,6 +700,12 @@ impl Review {
             editors,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
+            commits_focus: cx.focus_handle(),
+            files_scroll: UniformListScrollHandle::new(),
+            commits_scroll: ScrollHandle::new(),
+            tree_cursor: None,
+            commit_cursor: 0,
+            tree_guides: vec![],
             subscriptions: vec![],
             diff_pane,
             commits_pane,
@@ -682,6 +743,17 @@ impl Review {
         review.focus.focus(window);
         review
             .subscriptions
+            .push(cx.observe_window_appearance(window, |this, window, cx| {
+                this.sync_appearance(window, cx);
+            }));
+        review
+            .subscriptions
+            .push(cx.on_focus(&review.commits_focus, window, |_, _, cx| cx.notify()));
+        review
+            .subscriptions
+            .push(cx.on_blur(&review.commits_focus, window, |_, _, cx| cx.notify()));
+        review
+            .subscriptions
             .push(cx.on_focus(&review.files_focus, window, |_, _, cx| cx.notify()));
         review
             .subscriptions
@@ -714,6 +786,14 @@ impl Review {
                     this.navigation_filter =
                         navigation::Filter::new(&this.editors.filter.read(cx).value());
                     this.refresh_tree();
+                    this.commit_cursor = this
+                        .visible_commits()
+                        .iter()
+                        .position(|&index| {
+                            this.scope.as_deref()
+                                == Some(this.session.snapshot.commits[index].oid.as_str())
+                        })
+                        .map_or(0, |index| index + 1);
                     cx.notify();
                 }
             },
@@ -838,11 +918,20 @@ impl Review {
             self.pending_thread = None;
         }
         self.scope = scope.clone();
+        self.commit_cursor = self
+            .visible_commits()
+            .iter()
+            .position(|&index| {
+                self.scope.as_deref() == Some(self.session.snapshot.commits[index].oid.as_str())
+            })
+            .map_or(0, |index| index + 1);
         self.loading = true;
         self.generation += 1;
         self.selected_file = None;
         self.files.clear();
         self.file_tree.clear();
+        self.tree_cursor = None;
+        self.tree_guides.clear();
         self.file_totals = Default::default();
         self.selection_pivot = None;
         self.drag_selection = None;
@@ -984,7 +1073,7 @@ impl Review {
         if self.files.get(index).is_none() {
             return;
         }
-        self.selected_file = Some(index);
+        self.select_header(index);
         if !self.files[index].expanded {
             self.files[index].expanded = true;
             self.rebuild(cx);
@@ -1007,6 +1096,17 @@ impl Review {
         cx.notify();
     }
 
+    fn select_header(&mut self, index: usize) {
+        self.selected_file = Some(index);
+        self.tree_cursor = self.file_tree.iter().position(
+            |row| matches!(row, model::TreeRow::File { index: file, .. } if *file == index),
+        );
+        if let Some(row) = self.tree_cursor {
+            self.files_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
     fn toggle_reviewed(&mut self, index: usize, cx: &mut Context<Self>) {
         let reviewed = !self.is_reviewed(index);
         self.set_reviewed(index, reviewed);
@@ -1017,6 +1117,12 @@ impl Review {
         }
         self.save_draft(cx);
         cx.notify();
+    }
+
+    fn toggle_fold(&mut self, file: usize, cx: &mut Context<Self>) {
+        self.select_header(file);
+        self.files[file].expanded = !self.files[file].expanded;
+        self.rebuild(cx);
     }
 
     fn set_reviewed(&mut self, index: usize, reviewed: bool) {
@@ -1621,10 +1727,37 @@ impl Review {
     }
 
     fn change_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.light = !self.preferences.light;
+        let next = match self.preferences.appearance() {
+            Appearance::System => Appearance::Light,
+            Appearance::Light => Appearance::Dark,
+            Appearance::Dark => Appearance::System,
+        };
+        self.set_appearance(next, window, cx);
+    }
+
+    fn set_appearance(
+        &mut self,
+        appearance: Appearance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.appearance = Some(appearance);
+        self.preferences.light = appearance.is_light(system_is_light(window));
         apply_theme(&self.preferences, window, cx);
         self.save_preferences();
         cx.notify();
+    }
+
+    fn sync_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let light = self
+            .preferences
+            .appearance()
+            .is_light(system_is_light(window));
+        if light != self.preferences.light {
+            self.preferences.light = light;
+            apply_theme(&self.preferences, window, cx);
+            cx.notify();
+        }
     }
     fn change_split(&mut self, cx: &mut Context<Self>) {
         self.preferences.split = !self.preferences.split;
@@ -1740,6 +1873,7 @@ impl Review {
             .to_owned();
         let actions = cx.entity().downgrade();
         let reviewed = self.is_reviewed(file);
+        let expanded = view.expanded;
         let copy_path = view.diff.file.file.path.clone();
         div()
             .id((
@@ -1778,10 +1912,11 @@ impl Review {
             .when(!view.expanded, |header| header.rounded_b(px(6.)))
             .child(
                 div()
-                    .id(("fold-file", file))
+                    .id(("select-file", file))
+                    .h_full()
                     .debug_selector(move || {
                         format!(
-                            "{}-file-toggle-{file}",
+                            "{}-file-select-{file}",
                             if sticky { "sticky" } else { "diff" }
                         )
                     })
@@ -1792,29 +1927,55 @@ impl Review {
                     .gap_2()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.selected_file = Some(file);
-                        this.files[file].expanded = !this.files[file].expanded;
+                        this.select_header(file);
                         this.focus.focus(window);
-                        this.rebuild(cx);
+                        cx.notify();
                     }))
                     .child(
-                        Icon::new(if view.expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size_3()
-                        .text_color(p.muted),
+                        div()
+                            .id(("fold-file", file))
+                            .debug_selector(move || {
+                                format!(
+                                    "{}-file-toggle-{file}",
+                                    if sticky { "sticky" } else { "diff" }
+                                )
+                            })
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .ml(px(-10.))
+                            .pl(px(10.))
+                            .pr(px(4.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.focus.focus(window);
+                                this.toggle_fold(file, cx);
+                            }))
+                            .child(
+                                Icon::new(if view.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size_3()
+                                .text_color(p.muted),
+                            ),
                     )
                     .child(crate::file_icons::file_icon(&view.diff.file.file.path))
-                    .child(div().text_size(px(13.)).flex_shrink_0().child(name))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .flex_shrink_0()
+                            .child(ui::matched(&name, &self.navigation_filter)),
+                    )
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
                             .text_color(p.muted)
-                            .child(parent),
+                            .child(ui::folder_label(&parent, &self.navigation_filter)),
                     ),
             )
             .child(render_header_stats(view.presentation.stats, p))
@@ -1842,6 +2003,7 @@ impl Review {
                     } else {
                         IconName::Check
                     })
+                    .text_color(if reviewed { p.added_mark } else { p.muted })
                     .tooltip(if reviewed {
                         "Mark unreviewed (F8)"
                     } else {
@@ -1887,15 +2049,22 @@ impl Review {
                         )
                         .separator()
                         .item(
-                            PopupMenuItem::new("Collapse file")
-                                .icon(IconName::ChevronUp)
-                                .on_click(move |_, _, cx| {
-                                    fold.update(cx, |this, cx| {
-                                        this.files[file].expanded = false;
-                                        this.rebuild(cx);
-                                    })
-                                    .ok();
-                                }),
+                            PopupMenuItem::new(if expanded {
+                                "Collapse file"
+                            } else {
+                                "Expand file"
+                            })
+                            .icon(if expanded {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .on_click(move |_, _, cx| {
+                                fold.update(cx, |this, cx| {
+                                    this.toggle_fold(file, cx);
+                                })
+                                .ok();
+                            }),
                         )
                     }),
             )
@@ -2145,8 +2314,8 @@ impl Review {
                 }
             };
             let number_color = match line.kind {
-                PatchLineKind::Addition => p.added,
-                PatchLineKind::Deletion => p.diff_removed,
+                PatchLineKind::Addition => p.added_on_soft,
+                PatchLineKind::Deletion => p.deleted_on_soft,
                 _ => p.code_muted,
             };
             let digits = (self.files[file].presentation.max_line.max(1).ilog10() + 1).max(3);
@@ -2205,7 +2374,7 @@ impl Review {
                             if line.kind == PatchLineKind::Deletion {
                                 pattern_slash(p.diff_removed, 2., 2.)
                             } else {
-                                p.added.into()
+                                p.added_mark.into()
                             },
                         ))
                     },
@@ -2290,6 +2459,8 @@ impl Review {
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.light);
         let mut panel = div()
+            .key_context("PeekerDiff")
+            .track_focus(&self.focus)
             .flex()
             .flex_col()
             .size_full()
@@ -2297,13 +2468,17 @@ impl Review {
             .bg(p.background)
             .child(
                 div()
+                    .debug_selector(|| "diff-toolbar".into())
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .px_3()
-                    .py_2()
+                    .pt(px(ui::PANEL_INSET))
+                    .pb(px(ui::PANEL_INSET - 1.))
+                    .min_h(px(ui::PANE_HEADER_HEIGHT))
                     .border_b_1()
                     .border_color(p.border)
                     .child(
@@ -2475,13 +2650,14 @@ impl Review {
                             .top_0()
                             .left_0()
                             .right_0()
-                            .h(px(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET))
+                            .debug_selector(|| "sticky-header-clip".into())
+                            .h((px(FILE_HEADER_HEIGHT + PINNED_HEADER_INSET) + lift).max(px(0.)))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .id("sticky-file-header")
                                     .absolute()
-                                    .top(lift)
+                                    .top_0()
                                     .left_0()
                                     .right_0()
                                     .pt(px(PINNED_HEADER_INSET))
@@ -3214,6 +3390,8 @@ impl Review {
 
     fn render_topbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.light);
+        let appearance = self.preferences.appearance();
+        let theme_actions = cx.entity().downgrade();
         let selected = self.selected_file.and_then(|index| {
             self.files
                 .get(index)
@@ -3301,12 +3479,33 @@ impl Review {
                 Button::new("theme")
                     .small()
                     .ghost()
-                    .label(if self.preferences.light {
-                        "Dark"
-                    } else {
-                        "Light"
+                    .label(match appearance {
+                        Appearance::System => "System",
+                        Appearance::Light => "Light",
+                        Appearance::Dark => "Dark",
                     })
-                    .on_click(cx.listener(|this, _, window, cx| this.change_theme(window, cx))),
+                    .tooltip("Appearance")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (mode, label) in [
+                            (Appearance::System, "System"),
+                            (Appearance::Light, "Light"),
+                            (Appearance::Dark, "Dark"),
+                        ] {
+                            let actions = theme_actions.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(appearance == mode)
+                                    .on_click(move |_, window, cx| {
+                                        actions
+                                            .update(cx, |this, cx| {
+                                                this.set_appearance(mode, window, cx)
+                                            })
+                                            .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
             )
             .into_any_element()
     }
@@ -3576,7 +3775,7 @@ impl Review {
                 div()
                     .h(px(height))
                     .flex_shrink_0()
-                    .child(self.render_commits(cx)),
+                    .child(self.render_commits(window, cx)),
             )
             .child(
                 div()
@@ -3599,7 +3798,7 @@ impl Review {
             .into_any_element()
     }
 
-    fn render_commits(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_commits(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.light);
         let branch = match &self.session.snapshot.vcs {
             VcsSnapshot::GitButler { branch_name, .. } => branch_name.clone(),
@@ -3612,6 +3811,9 @@ impl Review {
             .to_owned();
         let mut history = div()
             .id("commit-navigation")
+            .key_context("PeekerCommits")
+            .track_focus(&self.commits_focus)
+            .track_scroll(&self.commits_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -3625,6 +3827,7 @@ impl Review {
                     .gap_2()
                     .px_3()
                     .h(px(30.))
+                    .flex_shrink_0()
                     .child(Icon::new(IconName::FolderOpen).size_4().text_color(p.muted))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(repository)),
             )
@@ -3635,6 +3838,7 @@ impl Review {
                     .gap_2()
                     .pl_5()
                     .h(px(30.))
+                    .flex_shrink_0()
                     .text_size(px(13.))
                     .child(
                         Icon::new(IconName::ChevronDown)
@@ -3651,14 +3855,23 @@ impl Review {
                     .pl_6()
                     .pr_2()
                     .h(px(30.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .when(self.scope.is_none(), |row| row.bg(p.selected))
+                    .when(
+                        if self.commits_focus.is_focused(window) {
+                            self.commit_cursor == 0
+                        } else {
+                            self.scope.is_none()
+                        },
+                        |row| row.bg(p.selected),
+                    )
                     .hover(|style| style.bg(p.raised))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.focus.focus(window);
+                        this.commits_focus.focus(window);
+                        this.commit_cursor = 0;
                         this.load_scope(None, cx);
                     }))
                     .child(
@@ -3683,6 +3896,7 @@ impl Review {
                     ),
             );
         let mut commits = div()
+            .flex_shrink_0()
             .ml(px(43.))
             .border_l_1()
             .border_color(p.muted.opacity(0.2))
@@ -3695,15 +3909,22 @@ impl Review {
                 continue;
             }
             matching += 1;
+            let cursor = matching;
             let oid = commit.oid.to_string();
-            let chosen = self.scope.as_deref() == Some(oid.as_str());
+            let chosen = if self.commits_focus.is_focused(window) {
+                self.commit_cursor == cursor
+            } else {
+                self.scope.as_deref() == Some(oid.as_str())
+            };
             commits = commits.child(
                 div()
                     .id(("commit", index))
+                    .debug_selector(move || format!("commit-row-{index}"))
                     .rounded_md()
                     .flex()
                     .items_center()
-                    .h(px(28.))
+                    .h(px(ui::ROW_HEIGHT))
+                    .flex_shrink_0()
                     .gap_2()
                     .pl_3()
                     .pr_2()
@@ -3723,13 +3944,18 @@ impl Review {
                     })
                     .when(!chosen, |row| row.hover(|style| style.bg(p.raised)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.focus.focus(window);
+                        this.commits_focus.focus(window);
+                        this.commit_cursor = cursor;
                         this.load_scope(Some(oid.clone()), cx);
                     }))
                     .child(
                         div()
                             .text_size(px(13.))
-                            .text_color(if chosen { p.background } else { p.muted })
+                            .text_color(if chosen && !self.preferences.light {
+                                p.background
+                            } else {
+                                p.muted
+                            })
                             .child("•"),
                     )
                     .child(
@@ -3738,7 +3964,7 @@ impl Review {
                             .min_w_0()
                             .text_size(px(13.))
                             .truncate()
-                            .child(commit.subject.clone()),
+                            .child(ui::matched(&commit.subject, &self.navigation_filter)),
                     ),
             );
         }
@@ -3769,6 +3995,10 @@ impl Review {
     }
 
     fn refresh_tree(&mut self) {
+        let cursor = self
+            .tree_cursor
+            .and_then(|index| self.file_tree.get(index))
+            .cloned();
         (self.file_totals, self.file_tree) = if self.filter_matches_scope() {
             model::file_tree(&self.files, &self.collapsed_directories)
         } else {
@@ -3778,6 +4008,169 @@ impl Review {
                 &self.navigation_filter,
             )
         };
+        self.tree_cursor = self.file_tree.iter().position(|row| match (&cursor, row) {
+            (
+                Some(model::TreeRow::Directory { path: before, .. }),
+                model::TreeRow::Directory { path, .. },
+            ) => before == path,
+            (
+                Some(model::TreeRow::File { index: before, .. }),
+                model::TreeRow::File { index, .. },
+            ) => before == index,
+            (None, model::TreeRow::File { index, .. }) => self.selected_file == Some(*index),
+            _ => false,
+        });
+        let depths: Vec<_> =
+            self.file_tree
+                .iter()
+                .map(|row| match row {
+                    model::TreeRow::Directory { depth, .. }
+                    | model::TreeRow::File { depth, .. } => *depth,
+                })
+                .collect();
+        self.tree_guides = navigation::tree_guides(&depths);
+    }
+
+    fn visible_commits(&self) -> Vec<usize> {
+        let scope_matches = self.filter_matches_scope();
+        self.session
+            .snapshot
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| scope_matches || self.navigation_filter.matches_commit(commit))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn move_navigation(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commits_focus.is_focused(window) {
+            let count = self.visible_commits().len();
+            self.commit_cursor = if forward {
+                (self.commit_cursor + 1).min(count)
+            } else {
+                self.commit_cursor.saturating_sub(1)
+            };
+            self.reveal_commit_cursor();
+        } else if !self.file_tree.is_empty() {
+            let row = self.tree_cursor.map_or(0, |row| {
+                if forward {
+                    (row + 1).min(self.file_tree.len() - 1)
+                } else {
+                    row.saturating_sub(1)
+                }
+            });
+            self.tree_cursor = Some(row);
+            if let model::TreeRow::File { index, .. } = self.file_tree[row] {
+                self.select_file(index, true, cx);
+            }
+            self.files_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+        cx.notify();
+    }
+
+    fn activate_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commits_focus.is_focused(window) {
+            let scope = self
+                .commit_cursor
+                .checked_sub(1)
+                .and_then(|row| self.visible_commits().get(row).copied())
+                .map(|index| self.session.snapshot.commits[index].oid.to_string());
+            self.load_scope(scope, cx);
+        } else if let Some(row) = self
+            .tree_cursor
+            .and_then(|row| self.file_tree.get(row))
+            .cloned()
+        {
+            match row {
+                model::TreeRow::File { index, .. } => {
+                    self.select_file(index, true, cx);
+                    self.focus.focus(window);
+                }
+                model::TreeRow::Directory { path, .. } => self.toggle_directory(&path, cx),
+            }
+        }
+    }
+
+    fn reveal_commit_cursor(&self) {
+        // The repository and worktree occupy 30px each, above the branch and commits.
+        let start = px(8.
+            + if self.commit_cursor == 0 {
+                60.
+            } else {
+                90. + (self.commit_cursor - 1) as f32 * ui::ROW_HEIGHT
+            });
+        let row_height = px(if self.commit_cursor == 0 {
+            30.
+        } else {
+            ui::ROW_HEIGHT
+        });
+        let top = -self.commits_scroll.offset().y;
+        let height = self.commits_scroll.bounds().size.height;
+        let room = px(10.);
+        let target = if start < top + room {
+            (start - room).max(px(0.))
+        } else {
+            (start + row_height + room - height).max(top)
+        };
+        self.commits_scroll.set_offset(point(px(0.), -target));
+    }
+
+    fn toggle_directory(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.collapsed_directories.remove(path) {
+            self.collapsed_directories.insert(path.into());
+        }
+        self.refresh_tree();
+        cx.notify();
+    }
+
+    fn navigate_horizontal(&mut self, expand: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commits_focus.is_focused(window) {
+            if expand {
+                self.activate_navigation(window, cx);
+            } else {
+                self.commit_cursor = 0;
+                self.reveal_commit_cursor();
+                cx.notify();
+            }
+            return;
+        }
+        let Some(index) = self.tree_cursor else {
+            return;
+        };
+        let Some(row) = self.file_tree.get(index).cloned() else {
+            return;
+        };
+        let depth = match row {
+            model::TreeRow::Directory {
+                ref path,
+                collapsed,
+                depth,
+                ..
+            } => {
+                if collapsed == expand {
+                    self.toggle_directory(path, cx);
+                    return;
+                }
+                depth
+            }
+            model::TreeRow::File { depth, .. } => depth,
+        };
+        if expand {
+            if matches!(row, model::TreeRow::File { .. }) {
+                self.activate_navigation(window, cx);
+            } else if index + 1 < self.file_tree.len() {
+                self.move_navigation(true, window, cx);
+            }
+        } else if let Some(parent) = self.file_tree[..index].iter().rposition(
+            |row| matches!(row, model::TreeRow::Directory { depth: parent, .. } if *parent < depth),
+        ) {
+            self.tree_cursor = Some(parent);
+            self.files_scroll
+                .scroll_to_item(parent, ScrollStrategy::Center);
+            cx.notify();
+        }
     }
 
     fn render_tree_row(
@@ -3787,6 +4180,11 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = Palette::new(self.preferences.light);
+        let guides = self
+            .tree_guides
+            .get(row_index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let Some(entry) = self.file_tree.get(row_index).cloned() else {
             return div().into_any_element();
         };
@@ -3794,7 +4192,7 @@ impl Review {
             model::TreeRow::Directory {
                 path,
                 label,
-                depth,
+                depth: _,
                 stats,
                 collapsed,
             } => {
@@ -3802,7 +4200,7 @@ impl Review {
                     .id(("directory", row_index))
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_0()
                     .rounded_md()
                     .h(px(28.))
                     .w_full()
@@ -3811,31 +4209,32 @@ impl Review {
                     .text_size(px(13.))
                     .cursor_pointer()
                     .hover(|style| style.bg(p.raised))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_directories.remove(&path) {
-                            this.collapsed_directories.insert(path.clone());
-                        }
-                        this.refresh_tree();
-                        cx.notify();
+                    .when(
+                        self.tree_cursor == Some(row_index) && self.files_focus.is_focused(window),
+                        |row| row.bg(p.selected),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.files_focus.focus(window);
+                        this.tree_cursor = Some(row_index);
+                        this.toggle_directory(&path, cx);
                     }));
-                for _ in 0..depth {
-                    row = row.child(
-                        div()
-                            .w(px(14.))
-                            .h_full()
-                            .border_l_1()
-                            .border_color(p.muted.opacity(0.2)),
-                    );
-                }
                 row = row
+                    .child(ui::guides(guides, p.border_subtle))
                     .child(
-                        Icon::new(if collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .size_3()
-                        .text_color(p.muted),
+                        div()
+                            .w(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size_3()
+                                .text_color(p.muted),
+                            ),
                     )
                     .child(
                         Icon::new(if collapsed {
@@ -3846,13 +4245,22 @@ impl Review {
                         .size_4()
                         .text_color(p.accent),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .child(render_stats(stats, false, p));
+                    .child(
+                        ui::folder_label(&label, &self.navigation_filter)
+                            .flex_1()
+                            .ml(px(6.))
+                            .text_color(p.muted),
+                    )
+                    .when(collapsed, |row| row.child(render_stats(stats, false, p)));
                 row.into_any_element()
             }
-            model::TreeRow::File { index, depth } => {
+            model::TreeRow::File { index, .. } => {
                 let file = &self.files[index];
-                let selected = self.selected_file == Some(index);
+                let selected = if self.files_focus.is_focused(window) {
+                    self.tree_cursor == Some(row_index)
+                } else {
+                    self.selected_file == Some(index)
+                };
                 let solid = selected && self.files_focus.is_focused(window);
                 let row_palette = if solid {
                     Palette {
@@ -3861,6 +4269,10 @@ impl Review {
                         accent: p.background.opacity(0.7),
                         added: p.selected_added,
                         deleted: p.selected_deleted,
+                        added_mark: p.selected_added,
+                        deleted_mark: p.selected_deleted,
+                        warning_mark: p.background,
+                        border_subtle: p.background.opacity(0.35),
                         ..p
                     }
                 } else {
@@ -3876,7 +4288,7 @@ impl Review {
                     .debug_selector(move || format!("file-row-{index}"))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_0()
                     .h(px(28.))
                     .w_full()
                     .pl_2()
@@ -3894,45 +4306,55 @@ impl Review {
                         this.files_focus.focus(window);
                         this.select_file(index, true, cx);
                     }));
-                for _ in 0..depth {
-                    row = row.child(
-                        div()
-                            .w(px(14.))
-                            .h_full()
-                            .border_l_1()
-                            .border_color(row_palette.muted.opacity(0.2)),
-                    );
-                }
                 row = row
-                    .child(div().w(px(12.)))
+                    .child(ui::guides(guides, row_palette.border_subtle))
                     .child(
-                        Icon::new(IconName::File)
-                            .size_3()
-                            .text_color(row_palette.accent),
+                        div()
+                            .w(px(if guides.is_empty() { 20. } else { 6. }))
+                            .flex_shrink_0(),
                     )
+                    .child(crate::file_icons::file_icon(&file.diff.file.file.path))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(13.))
-                            .child(name),
+                            .ml(px(6.))
+                            .mr(px(8.))
+                            .when(self.is_reviewed(index) && !selected, |label| {
+                                label.text_color(p.muted)
+                            })
+                            .child(ui::matched(&name, &self.navigation_filter)),
                     )
                     .child(render_stats(file.presentation.stats, false, row_palette))
-                    .when(self.is_reviewed(index), |row| {
-                        row.child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(row_palette.added)
-                                .child("✓"),
-                        )
-                    })
                     .child(
                         div()
-                            .w(px(12.))
-                            .text_size(px(10.))
-                            .text_color(row_palette.accent)
-                            .child(status(file.diff.file.file.status)),
+                            .w(px(20.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(11.))
+                            .text_color(match file.diff.file.file.status {
+                                ChangeStatus::Added => row_palette.added_mark,
+                                ChangeStatus::Deleted => row_palette.deleted_mark,
+                                ChangeStatus::Unmerged => row_palette.warning_mark,
+                                _ => row_palette.accent,
+                            })
+                            .child(if file.diff.file.file.status == ChangeStatus::Unmerged {
+                                Icon::new(IconName::TriangleAlert)
+                                    .size_3()
+                                    .into_any_element()
+                            } else if self.is_reviewed(index) {
+                                Icon::new(IconName::Check)
+                                    .size_3()
+                                    .text_color(row_palette.added_mark)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .child(status(file.diff.file.file.status))
+                                    .into_any_element()
+                            }),
                     );
                 row.into_any_element()
             }
@@ -3951,6 +4373,7 @@ impl Review {
 
         div()
             .track_focus(&self.files_focus)
+            .key_context("PeekerFiles")
             .debug_selector(|| "files-pane".into())
             .size_full()
             .bg(p.panel)
@@ -3961,11 +4384,21 @@ impl Review {
             .flex_col()
             .child(
                 div()
+                    .debug_selector(|| "files-heading".into())
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .h(px(38.))
+                    .h(px(ui::PANE_HEADER_HEIGHT))
+                    .border_b_1()
+                    .border_color(
+                        if self.files_scroll.0.borrow().base_handle.offset().y < px(0.) {
+                            p.border_subtle
+                        } else {
+                            p.panel
+                        },
+                    )
                     .text_size(px(12.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Files"))
                     .child(
@@ -4001,8 +4434,13 @@ impl Review {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .size_full()
-                .px_3(),
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .track_scroll(self.files_scroll.clone())
+                .px_3()
+                .mt(px(ui::PANEL_INSET))
+                .mb(px(ui::PANEL_INSET)),
             )
             .into_any_element()
     }
@@ -4267,7 +4705,7 @@ impl Review {
                 div()
                     .p_3()
                     .bg(p.deleted_bg)
-                    .text_color(p.deleted)
+                    .text_color(p.deleted_on_soft)
                     .child(error.clone()),
             );
         }
@@ -4414,7 +4852,6 @@ impl Render for Review {
             .text_size(px(13.))
             .font_family(UI_FONT_FAMILY)
             .key_context("Peeker")
-            .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((origin, width)) = this.sidebar_resize {
                     let max = (f32::from(window.viewport_size().width) - 640.).clamp(220., 500.);
@@ -4466,6 +4903,28 @@ impl Render for Review {
             .on_action(cx.listener(|this, _: &NextMatch, _, cx| this.move_match(false, cx)))
             .on_action(cx.listener(|this, _: &PreviousMatch, _, cx| this.move_match(true, cx)))
             .on_action(
+                cx.listener(|this, _: &NextRow, window, cx| this.move_navigation(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PreviousRow, window, cx| {
+                this.move_navigation(false, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ActivateRow, window, cx| {
+                    this.activate_navigation(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ExpandRow, window, cx| {
+                this.navigate_horizontal(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CollapseRow, window, cx| {
+                this.navigate_horizontal(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFold, _, cx| {
+                if let Some(file) = this.selected_file {
+                    this.toggle_fold(file, cx);
+                }
+            }))
+            .on_action(
                 cx.listener(|this, _: &ToggleTheme, window, cx| this.change_theme(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.change_split(cx)))
@@ -4503,7 +4962,7 @@ impl Render for Review {
                     .gap_2()
                     .p_2()
                     .bg(p.deleted_bg)
-                    .text_color(p.deleted)
+                    .text_color(p.deleted_on_soft)
                     .text_size(px(12.))
                     .child(error.clone())
                     .child(
@@ -4555,6 +5014,34 @@ impl Render for Review {
 #[cfg(test)]
 mod tests {
     use super::literal_matches;
+
+    fn contrast(a: gpui::Hsla, b: gpui::Hsla) -> f32 {
+        let luminance = |color: gpui::Hsla| {
+            let c = color.to_rgb();
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn status_marks_and_text_read_on_their_own_backgrounds_in_both_themes() {
+        for light in [true, false] {
+            let p = super::Palette::new(light);
+            for mark in [p.added_mark, p.deleted_mark, p.warning_mark] {
+                assert!(contrast(mark, p.background) >= 3.);
+            }
+            assert!(contrast(p.added_on_soft, p.added_bg) >= 4.5);
+            assert!(contrast(p.deleted_on_soft, p.deleted_bg) >= 4.5);
+        }
+    }
 
     #[test]
     fn literal_search_keeps_original_utf8_coordinates_when_case_folding_expands() {
@@ -5022,7 +5509,7 @@ mod interaction_tests {
             assert!((f32::from(after - before).abs() - 40.).abs() < 1.);
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
-                    // Leave one code row above the card's bottom: it pushes the header up.
+                    // The card's bottom clips the header without moving its top edge.
                     let next = view.file_headers[1].0;
                     view.list.scroll_to(ListOffset {
                         item_ix: next - 2,
@@ -5036,25 +5523,19 @@ mod interaction_tests {
             cx.refresh().unwrap();
             cx.update(|_, _| {});
             let pushed = cx.debug_bounds("sticky-file-header-0").unwrap();
-            assert!(
-                pushed.top() < viewport.top(),
-                "header {pushed:?}, viewport {viewport:?}, state {:?}",
-                cx.read(|cx| {
-                    let view = view.read(cx);
-                    (
-                        view.sticky_header(),
-                        view.list.logical_scroll_top(),
-                        view.list.bounds_for_item(view.file_headers[1].0 - 1),
-                    )
-                })
+            assert_eq!(
+                pushed.top(),
+                viewport.top() + px(super::PINNED_HEADER_INSET)
             );
+            let clip = cx.debug_bounds("sticky-header-clip").unwrap();
+            assert!(clip.size.height < px(super::FILE_HEADER_HEIGHT + super::PINNED_HEADER_INSET));
             cx.read(|cx| {
                 let view = view.read(cx);
                 let end = view
                     .list
                     .bounds_for_item(view.file_headers[1].0 - 1)
                     .unwrap();
-                assert_eq!(pushed.bottom(), end.top());
+                assert_eq!(clip.bottom(), end.top());
             });
             cx.update(|_, cx| {
                 view.update(cx, |view, cx| {
@@ -5387,6 +5868,235 @@ mod interaction_tests {
                 assert!(view.files[1].expanded);
             });
         }
+    }
+
+    #[gpui::test]
+    fn file_list_and_diff_start_at_the_same_height(cx: &mut TestAppContext) {
+        let (_view, cx) = review_window(cx, RANGE_PATCH);
+        let file = cx.debug_bounds("file-row-0").unwrap();
+        let diff = cx.debug_bounds("diff-file-header-0").unwrap();
+        let heading = cx.debug_bounds("files-heading").unwrap();
+        let toolbar = cx.debug_bounds("diff-toolbar").unwrap();
+        assert!(
+            (heading.bottom() - toolbar.bottom()).abs() <= gpui::px(1.),
+            "heading {heading:?}, toolbar {toolbar:?}"
+        );
+        assert!(
+            (file.top() - diff.top()).abs() <= gpui::px(1.),
+            "file {file:?}, diff {diff:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn filename_selects_without_folding_and_chevron_has_the_full_header_height(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_reviewed(0, true);
+                view.files[0].expanded = false;
+                view.rebuild(cx);
+            })
+        });
+        let label = cx.debug_bounds("diff-file-select-0").unwrap();
+        let header = cx.debug_bounds("diff-file-header-0").unwrap();
+        let toggle = cx.debug_bounds("diff-file-toggle-0").unwrap();
+        assert!((toggle.size.height - header.size.height).abs() <= gpui::px(2.));
+        cx.simulate_click(label.center(), Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selected_file, Some(0));
+            assert!(!view.files[0].expanded);
+            assert!(view.is_reviewed(0));
+        });
+        cx.simulate_click(toggle.center(), Modifiers::none());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.files[0].expanded);
+            assert!(view.is_reviewed(0));
+            assert!(!view.composer_open);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| assert!(!view.read(cx).files[0].expanded));
+        cx.simulate_keystrokes("z");
+        cx.read(|cx| assert!(view.read(cx).files[0].expanded));
+    }
+
+    #[gpui::test]
+    fn file_keys_navigate_folders_and_find_follows_focus_without_stealing_input(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.files[0].diff.file.file.path = "src/a.rs".into();
+                let mut second = view.files[0].diff.clone();
+                second.file.file.path = "src/b.rs".into();
+                view.files.push(FileView::new(second));
+                view.refresh_tree();
+                view.select_file(0, false, cx);
+                view.files_focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("j");
+        cx.read(|cx| assert_eq!(view.read(cx).selected_file, Some(1)));
+        cx.simulate_keystrokes("up");
+        cx.read(|cx| assert_eq!(view.read(cx).selected_file, Some(0)));
+        cx.simulate_keystrokes("h left");
+        cx.read(|cx| assert!(view.read(cx).collapsed_directories.contains("src")));
+        cx.simulate_keystrokes("l down");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.collapsed_directories.contains("src"));
+            assert_eq!(view.selected_file, Some(0));
+        });
+        let find = if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        };
+        cx.simulate_keystrokes(find);
+        cx.update(|window, cx| {
+            assert!(
+                view.read(cx)
+                    .editors
+                    .filter
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert!(!view.read(cx).show_search);
+        });
+        cx.simulate_input("src");
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.clear_navigation_filter(window, cx);
+                view.files_focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes(find);
+        cx.read(|cx| assert!(view.read(cx).show_search));
+        cx.simulate_keystrokes("j k h l z");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.editors.search.read(cx).value().as_str(), "jkhlz");
+            assert_eq!(view.selected_file, Some(0));
+            assert!(view.files[0].expanded);
+        });
+    }
+
+    #[gpui::test]
+    fn commit_keys_select_before_opening_and_follow_the_filtered_rows(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let mut snapshot = view.session.snapshot.clone();
+                snapshot.commits = ["First change", "Second change"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, subject)| peeker::vcs::CommitSummary {
+                        oid: ObjectId::parse(if index == 0 { "a" } else { "b" }.repeat(40))
+                            .unwrap(),
+                        gitbutler_change_id: None,
+                        parent_oids: vec![],
+                        author_name: "Reviewer".into(),
+                        author_email: "reviewer@example.com".into(),
+                        authored_at: "2026-11-18T12:00:00Z".into(),
+                        subject: subject.into(),
+                    })
+                    .collect();
+                view.session = Arc::new(AppState {
+                    snapshot,
+                    review_id: view.session.review_id,
+                    output: view.session.output.clone(),
+                    completed: AtomicBool::new(false),
+                    context: None,
+                    persist_drafts: false,
+                    round: None,
+                });
+                view.commits_focus.focus(window);
+                cx.notify();
+            })
+        });
+        cx.simulate_keystrokes("down j");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.commit_cursor, 2);
+            assert!(view.scope.is_none());
+        });
+        cx.simulate_keystrokes("up enter");
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).scope.as_deref(),
+                Some("a".repeat(40).as_str())
+            )
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        cx.simulate_input("Second");
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                assert_eq!(view.visible_commits(), [1]);
+                assert_eq!(view.commit_cursor, 0);
+                view.commits_focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("j enter");
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).scope.as_deref(),
+                Some("b".repeat(40).as_str())
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn appearance_menu_saves_an_explicit_choice_and_system_resolves_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::model::Appearance;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.store = Some(crate::model::Store::at(
+                    directory.path().into(),
+                    &view.session.snapshot,
+                    "feature",
+                ));
+                view.set_appearance(Appearance::Dark, window, cx);
+                view.sync_appearance(window, cx);
+                assert!(!view.preferences.light);
+                assert_eq!(
+                    view.store
+                        .as_ref()
+                        .unwrap()
+                        .preferences()
+                        .unwrap()
+                        .appearance(),
+                    Appearance::Dark
+                );
+                view.set_appearance(Appearance::Light, window, cx);
+                view.sync_appearance(window, cx);
+                assert!(view.preferences.light);
+                view.set_appearance(Appearance::System, window, cx);
+                assert_eq!(view.preferences.light, super::system_is_light(window));
+                assert_eq!(
+                    view.store
+                        .as_ref()
+                        .unwrap()
+                        .preferences()
+                        .unwrap()
+                        .appearance(),
+                    Appearance::System
+                );
+            })
+        });
     }
 
     #[gpui::test]
@@ -5734,9 +6444,11 @@ fn render_header_stats(stats: model::ChangeStats, p: Palette) -> AnyElement {
                 .gap(px(1.))
                 .ml(px(4.))
                 .children((0..5).map(|index| {
-                    div()
-                        .size(px(5.))
-                        .bg(if index < green { p.added } else { p.deleted })
+                    div().size(px(5.)).bg(if index < green {
+                        p.added_mark
+                    } else {
+                        p.deleted_mark
+                    })
                 })),
         );
     }

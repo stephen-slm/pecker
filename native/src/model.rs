@@ -9,10 +9,31 @@ use peeker::vcs::Snapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn is_light(self, system_light: bool) -> bool {
+        match self {
+            Self::System => system_light,
+            Self::Light => true,
+            Self::Dark => false,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub light: bool,
+    #[serde(default)]
+    pub appearance: Option<Appearance>,
     pub split: bool,
     pub wrap: bool,
     pub persist_drafts: bool,
@@ -25,6 +46,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             light: false,
+            appearance: Some(Appearance::System),
             split: false,
             wrap: true,
             persist_drafts: false,
@@ -32,6 +54,16 @@ impl Default for Preferences {
             files_width: 300.,
             navigation_height: 360.,
         }
+    }
+}
+
+impl Preferences {
+    pub fn appearance(&self) -> Appearance {
+        self.appearance.unwrap_or(if self.light {
+            Appearance::Light
+        } else {
+            Appearance::Dark
+        })
     }
 }
 
@@ -593,6 +625,22 @@ mod tests {
             patch: parse_unified_patch("@@ -1,3 +1,4 @@\n one\n-two\n+second\n+extra\n three\n")
                 .unwrap(),
         })
+    }
+
+    #[test]
+    fn appearance_preserves_legacy_choices_and_round_trips_system_mode() {
+        for light in [true, false] {
+            let preferences: Preferences =
+                serde_json::from_str(&format!(r#"{{"light":{light}}}"#)).unwrap();
+            assert_eq!(preferences.appearance().is_light(!light), light);
+        }
+        let fresh = Preferences::default();
+        assert_eq!(fresh.appearance(), Appearance::System);
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(restored.appearance(), Appearance::System);
+        assert!(restored.appearance().is_light(true));
+        assert!(!restored.appearance().is_light(false));
     }
 
     #[test]
