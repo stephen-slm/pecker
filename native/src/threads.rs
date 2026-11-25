@@ -3,7 +3,7 @@ use peeker::rounds::{AgentResolutions, FindingResolution};
 use peeker::session::{DraftAnchor, DraftFinding};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -212,11 +212,29 @@ impl Thread {
     }
 
     pub fn merge(&mut self, other: &Self) {
+        let mut ids = HashMap::new();
+        let mut sources: HashMap<String, BTreeSet<usize>> = HashMap::new();
+        for (index, message) in self.messages.iter().enumerate() {
+            ids.entry(message.id).or_insert(index);
+            if let Some(source) = &message.source {
+                sources.entry(source.clone()).or_default().insert(index);
+            }
+        }
         for message in &other.messages {
-            if let Some(saved) = self.messages.iter_mut().find(|saved| {
-                saved.id == message.id
-                    || (message.source.is_some() && saved.source == message.source)
-            }) {
+            let by_id = ids.get(&message.id).copied();
+            let by_source = message
+                .source
+                .as_ref()
+                .and_then(|source| sources.get(source))
+                .and_then(BTreeSet::first)
+                .copied();
+            // Preserve the original first matching message when ID and source name different entries.
+            let index = match (by_id, by_source) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(index) = index {
+                let saved = &mut self.messages[index];
                 if saved.author == ThreadAuthor::Agent
                     && message.author == ThreadAuthor::Agent
                     && message.source.is_some()
@@ -229,10 +247,30 @@ impl Thread {
                             .as_ref()
                             .is_some_and(|source| source.starts_with("reply:")))
                 {
+                    let previous_source = saved.source.clone();
                     saved.body = message.body.clone();
                     saved.source = message.source.clone();
+                    if previous_source != saved.source {
+                        if let Some(previous) = previous_source
+                            && let Some(positions) = sources.get_mut(&previous)
+                        {
+                            positions.remove(&index);
+                            if positions.is_empty() {
+                                sources.remove(&previous);
+                            }
+                        }
+                        sources
+                            .entry(message.source.as_ref().unwrap().clone())
+                            .or_default()
+                            .insert(index);
+                    }
                 }
             } else {
+                let index = self.messages.len();
+                ids.entry(message.id).or_insert(index);
+                if let Some(source) = &message.source {
+                    sources.entry(source.clone()).or_default().insert(index);
+                }
                 self.messages.push(message.clone());
             }
         }
@@ -287,6 +325,121 @@ mod tests {
             },
             result,
         )
+    }
+
+    #[test]
+    #[ignore = "manual conversation reopening and merge benchmark"]
+    fn conversation_round_two_workload() {
+        use std::{hint::black_box, time::Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let (snapshot, result) = fixture();
+        let store = Store::at(directory.path().into(), &snapshot, "profile");
+        for _ in 0..100 {
+            let mut finding = result.findings[0].clone();
+            finding.id = Uuid::now_v7();
+            finding.thread_id = Some(finding.id);
+            finding.conversation.clear();
+            let mut thread = Thread::from_result(&finding, snapshot.range.tip_oid.as_str().into());
+            for i in 0..20 {
+                thread.reply(format!("review reply {i}"));
+            }
+            store.save_thread(&thread).unwrap();
+        }
+        let started = Instant::now();
+        for thread in store.threads().unwrap() {
+            black_box(store.save_thread(&thread).unwrap());
+        }
+        eprintln!("reopen 100 conversations: {:?}", started.elapsed());
+        let mut thread = store.threads().unwrap().pop().unwrap();
+        for i in 0..3000 {
+            thread.reply(format!("extended history {i}"));
+        }
+        store.save_thread(&thread).unwrap();
+        let started = Instant::now();
+        black_box(store.save_thread(&thread).unwrap());
+        eprintln!(
+            "resave unchanged 3,021-message conversation: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unchanged_conversations_keep_the_existing_file_and_new_replies_are_durable() {
+        let directory = tempfile::tempdir().unwrap();
+        let (snapshot, result) = fixture();
+        let store = Store::at(directory.path().into(), &snapshot, "feature");
+        let original =
+            Thread::from_result(&result.findings[0], snapshot.range.tip_oid.as_str().into());
+        let saved = store.save_thread(&original).unwrap();
+        let folder = std::fs::read_dir(directory.path().join("threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let path = folder.join(format!("{}.json", saved.id));
+        let before = std::fs::metadata(&path).unwrap();
+        store.save_thread(&saved).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), std::fs::metadata(&path).unwrap().ino());
+        }
+        assert_eq!(
+            before.modified().unwrap(),
+            std::fs::metadata(&path).unwrap().modified().unwrap()
+        );
+        let mut reply = saved;
+        reply.reply("A new durable reply".into());
+        store.save_thread(&reply).unwrap();
+        assert_eq!(
+            store.threads().unwrap()[0].messages.last().unwrap().body,
+            "A new durable reply"
+        );
+    }
+
+    #[test]
+    fn indexed_merges_preserve_first_match_and_legacy_source_changes() {
+        let (snapshot, result) = fixture();
+        let mut saved =
+            Thread::from_result(&result.findings[0], snapshot.range.tip_oid.as_str().into());
+        let agent = |id, source: &str, body: &str| ThreadMessage {
+            id: Uuid::from_u128(id),
+            author: ThreadAuthor::Agent,
+            body: body.into(),
+            source: Some(source.into()),
+            resolved: None,
+        };
+        saved.messages = vec![
+            agent(2, "legacy", "A"),
+            agent(4, "reply:two", "B"),
+            agent(6, "legacy", "C"),
+        ];
+        let mut incoming = saved.clone();
+        incoming.messages = vec![
+            agent(4, "legacy", "first"),
+            agent(2, "reply:new", "upgraded"),
+            agent(10, "legacy", "second legacy"),
+            agent(4, "reply:new", "stable"),
+        ];
+        saved.merge(&incoming);
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .map(|message| message.id.as_u128())
+                .collect::<Vec<_>>(),
+            [2, 4, 6]
+        );
+        assert_eq!(
+            saved
+                .messages
+                .iter()
+                .map(|message| message.body.as_str())
+                .collect::<Vec<_>>(),
+            ["stable", "B", "second legacy"]
+        );
+        assert_eq!(saved.messages[0].source.as_deref(), Some("reply:new"));
     }
 
     #[test]

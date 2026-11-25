@@ -23,11 +23,11 @@ pub struct Cli {
     #[arg(long, requires = "install")]
     pub skills: bool,
 
-    /// Install the embedded Peeker skill.
+    /// Install the embedded skill globally for the detected agent and Claude Code.
     #[arg(long, requires = "skills")]
     pub install: bool,
 
-    /// Agent to install for; repeat to install for multiple agents.
+    /// Install only for these agents; repeat to select multiple targets.
     #[arg(long, value_enum, requires = "install")]
     pub agent: Vec<SkillAgent>,
 

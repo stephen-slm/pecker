@@ -5,7 +5,7 @@ use crate::navigation::{Filter, Guide};
 
 pub const ROW_HEIGHT: f32 = 28.;
 pub const PANEL_INSET: f32 = 12.;
-pub const PANE_HEADER_HEIGHT: f32 = 48.;
+pub const PANE_HEADER_HEIGHT: f32 = 44.;
 pub const TREE_STEP: f32 = 14.;
 
 pub fn matched(text: &str, filter: &Filter) -> StyledText {
@@ -115,5 +115,71 @@ pub fn guides(guides: &[Guide], color: Hsla) -> Div {
                             .bg(color),
                     )
                 })
+        }))
+}
+
+fn skeleton_bar(width: f32, height: f32, color: Hsla) -> Div {
+    div()
+        .w(relative(width))
+        .h(px(height))
+        .flex_shrink_0()
+        .rounded_sm()
+        .bg(color)
+}
+
+pub fn loading_files(count: usize, color: Hsla) -> Div {
+    div()
+        .debug_selector(|| "files-loading-placeholder".into())
+        .flex()
+        .flex_col()
+        .px_3()
+        .mt(px(PANEL_INSET))
+        .overflow_hidden()
+        .children((0..count).map(|index| {
+            div()
+                .h(px(ROW_HEIGHT))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .pl(px(if index % 4 == 0 { 0. } else { TREE_STEP }))
+                .child(skeleton_bar([0.72, 0.54, 0.83, 0.63][index % 4], 9., color))
+        }))
+}
+
+pub fn loading_diff(color: Hsla) -> Div {
+    div()
+        .debug_selector(|| "diff-loading-placeholder".into())
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .p_3()
+        .overflow_hidden()
+        .children((0..3).map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .h(px(38.))
+                        .flex()
+                        .items_center()
+                        .px_3()
+                        .border_1()
+                        .border_color(color)
+                        .rounded_md()
+                        .child(skeleton_bar(0.45, 10., color)),
+                )
+                .children([0.7, 0.85, 0.5, 0.78, 0.6].map(|width| {
+                    div()
+                        .h(px(20.))
+                        .pl(px(52.))
+                        .flex()
+                        .items_center()
+                        .child(skeleton_bar(width, 8., color))
+                }))
         }))
 }

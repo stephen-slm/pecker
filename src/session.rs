@@ -317,111 +317,167 @@ pub fn expand_file_context(
     offset: u32,
     count: u32,
 ) -> Result<FileContextResponse, String> {
-    let hunk = patch
-        .hunks
-        .get(hunk_index)
-        .ok_or_else(|| format!("hunk {hunk_index} does not exist for {}", file.path))?;
-    let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
-    let old_lines = if file.status == ChangeStatus::Added {
-        Vec::new()
-    } else {
-        GitBackend
-            .file_lines(repository, base, old_path)
-            .map_err(|error| error.to_string())?
-    };
-    let new_lines = if file.status == ChangeStatus::Deleted {
-        Vec::new()
-    } else {
-        GitBackend
-            .file_lines(repository, head, &file.path)
-            .map_err(|error| error.to_string())?
-    };
+    if hunk_index >= patch.hunks.len() {
+        return Err(format!(
+            "hunk {hunk_index} does not exist for {}",
+            file.path
+        ));
+    }
+    FileContextSource::load(repository, base, head, file)?
+        .expand(&file.path, patch, hunk_index, direction, offset, count)
+}
 
-    let old_file_end = u32::try_from(old_lines.len())
-        .map_err(|_| format!("{} has too many lines to expand", file.path))?
-        .saturating_add(1);
-    let new_file_end = u32::try_from(new_lines.len())
-        .map_err(|_| format!("{} has too many lines to expand", file.path))?
-        .saturating_add(1);
-    let (old_boundary, new_boundary, total_available) = match direction {
-        ContextDirection::Above => {
-            let old_lower = hunk_index
-                .checked_sub(1)
-                .and_then(|index| patch.hunks.get(index))
-                .map_or(1, |previous| previous.old_start + previous.old_lines);
-            let new_lower = hunk_index
-                .checked_sub(1)
-                .and_then(|index| patch.hunks.get(index))
-                .map_or(1, |previous| previous.new_start + previous.new_lines);
-            (
-                hunk.old_start,
-                hunk.new_start,
-                hunk.old_start
-                    .saturating_sub(old_lower)
-                    .min(hunk.new_start.saturating_sub(new_lower)),
-            )
-        }
-        ContextDirection::Below => {
-            let old_upper = patch
-                .hunks
-                .get(hunk_index + 1)
-                .map_or(old_file_end, |next| next.old_start);
-            let new_upper = patch
-                .hunks
-                .get(hunk_index + 1)
-                .map_or(new_file_end, |next| next.new_start);
-            let old_boundary = hunk.old_start + hunk.old_lines;
-            let new_boundary = hunk.new_start + hunk.new_lines;
-            (
-                old_boundary,
-                new_boundary,
-                old_upper
-                    .saturating_sub(old_boundary)
-                    .min(new_upper.saturating_sub(new_boundary)),
-            )
-        }
-    };
+#[derive(Default)]
+pub struct FileContextSource {
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+}
 
-    let take = count.min(total_available.saturating_sub(offset));
-    let (old_start, new_start) = match direction {
-        ContextDirection::Above => (
-            old_boundary.saturating_sub(offset + take),
-            new_boundary.saturating_sub(offset + take),
-        ),
-        ContextDirection::Below => (old_boundary + offset, new_boundary + offset),
-    };
-    let mut lines = Vec::with_capacity(take as usize);
-    for line_offset in 0..take {
-        let old_line = old_start + line_offset;
-        let new_line = new_start + line_offset;
-        let old_content = old_line
-            .checked_sub(1)
-            .and_then(|index| old_lines.get(index as usize));
-        let new_content = new_line
-            .checked_sub(1)
-            .and_then(|index| new_lines.get(index as usize));
-        if let (Some(old_content), Some(new_content)) = (old_content, new_content) {
-            if old_content != new_content {
-                return Err(format!(
-                    "expanded context differs between revisions at -{old_line},+{new_line}"
-                ));
-            }
-        }
-        let content = new_content.or(old_content).ok_or_else(|| {
-            format!("expanded context line -{old_line},+{new_line} is outside the file")
-        })?;
-        lines.push(PatchLine {
-            kind: PatchLineKind::Context,
-            old_line: Some(old_line),
-            new_line: Some(new_line),
-            content: content.clone(),
-        });
+impl FileContextSource {
+    pub fn load(
+        repository: &Path,
+        base: &ObjectId,
+        head: &ObjectId,
+        file: &ChangedFile,
+    ) -> Result<Self, String> {
+        let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
+        let old_lines = if file.status == ChangeStatus::Added {
+            Vec::new()
+        } else {
+            GitBackend
+                .file_lines(repository, base, old_path)
+                .map_err(|error| error.to_string())?
+        };
+        let new_lines = if file.status == ChangeStatus::Deleted {
+            Vec::new()
+        } else {
+            GitBackend
+                .file_lines(repository, head, &file.path)
+                .map_err(|error| error.to_string())?
+        };
+
+        Ok(Self {
+            old_lines,
+            new_lines,
+        })
     }
 
-    Ok(FileContextResponse {
-        lines,
-        total_available,
-    })
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + (self.old_lines.capacity() + self.new_lines.capacity())
+                * std::mem::size_of::<String>()
+            + self
+                .old_lines
+                .iter()
+                .chain(&self.new_lines)
+                .map(String::capacity)
+                .sum::<usize>()
+    }
+
+    pub fn expand(
+        &self,
+        path: &str,
+        patch: &FilePatch,
+        hunk_index: usize,
+        direction: ContextDirection,
+        offset: u32,
+        count: u32,
+    ) -> Result<FileContextResponse, String> {
+        if count == 0 || count > 200 {
+            return Err("context expansion count must be between 1 and 200".into());
+        }
+        let hunk = patch
+            .hunks
+            .get(hunk_index)
+            .ok_or_else(|| format!("hunk {hunk_index} does not exist for {path}"))?;
+        let old_lines = &self.old_lines;
+        let new_lines = &self.new_lines;
+        let old_file_end = u32::try_from(old_lines.len())
+            .map_err(|_| format!("{path} has too many lines to expand"))?
+            .saturating_add(1);
+        let new_file_end = u32::try_from(new_lines.len())
+            .map_err(|_| format!("{path} has too many lines to expand"))?
+            .saturating_add(1);
+        let (old_boundary, new_boundary, total_available) = match direction {
+            ContextDirection::Above => {
+                let old_lower = hunk_index
+                    .checked_sub(1)
+                    .and_then(|index| patch.hunks.get(index))
+                    .map_or(1, |previous| previous.old_start + previous.old_lines);
+                let new_lower = hunk_index
+                    .checked_sub(1)
+                    .and_then(|index| patch.hunks.get(index))
+                    .map_or(1, |previous| previous.new_start + previous.new_lines);
+                (
+                    hunk.old_start,
+                    hunk.new_start,
+                    hunk.old_start
+                        .saturating_sub(old_lower)
+                        .min(hunk.new_start.saturating_sub(new_lower)),
+                )
+            }
+            ContextDirection::Below => {
+                let old_upper = patch
+                    .hunks
+                    .get(hunk_index + 1)
+                    .map_or(old_file_end, |next| next.old_start);
+                let new_upper = patch
+                    .hunks
+                    .get(hunk_index + 1)
+                    .map_or(new_file_end, |next| next.new_start);
+                let old_boundary = hunk.old_start + hunk.old_lines;
+                let new_boundary = hunk.new_start + hunk.new_lines;
+                (
+                    old_boundary,
+                    new_boundary,
+                    old_upper
+                        .saturating_sub(old_boundary)
+                        .min(new_upper.saturating_sub(new_boundary)),
+                )
+            }
+        };
+
+        let take = count.min(total_available.saturating_sub(offset));
+        let (old_start, new_start) = match direction {
+            ContextDirection::Above => (
+                old_boundary.saturating_sub(offset + take),
+                new_boundary.saturating_sub(offset + take),
+            ),
+            ContextDirection::Below => (old_boundary + offset, new_boundary + offset),
+        };
+        let mut lines = Vec::with_capacity(take as usize);
+        for line_offset in 0..take {
+            let old_line = old_start + line_offset;
+            let new_line = new_start + line_offset;
+            let old_content = old_line
+                .checked_sub(1)
+                .and_then(|index| old_lines.get(index as usize));
+            let new_content = new_line
+                .checked_sub(1)
+                .and_then(|index| new_lines.get(index as usize));
+            if let (Some(old_content), Some(new_content)) = (old_content, new_content) {
+                if old_content != new_content {
+                    return Err(format!(
+                        "expanded context differs between revisions at -{old_line},+{new_line}"
+                    ));
+                }
+            }
+            let content = new_content.or(old_content).ok_or_else(|| {
+                format!("expanded context line -{old_line},+{new_line} is outside the file")
+            })?;
+            lines.push(PatchLine {
+                kind: PatchLineKind::Context,
+                old_line: Some(old_line),
+                new_line: Some(new_line),
+                content: content.clone(),
+            });
+        }
+
+        Ok(FileContextResponse {
+            lines,
+            total_available,
+        })
+    }
 }
 
 pub fn revisions_for_scope(
@@ -929,6 +985,63 @@ mod tests {
         assert_eq!(below.total_available, 37);
         assert_eq!(below.lines.first().unwrap().old_line, Some(44));
         assert_eq!(below.lines.last().unwrap().new_line, Some(63));
+        let source = FileContextSource::load(repository.path(), &base, &head, &file).unwrap();
+        let cached = source
+            .expand(&file.path, &patch, 0, ContextDirection::Above, 0, 20)
+            .unwrap();
+        assert_eq!(cached.lines, above.lines);
+        assert_eq!(cached.total_available, above.total_available);
+        let cached = source
+            .expand(&file.path, &patch, 0, ContextDirection::Below, 20, 20)
+            .unwrap();
+        assert_eq!(cached.lines.first().unwrap().old_line, Some(64));
+        assert_eq!(cached.lines.last().unwrap().new_line, Some(80));
+        git(repository.path(), ["mv", "demo.txt", "renamed.txt"]);
+        git(repository.path(), ["commit", "-m", "rename"]);
+        let renamed_head = ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"])).unwrap();
+        let renamed = GitBackend
+            .diff_files(repository.path(), &base, &renamed_head)
+            .unwrap()
+            .remove(0);
+        assert_eq!(renamed.file.previous_path.as_deref(), Some("demo.txt"));
+        let source =
+            FileContextSource::load(repository.path(), &base, &renamed_head, &renamed.file)
+                .unwrap();
+        let context = source
+            .expand(
+                &renamed.file.path,
+                &renamed.patch,
+                0,
+                ContextDirection::Above,
+                0,
+                20,
+            )
+            .unwrap();
+        assert_eq!(context.lines, above.lines);
+    }
+
+    #[test]
+    fn reusable_context_sources_validate_counts_hunks_and_matching_content() {
+        let source = FileContextSource {
+            old_lines: vec!["before".into(), "old context".into()],
+            new_lines: vec!["after".into(), "different context".into()],
+        };
+        let patch = crate::diff::parse_unified_patch("@@ -1 +1 @@\n-before\n+after\n").unwrap();
+        assert!(source
+            .expand("file", &patch, 0, ContextDirection::Below, 0, 0)
+            .is_err());
+        assert!(source
+            .expand("file", &patch, 10, ContextDirection::Below, 0, 20)
+            .is_err());
+        assert!(source
+            .expand("file", &patch, 0, ContextDirection::Below, 0, 20)
+            .unwrap_err()
+            .contains("differs between revisions"));
+        assert!(source
+            .expand("file", &patch, 0, ContextDirection::Below, 10, 20)
+            .unwrap()
+            .lines
+            .is_empty());
     }
 
     #[test]
