@@ -1,12 +1,83 @@
 use gpui::{Div, HighlightStyle, Hsla, StyledText, UnderlineStyle, div, prelude::*, px, relative};
 use std::ops::Range;
 
+use crate::model::PaneLayout;
 use crate::navigation::{Filter, Guide};
+use gpui_component::{Icon, IconName};
 
 pub const ROW_HEIGHT: f32 = 28.;
 pub const PANEL_INSET: f32 = 12.;
 pub const PANE_HEADER_HEIGHT: f32 = 44.;
 pub const TREE_STEP: f32 = 14.;
+
+pub fn layout_icon(layout: PaneLayout) -> IconName {
+    match layout {
+        PaneLayout::Both => IconName::LayoutDashboard,
+        PaneLayout::Navigation => IconName::PanelLeft,
+        PaneLayout::Code => IconName::Maximize,
+        PaneLayout::Top => IconName::PanelBottom,
+    }
+}
+
+pub fn menu_label(label: &'static str, icon: IconName, shortcut: &'static str) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap_2()
+        .child(Icon::new(icon).size_3().flex_shrink_0())
+        .child(div().flex_1().min_w(px(140.)).child(label))
+        .child(
+            div()
+                .w(px(64.))
+                .flex_shrink_0()
+                .text_right()
+                .text_size(px(11.))
+                .child(shortcut),
+        )
+}
+
+pub fn empty_state(title: &'static str, detail: &'static str, muted: Hsla) -> Div {
+    div()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_size(px(12.))
+        .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title))
+        .child(div().text_color(muted).child(detail))
+}
+
+/// A commit sits on its history line, which ends at the last visible node.
+pub fn commit_node(last: bool, selected: bool, line: Hsla, node: Hsla, surface: Hsla) -> Div {
+    div()
+        .relative()
+        .w(px(20.))
+        .h_full()
+        .flex_shrink_0()
+        .child(
+            div()
+                .absolute()
+                .left(px(9.))
+                .top_0()
+                .w(px(1.))
+                .h(if last { relative(0.5) } else { relative(1.) })
+                .bg(line),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(5.))
+                .top(relative(0.5))
+                .mt(px(-4.))
+                .size(px(9.))
+                .rounded_full()
+                .bg(surface)
+                .border_1()
+                .border_color(node)
+                .when(selected, |dot| dot.bg(node)),
+        )
+}
 
 pub fn matched(text: &str, filter: &Filter) -> StyledText {
     highlighted(text, filter.ranges(text))

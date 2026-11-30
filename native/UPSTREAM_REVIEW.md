@@ -1,4 +1,6 @@
-# Native UI upstream review — 2026-11-25
+# Native UI upstream reviews
+
+## November 25, 2026
 
 Compared GitButler's last recorded reference, [`f8204d8162bf`](https://github.com/gitbutlerapp/gitbutler/commit/f8204d8162bfbf2f3733c0f450ed82310d52cd56) (November 18), with [`69dbd9342ad0`](https://github.com/gitbutlerapp/gitbutler/commit/69dbd9342ad04ceccb2eac57388620d2669fae3d) (November 25). Upstream is 330 commits ahead across the repository. This review focuses on native rendering, themes, navigation, and diffs.
 
@@ -29,4 +31,17 @@ Peeker follows that rendering model and the same base palette and semantic synta
 - **Hover visibility without layout changes.** Upstream fixed actions that changed from `display: none` only while painting, which could abort GPUI. Peeker's current controls do not use that pattern; future hover actions should reserve layout space. [Upstream fix](https://github.com/gitbutlerapp/gitbutler/commit/c27059b9cc98e7c3add1382e12948b65457ba77e).
 - **Branch/worktree drawers, terminals, drag-to-stack, and merged-commit unread state** belong to GitButler's workspace management rather than Peeker's immutable review workflow.
 
-The next comparison should start at `69dbd9342ad04ceccb2eac57388620d2669fae3d`.
+## November 30, 2026
+
+Compared `69dbd9342ad04ceccb2eac57388620d2669fae3d` with [`b530d78d3842b07e13d7fd1626144a78395c3163`](https://github.com/gitbutlerapp/gitbutler/commit/b530d78d3842b07e13d7fd1626144a78395c3163): 75 new commits across the repository. Native diff rendering and the Ayu palette have no substantive changes in this range.
+
+Adopted for Peeker:
+
+- **Persistent pane layouts and hover navigation.** Both, navigation only, code only, and navigation across the top share the same loaded review entities. A 300ms hover reveals navigation over code without resizing it. Leaving or Escape dismisses it; choosing a file from navigation-only mode restores code. Peeker includes files in the overlay because file navigation otherwise lives beside its diff. [Upstream layout control](https://github.com/gitbutlerapp/gitbutler/pull/17494).
+- **Connected history rows.** Commit nodes sit on their history line, ending at the last visible commit; empty branch rows use a dash. Selected nodes retain theme contrast. [Upstream sidebar chains](https://github.com/gitbutlerapp/gitbutler/pull/17497).
+- **Consistent choice menus.** Appearance, Layout, and Diff view use leading checkmarks, separate icons, and aligned shortcut columns, retaining GPUI Component’s keyboard navigation. [Upstream menus](https://github.com/gitbutlerapp/gitbutler/pull/17493).
+- **Useful empty states.** Filters can be cleared in place; empty scopes can return to the combined diff or start feedback; resolved conversations can be revealed without reopening them. These actions fit immutable review rather than importing GitButler’s branch creation or application operations. [Upstream empty cards](https://github.com/gitbutlerapp/gitbutler/pull/17486).
+- **Bounded activity animation.** A six-dot ring advances at 10Hz only while loading or saving, with no timer at idle. Loading placeholders remain static. Native Clippy rules prohibit continuous animation loops. [Upstream timer work](https://github.com/gitbutlerapp/gitbutler/pull/17479), [ring spinner](https://github.com/gitbutlerapp/gitbutler/pull/17499).
+
+The next comparison should start at `b530d78d3842b07e13d7fd1626144a78395c3163`.
+

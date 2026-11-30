@@ -19,6 +19,7 @@ cargo build -p peeker-native --release --locked
   --resolutions /tmp/agent-resolutions.json --output /tmp/next-review.json
 
 cargo test -p peeker -p peeker-native --locked
+(cd native && cargo clippy --all-targets --locked -- -D clippy::disallowed_methods)
 ```
 
 Install the native CLI with `cargo install --path native --locked`. The default workspace build includes the engine and native app. The former Tauri app remains available explicitly as `cargo build -p peeker-app`; its binary is named `peeker-web` so it cannot overwrite the native executable.
@@ -27,6 +28,9 @@ Install the native CLI with `cargo install --path native --locked`. The default 
 
 The workspace follows the GitButler layout: commit navigation and a Threads box on the far left; inside the main area, files on the left and code on the right. Feedback is composed and displayed inline beneath the selected code. The workspace panels have 10px corners and a 12px gap between the left navigation and main area. Nested folder totals, addition/deletion counts, change-size blocks, syntax and word-change highlights, context separators, and hatched split-diff gaps follow the GitButler reference. Code uses its native medium size (12px with 20px lines), adaptive number gutters, colored addition/deletion numbers, 4px change rails, and hatched removal rails. Unified diffs show the original line number for removals and the new number otherwise, without a separate sign column.
 
+- The Layout menu beside Navigation selects navigation and code, navigation only, code only, or navigation across the top. The choice and pane sizes are remembered at startup. Cmd+B toggles code focus; Option+Cmd+B toggles navigation only (Ctrl and Alt on other platforms). In code focus, resting on Navigation for 300ms reveals commits, threads, and files over the code without resizing it; leaving dismisses the overlay, Escape closes it, and clicking Navigation keeps it open beside the code. Opening a file from navigation-only mode restores the code. Moving between layouts preserves the loaded scope, selections, comparison, and draft text. Drag the gap below top navigation to resize it.
+- Commit nodes sit directly on a continuous history line, which ends at the last visible commit. The branch displays a dash when there are no visible commits. Appearance, Layout, and the diff toolbar’s View menu use leading checkmarks, icons, and aligned shortcut columns. Empty file, commit, and thread views explain their state and offer actions to clear filters, return to the combined diff, write feedback, or reveal resolved threads.
+- Loading and saving use a six-dot activity ring updated at ten steps per second; its timer stops when idle. Loading placeholders stay static. Native Clippy rules reject repeating GPUI animations and the component library’s continuously animated spinner.
 - Use the left navigation for all commits or an individual commit. The main review area has a file tree on the left and code on the right. Selecting a file expands it, jumps directly to its header, resets horizontal scrolling, and records it as viewed. Its row has a solid highlight and inverted text while the file list has focus, and a softer highlight while working in the code. Hover preserves the selection. File-type icons, terminating tree guides, and a fixed status cell make the tree easier to scan. Reviewed files have muted names, icons, counts, and ticks so outstanding files stand out; selected rows retain readable colors. Conflicts take precedence with a warning icon. Addition and deletion counts on outstanding files retain their own text colors; ticks and change blocks use separate mark colors.
 - The top Filter narrows commit titles, hashes, authors and change IDs, file paths, and thread text. Matching is case insensitive and all words must match. Matches in filenames, folders, and commit titles are underlined. Long folder paths keep their last component visible while the leading path truncates. Folder ancestors remain visible, and matching files appear even inside collapsed folders; clearing the filter restores the prior folder state. Filtering preserves the current diff, selection, review marks, and unsent feedback. Cmd+Shift+F focuses the filter; Escape or the field's clear button clears it.
 - While the file list or commit navigation has focus, use Up/Down or k/j to move through its visible rows. In the file tree, Left/h collapses a folder or moves to its parent; Right/l expands it or enters it. Return opens a file in the code area, toggles a folder, or opens the selected commit. Commit navigation selects a row before opening it; Left/h returns its cursor to the combined diff. Cmd+F focuses Filter in navigation and opens code search in the diff. These keys keep their normal editing behavior inside text fields.
@@ -62,7 +66,7 @@ The Rust session API in `src/session.rs` is shared with the compatibility Tauri 
 
 ## GitButler references
 
-Last compared on 2026-11-25, from `f8204d8162bf` to `69dbd9342ad0`. See [the upstream review](UPSTREAM_REVIEW.md) for adopted changes and remaining candidates.
+Last compared on 2026-11-30, from `69dbd9342ad0` to `b530d78d3842`. See [the upstream review](UPSTREAM_REVIEW.md) for adopted changes and remaining candidates.
 
 The GPUI design takes reference points from GitButler's implementation:
 

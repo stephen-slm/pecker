@@ -1,3 +1,6 @@
+#![deny(clippy::disallowed_methods)]
+
+mod activity;
 mod ayu;
 mod context;
 mod file_icons;

@@ -27,7 +27,9 @@ use peeker::session::{
 };
 use uuid::Uuid;
 
-use crate::model::{self, Appearance, ColorTheme, DiffRow, Draft, FileView, Preferences, Store};
+use crate::model::{
+    self, Appearance, ColorTheme, DiffRow, Draft, FileView, PaneLayout, Preferences, Store,
+};
 use crate::persistence::SaveJob;
 use crate::search::LiteralSearch;
 use crate::threads::Thread;
@@ -86,6 +88,8 @@ actions!(
         ToggleSplit,
         ToggleWrap,
         ToggleWordHighlights,
+        ToggleNavigation,
+        TogglePreview,
         ToggleReviewed,
         FocusFilter,
         NextRow,
@@ -120,6 +124,8 @@ fn bind_review_keys(cx: &mut App) {
         KeyBinding::new("shift-space", PreviousUnreviewed, Some("Peeker && !Input")),
         KeyBinding::new("f8", ToggleReviewed, Some("Peeker && !Input")),
         KeyBinding::new("z", ToggleFold, Some("PeekerDiff && !Input")),
+        KeyBinding::new(&format!("{modifier}-b"), ToggleNavigation, None),
+        KeyBinding::new(&format!("{modifier}-alt-b"), TogglePreview, None),
     ]);
     for context in ["PeekerFiles", "PeekerCommits"] {
         cx.bind_keys([
@@ -180,6 +186,8 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                         MenuItem::action("Toggle Split Diff", ToggleSplit),
                         MenuItem::action("Toggle Line Wrapping", ToggleWrap),
                         MenuItem::action("Toggle Word Highlights", ToggleWordHighlights),
+                        MenuItem::action("Show or Hide Navigation", ToggleNavigation),
+                        MenuItem::action("Show or Hide Code", TogglePreview),
                     ],
                 },
             ]);
@@ -500,6 +508,12 @@ struct Review {
     expanded_resolved_threads: HashSet<Uuid>,
     sidebar_resize: Option<(Pixels, f32)>,
     navigation_resize: Option<(Pixels, f32)>,
+    top_resize: Option<(Pixels, f32)>,
+    peek_open: bool,
+    peek_trigger_hovered: bool,
+    peek_overlay_hovered: bool,
+    peek_task: Option<Task<()>>,
+    activity: Entity<crate::activity::ActivityIndicator>,
     editors: Editors,
     focus: FocusHandle,
     files_focus: FocusHandle,
@@ -1040,6 +1054,12 @@ impl Review {
             expanded_resolved_threads: HashSet::new(),
             sidebar_resize: None,
             navigation_resize: None,
+            top_resize: None,
+            peek_open: false,
+            peek_trigger_hovered: false,
+            peek_overlay_hovered: false,
+            peek_task: None,
+            activity: cx.new(|_| crate::activity::ActivityIndicator::new()),
             editors,
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
@@ -1584,6 +1604,9 @@ impl Review {
     }
 
     fn select_file(&mut self, index: usize, scroll: bool, cx: &mut Context<Self>) {
+        if scroll && self.preferences.pane_layout == PaneLayout::Navigation {
+            self.set_layout(PaneLayout::Both, cx);
+        }
         if self.files.get(index).is_none() {
             return;
         }
@@ -1762,6 +1785,7 @@ impl Review {
     }
 
     fn go_to_thread(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_code_visible(cx);
         let finding = &self.draft.findings[index];
         let Some(id) = finding.id else {
             self.error = Some("This feedback has no thread ID.".into());
@@ -2022,6 +2046,7 @@ impl Review {
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_code_visible(cx);
         self.show_search = true;
         self.editors.search.read(cx).focus_handle(cx).focus(window);
         cx.notify();
@@ -2354,6 +2379,77 @@ impl Review {
             Appearance::Light => Appearance::System,
         };
         self.set_appearance(next, window, cx);
+    }
+
+    fn set_layout(&mut self, layout: PaneLayout, cx: &mut Context<Self>) {
+        self.peek_task = None;
+        self.peek_open = false;
+        self.peek_trigger_hovered = false;
+        self.peek_overlay_hovered = false;
+        self.sidebar_resize = None;
+        self.navigation_resize = None;
+        self.top_resize = None;
+        if self.preferences.pane_layout != layout {
+            self.preferences.pane_layout = layout;
+            self.save_preferences();
+        }
+        cx.notify();
+    }
+
+    fn ensure_code_visible(&mut self, cx: &mut Context<Self>) {
+        if self.preferences.pane_layout == PaneLayout::Navigation {
+            self.set_layout(PaneLayout::Both, cx);
+        }
+        if self.peek_open {
+            self.peek_open = false;
+            self.peek_trigger_hovered = false;
+            self.peek_overlay_hovered = false;
+            self.peek_task = None;
+            cx.notify();
+        }
+    }
+
+    fn peek_navigation(
+        &mut self,
+        overlay: bool,
+        hovered: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if overlay {
+            self.peek_overlay_hovered = hovered;
+        } else {
+            self.peek_trigger_hovered = hovered;
+        }
+        let hovered = self.peek_trigger_hovered || self.peek_overlay_hovered;
+        self.peek_task = None;
+        if self.preferences.pane_layout != PaneLayout::Code {
+            return;
+        }
+        if hovered && self.peek_open {
+            return;
+        }
+        self.peek_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.peek_task = None;
+                if this.preferences.pane_layout == PaneLayout::Code
+                    && !this.dialog_open
+                    && !this.confirm_cancel
+                {
+                    this.peek_open = hovered;
+                    if !hovered
+                        && (this.files_focus.is_focused(window)
+                            || this.commits_focus.is_focused(window))
+                    {
+                        this.focus.focus(window);
+                    }
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn set_appearance(
@@ -3181,7 +3277,8 @@ impl Review {
                                 .on_click(cx.listener(|this, _, _, cx| { if let Some(file) = this.selected_file { this.pin_file(file, cx); } })))
                             .child(Button::new("find").small().ghost().label("Find").on_click(
                                 cx.listener(|this, _, window, cx| this.open_search(window, cx)),
-                            )),
+                            ))
+                            .child(self.render_diff_menu(cx)),
                     ),
             );
         if self.show_search {
@@ -3250,10 +3347,36 @@ impl Review {
             panel = panel.child(ui::loading_diff(p.raised));
         } else if self.rows.is_empty() {
             panel = panel.child(
-                div()
-                    .p_6()
-                    .text_color(p.muted)
-                    .child("No changed files in this scope."),
+                ui::empty_state(
+                    "No changed files in this scope",
+                    "Open the combined diff or leave general feedback.",
+                    p.muted,
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .when(self.scope.is_some(), |row| {
+                            row.child(
+                                Button::new("empty-diff-combined")
+                                    .small()
+                                    .ghost()
+                                    .label("Combined diff")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.load_scope(None, cx)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            Button::new("empty-diff-feedback")
+                                .small()
+                                .ghost()
+                                .label("Write feedback")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.general_prompt(window, cx)
+                                })),
+                        ),
+                ),
             );
         } else {
             let viewport_height = self.list.viewport_bounds().size.height;
@@ -3347,10 +3470,52 @@ impl Review {
         }
         panel.into_any_element()
     }
+
+    fn render_diff_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let actions = cx.entity().downgrade();
+        let choices = [
+            ("Split diff", IconName::PanelLeft, self.preferences.split),
+            (
+                "Line wrapping",
+                IconName::ALargeSmall,
+                self.preferences.wrap,
+            ),
+            (
+                "Word highlights",
+                IconName::Palette,
+                self.preferences.word_highlights,
+            ),
+        ];
+        Button::new("diff-view-menu")
+            .debug_selector(|| "diff-view-menu".into())
+            .small()
+            .ghost()
+            .label("View")
+            .icon(IconName::Settings2)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (index, (label, icon, checked)) in choices.iter().cloned().enumerate() {
+                    let actions = actions.clone();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| ui::menu_label(label, icon.clone(), ""))
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                actions
+                                    .update(cx, |this, cx| match index {
+                                        0 => this.change_split(cx),
+                                        1 => this.change_wrap(cx),
+                                        _ => this.change_word_highlights(cx),
+                                    })
+                                    .ok();
+                            }),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
 }
 
 impl Review {
-
     fn render_round(&self, _cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
         let round = session::get_session(&self.session).round;
@@ -3443,7 +3608,8 @@ impl Review {
 }
 
 impl Review {
-    fn focus_feedback(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_code_visible(cx);
         let feedback = self.editors.feedback.clone();
         cx.defer_in(window, move |_, window, cx| {
             feedback.update(cx, |input, cx| input.focus(window, cx));
@@ -3945,6 +4111,8 @@ impl Review {
         let p = Palette::new(self.preferences.color_theme());
         let appearance = self.preferences.appearance();
         let theme_actions = cx.entity().downgrade();
+        let layout = self.preferences.pane_layout;
+        let layout_actions = cx.entity().downgrade();
         let selected = self.selected_file.and_then(|index| {
             self.files
                 .get(index)
@@ -4020,6 +4188,67 @@ impl Review {
                             .child(Input::new(&self.editors.filter).small().cleanable(true)),
                     ),
             )
+            .child(
+                Button::new("toggle-navigation")
+                    .debug_selector(|| "toggle-navigation".into())
+                    .small()
+                    .ghost()
+                    .icon(ui::layout_icon(layout))
+                    .label("Navigation")
+                    .on_hover(cx.listener(|this, hovered, window, cx| {
+                        this.peek_navigation(false, *hovered, window, cx)
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_layout(
+                            if this.preferences.pane_layout == PaneLayout::Code {
+                                PaneLayout::Both
+                            } else {
+                                PaneLayout::Code
+                            },
+                            cx,
+                        );
+                        this.focus.focus(window);
+                    })),
+            )
+            .child(
+                Button::new("layout-menu")
+                    .debug_selector(|| "layout-menu".into())
+                    .small()
+                    .ghost()
+                    .icon(IconName::ChevronsUpDown)
+                    .tooltip("Pane layout")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for choice in PaneLayout::ALL {
+                            let actions = layout_actions.clone();
+                            let shortcut = match choice {
+                                PaneLayout::Navigation if cfg!(target_os = "macos") => "⌥⌘B",
+                                PaneLayout::Navigation => "Ctrl+Alt+B",
+                                PaneLayout::Code if cfg!(target_os = "macos") => "⌘B",
+                                PaneLayout::Code => "Ctrl+B",
+                                _ => "",
+                            };
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    ui::menu_label(
+                                        choice.label(),
+                                        ui::layout_icon(choice),
+                                        shortcut,
+                                    )
+                                })
+                                .checked(layout == choice)
+                                .on_click(move |_, window, cx| {
+                                    actions
+                                        .update(cx, |this, cx| {
+                                            this.set_layout(choice, cx);
+                                            this.focus.focus(window);
+                                        })
+                                        .ok();
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
             .child(trail)
             .child(
                 div()
@@ -4035,23 +4264,25 @@ impl Review {
                     .label(appearance.label())
                     .tooltip("Appearance")
                     .dropdown_menu(move |mut menu, _, _| {
-                        for (mode, label) in [
-                            (Appearance::Nord, "Nord"),
-                            (Appearance::Ayu, "Ayu"),
-                            (Appearance::Light, "Light"),
-                            (Appearance::System, "System"),
+                        for (mode, label, icon) in [
+                            (Appearance::Nord, "Nord", IconName::Moon),
+                            (Appearance::Ayu, "Ayu", IconName::Palette),
+                            (Appearance::Light, "Light", IconName::Sun),
+                            (Appearance::System, "System", IconName::Settings),
                         ] {
                             let actions = theme_actions.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(label)
-                                    .checked(appearance == mode)
-                                    .on_click(move |_, window, cx| {
-                                        actions
-                                            .update(cx, |this, cx| {
-                                                this.set_appearance(mode, window, cx)
-                                            })
-                                            .ok();
-                                    }),
+                                PopupMenuItem::element(move |_, _| {
+                                    ui::menu_label(label, icon.clone(), "")
+                                })
+                                .checked(appearance == mode)
+                                .on_click(move |_, window, cx| {
+                                    actions
+                                        .update(cx, |this, cx| {
+                                            this.set_appearance(mode, window, cx)
+                                        })
+                                        .ok();
+                                }),
                             );
                         }
                         menu
@@ -4288,13 +4519,53 @@ impl Review {
                     ),
             )
             .when(count == 0, |pane| {
-                pane.child(div().p_3().text_size(px(12.)).text_color(p.muted).child(
-                    if self.navigation_filter.is_empty() {
-                        "Click a code line to start feedback."
-                    } else {
-                        "No matching threads"
-                    },
-                ))
+                let filtered = !self.navigation_filter.is_empty();
+                let resolved = !filtered
+                    && !self.draft.findings.is_empty()
+                    && !self.show_resolved_threads
+                    && (0..self.draft.findings.len()).all(|index| self.thread_resolved(index));
+                pane.child(
+                    ui::empty_state(
+                        if filtered {
+                            "No matching threads"
+                        } else if resolved {
+                            "All threads resolved"
+                        } else {
+                            "No feedback yet"
+                        },
+                        if filtered {
+                            "Clear the filter to see every thread."
+                        } else if resolved {
+                            "Your resolved conversations are kept in history."
+                        } else {
+                            "Select code or write general feedback."
+                        },
+                        p.muted,
+                    )
+                    .child(
+                        Button::new("empty-threads-action")
+                            .debug_selector(|| "empty-threads-action".into())
+                            .small()
+                            .ghost()
+                            .label(if filtered {
+                                "Clear filter"
+                            } else if resolved {
+                                "Show resolved threads"
+                            } else {
+                                "Write feedback"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if filtered {
+                                    this.clear_navigation_filter(window, cx);
+                                } else if resolved {
+                                    this.show_resolved_threads = true;
+                                    cx.notify();
+                                } else {
+                                    this.general_prompt(window, cx);
+                                }
+                            })),
+                    ),
+                )
             })
             .child(
                 uniform_list(
@@ -4314,6 +4585,27 @@ impl Review {
     }
 
     fn render_navigation(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.preferences.pane_layout == PaneLayout::Top {
+            return div()
+                .size_full()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_commits(window, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_threads(cx)),
+                )
+                .into_any_element();
+        }
         // Leave room for the window chrome and the Threads panel at short heights.
         let max = (f32::from(window.viewport_size().height) - 240.).max(160.);
         let height = self.preferences.navigation_height.clamp(160., max);
@@ -4350,6 +4642,8 @@ impl Review {
 
     fn render_commits(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
+        let visible = self.visible_commits();
+        let visible_count = visible.len();
         let branch = match &self.session.snapshot.vcs {
             VcsSnapshot::GitButler { branch_name, .. } => branch_name.clone(),
             VcsSnapshot::Git => self.session.snapshot.range.head_ref.clone(),
@@ -4400,6 +4694,7 @@ impl Review {
             .child(
                 div()
                     .id("review-branch")
+                    .relative()
                     .mx_2()
                     .rounded_md()
                     .pl_6()
@@ -4425,9 +4720,13 @@ impl Review {
                         this.load_scope(None, cx);
                     }))
                     .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size_3()
-                            .text_color(p.muted),
+                        Icon::new(if visible_count == 0 {
+                            IconName::Dash
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size_3()
+                        .text_color(p.muted),
                     )
                     .child(div().text_color(p.accent).child("⑂"))
                     .child(
@@ -4443,17 +4742,22 @@ impl Review {
                             .text_size(px(10.))
                             .text_color(p.muted)
                             .child(self.session.snapshot.commits.len().to_string()),
-                    ),
+                    )
+                    .when(visible_count > 0, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .left(px(49.))
+                                .top(px(23.))
+                                .bottom_0()
+                                .w(px(1.))
+                                .bg(p.muted.opacity(0.35)),
+                        )
+                    }),
             );
-        let mut commits = div()
-            .flex_shrink_0()
-            .ml(px(43.))
-            .border_l_1()
-            .border_color(p.muted.opacity(0.2))
-            .flex()
-            .flex_col();
+        let mut commits = div().flex_shrink_0().ml(px(48.)).flex().flex_col();
         let mut matching = 0;
-        for index in self.visible_commits() {
+        for index in visible {
             let commit = &self.session.snapshot.commits[index];
             matching += 1;
             let cursor = matching;
@@ -4477,7 +4781,7 @@ impl Review {
                     .h(px(ui::ROW_HEIGHT))
                     .flex_shrink_0()
                     .gap_2()
-                    .pl_3()
+                    .pl_0()
                     .pr_2()
                     .mr_1()
                     .cursor_pointer()
@@ -4500,14 +4804,28 @@ impl Review {
                         this.load_scope(Some(oid.clone()), cx);
                     }))
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(if chosen && !self.preferences.light {
+                        ui::commit_node(
+                            matching == visible_count,
+                            chosen,
+                            if chosen && !self.preferences.light {
+                                p.background.opacity(0.4)
+                            } else {
+                                p.muted.opacity(0.35)
+                            },
+                            if chosen && !self.preferences.light {
                                 p.background
                             } else {
-                                p.muted
-                            })
-                            .child("•"),
+                                p.accent
+                            },
+                            if chosen && !self.preferences.light {
+                                p.text
+                            } else if chosen {
+                                p.selected
+                            } else {
+                                p.panel
+                            },
+                        )
+                        .debug_selector(move || format!("commit-node-{index}")),
                     )
                     .child(
                         div()
@@ -4537,12 +4855,38 @@ impl Review {
         }
         if matching == 0 && !self.navigation_filter.is_empty() {
             commits = commits.child(
-                div()
-                    .py_3()
-                    .pr_2()
-                    .text_size(px(12.))
-                    .text_color(p.muted)
-                    .child("No matching commits"),
+                ui::empty_state(
+                    "No matching commits",
+                    "Clear the filter to see the review history.",
+                    p.muted,
+                )
+                .child(
+                    Button::new("empty-commits-clear")
+                        .debug_selector(|| "empty-commits-clear".into())
+                        .small()
+                        .ghost()
+                        .label("Clear filter")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_navigation_filter(window, cx)
+                        })),
+                ),
+            );
+        } else if self.session.snapshot.commits.is_empty() {
+            commits = commits.child(
+                ui::empty_state(
+                    "No commits in this range",
+                    "You can still leave general feedback.",
+                    p.muted,
+                )
+                .child(
+                    Button::new("empty-commits-feedback")
+                        .small()
+                        .ghost()
+                        .label("Write feedback")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.general_prompt(window, cx)),
+                        ),
+                ),
             );
         }
         history = history.child(commits);
@@ -5057,13 +5401,52 @@ impl Review {
             )
             .when(!self.loading && filtering && shown == 0, |panel| {
                 panel.child(
-                    div()
-                        .p_3()
-                        .text_size(px(12.))
-                        .text_color(p.muted)
-                        .child("No matching files"),
+                    ui::empty_state(
+                        "No matching files",
+                        "Clear the filter to see this scope’s files.",
+                        p.muted,
+                    )
+                    .child(
+                        Button::new("empty-files-clear")
+                            .debug_selector(|| "empty-files-clear".into())
+                            .small()
+                            .ghost()
+                            .label("Clear filter")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_navigation_filter(window, cx)
+                            })),
+                    ),
                 )
             })
+            .when(
+                !self.loading && self.files.is_empty() && !filtering,
+                |panel| {
+                    panel.child(
+                        ui::empty_state(
+                            "No changed files",
+                            "You can review the combined diff or leave feedback.",
+                            p.muted,
+                        )
+                        .child(
+                            Button::new("empty-files-action")
+                                .small()
+                                .ghost()
+                                .label(if self.scope.is_some() {
+                                    "Combined diff"
+                                } else {
+                                    "Write feedback"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.scope.is_some() {
+                                        this.load_scope(None, cx);
+                                    } else {
+                                        this.general_prompt(window, cx);
+                                    }
+                                })),
+                        ),
+                    )
+                },
+            )
             .when(self.loading, |panel| {
                 panel.child(ui::loading_files(self.loading_file_count, p.raised))
             })
@@ -5266,10 +5649,7 @@ impl Review {
     fn render_details_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
         let mut tabs = div().flex().flex_wrap().gap_1();
-        for (index, label) in ["Review", "Round", "Payload"]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, label) in ["Review", "Round", "Payload"].into_iter().enumerate() {
             tabs = tabs.child(
                 Button::new(("dialog-tab", index))
                     .small()
@@ -5434,12 +5814,9 @@ impl Review {
     }
 }
 
-impl Render for Review {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_width = self.preferences.sidebar_width.clamp(220., 500.);
+impl Review {
+    fn render_workspace(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
-        let commits =
-            AnyView::from(self.commits_pane.clone()).cached(StyleRefinement::default().size_full());
         let files =
             AnyView::from(self.files_pane.clone()).cached(StyleRefinement::default().size_full());
         let code = if let Some(comparison) = &self.comparison {
@@ -5459,7 +5836,32 @@ impl Render for Review {
             self.diff_pane.clone().into_any_element()
         };
         let header = self.render_review_header(cx);
-        let main = div()
+        let content = match self.preferences.pane_layout {
+            PaneLayout::Code => code,
+            PaneLayout::Navigation => files.into_any_element(),
+            PaneLayout::Both | PaneLayout::Top => h_resizable("files-and-code")
+                .on_resize(cx.listener(
+                    |this, state: &Entity<gpui_component::resizable::ResizableState>, _, cx| {
+                        if let Some(width) = state.read(cx).sizes().first() {
+                            this.preferences.files_width = f32::from(*width);
+                            this.save_preferences();
+                        }
+                    },
+                ))
+                .child(
+                    resizable_panel()
+                        .size(px(self.preferences.files_width))
+                        .size_range(px(180.)..px(520.))
+                        .child(files),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(400.)..px(10000.))
+                        .child(code),
+                )
+                .into_any_element(),
+        };
+        div()
             .debug_selector(|| "review-workspace".into())
             .rounded(px(WORKSPACE_RADIUS))
             .border_1()
@@ -5470,33 +5872,126 @@ impl Render for Review {
             .flex_col()
             .min_w_0()
             .child(header)
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("files-and-code")
-                        .on_resize(cx.listener(
-                            |this,
-                             state: &Entity<gpui_component::resizable::ResizableState>,
-                             _,
-                             cx| {
-                                if let Some(width) = state.read(cx).sizes().first() {
-                                    this.preferences.files_width = f32::from(*width);
-                                    this.save_preferences();
-                                }
-                            },
-                        ))
+            .child(div().flex_1().min_h_0().child(content))
+            .into_any_element()
+    }
+
+    fn render_body(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = Palette::new(self.preferences.color_theme());
+        let layout = self.preferences.pane_layout;
+        let width = self.preferences.sidebar_width.clamp(220., 500.);
+        let navigation =
+            AnyView::from(self.commits_pane.clone()).cached(StyleRefinement::default().size_full());
+        let main = self.render_workspace(cx);
+        let mut body = div().relative().size_full();
+        body = match layout {
+            PaneLayout::Both | PaneLayout::Navigation => body
+                .flex()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(width))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(div().size_full().pr(px(WORKSPACE_GAP)).child(navigation))
                         .child(
-                            resizable_panel()
-                                .size(px(self.preferences.files_width))
-                                .size_range(px(180.)..px(520.))
-                                .child(files),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(px(400.)..px(10000.))
-                                .child(code),
+                            div()
+                                .id("sidebar-resize-handle")
+                                .debug_selector(|| "sidebar-resize-handle".into())
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(WORKSPACE_GAP))
+                                .cursor_col_resize()
+                                .occlude()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        this.sidebar_resize = Some((event.position.x, width));
+                                        cx.stop_propagation();
+                                    }),
+                                ),
                         ),
-                ),
+                )
+                .child(div().flex_1().min_w_0().h_full().child(main)),
+            PaneLayout::Code => body.child(main),
+            PaneLayout::Top => {
+                let height = self.preferences.top_navigation_height.clamp(
+                    144.,
+                    (f32::from(window.viewport_size().height) * 0.5).max(144.),
+                );
+                body.flex()
+                    .flex_col()
+                    .child(div().h(px(height)).flex_shrink_0().child(navigation))
+                    .child(
+                        div()
+                            .id("top-resize-handle")
+                            .debug_selector(|| "top-resize-handle".into())
+                            .h(px(WORKSPACE_GAP))
+                            .flex_shrink_0()
+                            .cursor_row_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.top_resize = Some((event.position.y, height));
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(main))
+            }
+        };
+        if layout == PaneLayout::Code && self.peek_open {
+            let width = (width + self.preferences.files_width)
+                .min(f32::from(window.viewport_size().width) - 32.);
+            body = body.child(
+                div()
+                    .id("navigation-peek")
+                    .debug_selector(|| "navigation-peek".into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(width))
+                    .rounded(px(WORKSPACE_RADIUS))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.panel)
+                    .shadow_lg()
+                    .occlude()
+                    .overflow_hidden()
+                    .on_hover(cx.listener(|this, hovered, window, cx| {
+                        this.peek_navigation(true, *hovered, window, cx)
+                    }))
+                    .flex()
+                    .child(
+                        div()
+                            .w(px(self.preferences.sidebar_width.clamp(220., 500.)))
+                            .flex_shrink_0()
+                            .h_full()
+                            .child(self.commits_pane.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.files_pane.clone()),
+                    ),
             );
+        }
+        body.into_any_element()
+    }
+}
+
+impl Render for Review {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::new(self.preferences.color_theme());
+        let active = self.loading || self.active_save.is_some() || self.busy;
+        self.activity.update(cx, |indicator, cx| {
+            indicator.set_active(active, p.muted, cx)
+        });
         let mut root = div()
             .relative()
             .size_full()
@@ -5514,6 +6009,14 @@ impl Render for Review {
                         (width + f32::from(event.position.x - origin)).clamp(220., max);
                     cx.notify();
                 }
+                if let Some((origin, height)) = this.top_resize {
+                    this.preferences.top_navigation_height =
+                        (height + f32::from(event.position.y - origin)).clamp(
+                            144.,
+                            (f32::from(window.viewport_size().height) * 0.5).max(144.),
+                        );
+                    cx.notify();
+                }
                 if let Some((origin, height)) = this.navigation_resize {
                     let max = (f32::from(window.viewport_size().height) - 240.).max(160.);
                     this.preferences.navigation_height =
@@ -5526,7 +6029,8 @@ impl Render for Review {
                 cx.listener(|this, _, window, cx| {
                     let horizontal = this.sidebar_resize.take().is_some();
                     let vertical = this.navigation_resize.take().is_some();
-                    if horizontal || vertical {
+                    let top = this.top_resize.take().is_some();
+                    if horizontal || vertical || top {
                         this.save_preferences();
                     }
                     this.finish_line_selection(window, cx);
@@ -5537,7 +6041,8 @@ impl Render for Review {
                 cx.listener(|this, _, window, cx| {
                     let horizontal = this.sidebar_resize.take().is_some();
                     let vertical = this.navigation_resize.take().is_some();
-                    if horizontal || vertical {
+                    let top = this.top_resize.take().is_some();
+                    if horizontal || vertical || top {
                         this.save_preferences();
                     }
                     this.finish_line_selection(window, cx);
@@ -5545,6 +6050,32 @@ impl Render for Review {
             )
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_cancel(window, cx)))
             .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit_action(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNavigation, window, cx| {
+                this.set_layout(
+                    if this.preferences.pane_layout == PaneLayout::Code {
+                        PaneLayout::Both
+                    } else {
+                        PaneLayout::Code
+                    },
+                    cx,
+                );
+                this.focus.focus(window);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreview, window, cx| {
+                this.set_layout(
+                    if this.preferences.pane_layout == PaneLayout::Navigation {
+                        PaneLayout::Both
+                    } else {
+                        PaneLayout::Navigation
+                    },
+                    cx,
+                );
+                if this.preferences.pane_layout == PaneLayout::Navigation {
+                    this.files_focus.focus(window);
+                } else {
+                    this.focus.focus(window);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 this.dialog_open = false;
                 this.open_search(window, cx);
@@ -5601,6 +6132,15 @@ impl Render for Review {
                 }
             }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.peek_open {
+                    this.peek_open = false;
+                    this.peek_trigger_hovered = false;
+                    this.peek_overlay_hovered = false;
+                    this.peek_task = None;
+                    this.focus.focus(window);
+                    cx.notify();
+                    return;
+                }
                 if this
                     .editors
                     .filter
@@ -5649,29 +6189,18 @@ impl Render for Review {
                     ),
             );
         }
-        root = root.child(div().flex_1().min_h_0().p_2().child(
-            div().size_full().flex()
-                .child(div().relative().w(px(sidebar_width)).flex_shrink_0().h_full()
-                    .child(div().size_full().pr(px(WORKSPACE_GAP)).child(commits))
-                    .child(div().id("sidebar-resize-handle")
-                        .debug_selector(|| "sidebar-resize-handle".into())
-                        .absolute().right_0().top_0().bottom_0().w(px(WORKSPACE_GAP))
-                        .cursor_col_resize().occlude()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.sidebar_resize = Some((event.position.x, sidebar_width));
-                            cx.stop_propagation();
-                        }))))
-                .child(div().flex_1().min_w_0().h_full().child(main))
-        ))
+        root = root.child(div().flex_1().min_h_0().p_2().child(self.render_body(window, cx)))
             .child(div().flex().items_center().justify_between().gap_2().px_3().h(px(28.)).flex_shrink_0().bg(p.canvas).border_t_1().border_color(p.border_subtle).text_size(px(10.)).text_color(p.muted)
                 .child(format!("{} → {} · {} commits · {} open threads", short(self.session.snapshot.range.merge_base_oid.as_str()), short(self.session.snapshot.range.tip_oid.as_str()), self.session.snapshot.commits.len(), self.open_thread_count()))
-                .child(if self.pending_finish.is_some() {
+                .child(div().flex().items_center().gap_2()
+                    .when(active, |row| row.child(self.activity.clone()))
+                    .child(if self.loading { "Loading review…".to_owned() } else if self.pending_finish.is_some() {
                     "Finishing after saving…".to_owned()
                 } else if self.active_save.is_some() {
                     "Saving…".to_owned()
                 } else {
                     self.notice.clone().unwrap_or_else(|| "Click a line to add feedback · Shift-click a range · ⌘F Find · F8 Reviewed".into())
-                }));
+                })));
         if self.dialog_open {
             root = root.child(self.render_details_dialog(cx));
         }
@@ -6248,6 +6777,197 @@ mod interaction_tests {
     }
 
     const RANGE_PATCH: &str = "@@ -1,5 +1,5 @@\n one\n two\n-old\n+new\n four\n five\n";
+
+    #[gpui::test]
+    fn layouts_preserve_review_state_and_restore_the_saved_choice(cx: &mut TestAppContext) {
+        use crate::model::{PaneLayout, Store};
+        let directory = tempfile::tempdir().unwrap();
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.store = Some(Store::at(
+                    directory.path().into(),
+                    &view.session.snapshot,
+                    "feature",
+                ));
+                view.general_prompt(window, cx);
+                view.editors.feedback.update(cx, |input, cx| {
+                    input.set_value("Keep this draft", window, cx)
+                });
+            })
+        });
+        let original_width = cx.debug_bounds("review-workspace").unwrap().size.width;
+        let original = cx.read(|cx| {
+            let view = view.read(cx);
+            (
+                view.files[0].presentation.lines[&(false, 3)].text.as_ptr(),
+                view.generation,
+                view.selected_file,
+            )
+        });
+        for layout in [
+            PaneLayout::Code,
+            PaneLayout::Navigation,
+            PaneLayout::Top,
+            PaneLayout::Both,
+        ] {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.set_layout(layout, cx)));
+            cx.run_until_parked();
+            cx.read(|cx| {
+                let view = view.read(cx);
+                assert_eq!(
+                    view.store
+                        .as_ref()
+                        .unwrap()
+                        .preferences()
+                        .unwrap()
+                        .pane_layout,
+                    layout
+                );
+                assert_eq!(
+                    view.editors.feedback.read(cx).value().as_str(),
+                    "Keep this draft"
+                );
+                assert_eq!(
+                    view.files[0].presentation.lines[&(false, 3)].text.as_ptr(),
+                    original.0
+                );
+                assert_eq!(
+                    (view.generation, view.selected_file),
+                    (original.1, original.2)
+                );
+            });
+            if layout == PaneLayout::Code {
+                assert!(cx.debug_bounds("review-workspace").unwrap().size.width > original_width);
+            } else if layout == PaneLayout::Top {
+                assert!(
+                    cx.debug_bounds("commit-pane").unwrap().bottom()
+                        < cx.debug_bounds("review-workspace").unwrap().top()
+                );
+            }
+        }
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_layout(PaneLayout::Code, cx)));
+        let snapshot = cx.read(|cx| view.read(cx).session.snapshot.clone());
+        let mut app = cx.cx.clone();
+        let (reopened, cx) = review_window_with_store(
+            &mut app,
+            RANGE_PATCH,
+            Some(Store::at(directory.path().into(), &snapshot, "feature")),
+        );
+        cx.read(|cx| assert_eq!(reopened.read(cx).preferences.pane_layout, PaneLayout::Code));
+    }
+
+    #[gpui::test]
+    fn code_focus_peeks_after_a_delay_without_resizing_and_can_be_pinned(cx: &mut TestAppContext) {
+        use crate::model::PaneLayout;
+        use std::time::Duration;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_layout(PaneLayout::Code, cx)));
+        let width = cx.debug_bounds("review-workspace").unwrap().size.width;
+        let toggle = cx.debug_bounds("toggle-navigation").unwrap().center();
+        cx.simulate_mouse_move(toggle, None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(299));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(!view.read(cx).peek_open));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).peek_open));
+        assert_eq!(
+            cx.debug_bounds("review-workspace").unwrap().size.width,
+            width
+        );
+        let overlay = cx.debug_bounds("navigation-peek").unwrap();
+        cx.simulate_mouse_move(overlay.center(), None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).peek_open));
+        cx.update(|window, cx| view.read(cx).files_focus.focus(window));
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(1300.), gpui::px(850.)),
+            None,
+            Modifiers::none(),
+        );
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(!view.read(cx).peek_open));
+        cx.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
+        // A short pass over the control must not open it later.
+        cx.simulate_mouse_move(toggle, None, Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(gpui::px(1300.), gpui::px(850.)),
+            None,
+            Modifiers::none(),
+        );
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        cx.read(|cx| assert!(!view.read(cx).peek_open));
+        cx.simulate_click(toggle, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(view.read(cx).preferences.pane_layout, PaneLayout::Both);
+            assert!(!view.read(cx).peek_open);
+        });
+    }
+
+    #[gpui::test]
+    fn layout_menu_keyboard_and_file_activation_reveal_the_right_panes(cx: &mut TestAppContext) {
+        use crate::model::PaneLayout;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let target = cx.debug_bounds("layout-menu").unwrap().center();
+        cx.simulate_click(target, Modifiers::none());
+        cx.simulate_keystrokes("down down down enter");
+        cx.read(|cx| assert_eq!(view.read(cx).preferences.pane_layout, PaneLayout::Code));
+        cx.dispatch_action(super::ToggleNavigation);
+        cx.read(|cx| assert_eq!(view.read(cx).preferences.pane_layout, PaneLayout::Both));
+        cx.dispatch_action(super::TogglePreview);
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).preferences.pane_layout,
+                PaneLayout::Navigation
+            )
+        });
+        let file = cx.debug_bounds("file-row-0").unwrap().center();
+        cx.simulate_click(file, Modifiers::none());
+        cx.read(|cx| {
+            assert_eq!(view.read(cx).preferences.pane_layout, PaneLayout::Both);
+            assert_eq!(view.read(cx).selected_file, Some(0));
+        });
+        let target = cx.debug_bounds("diff-view-menu").unwrap().center();
+        cx.simulate_click(target, Modifiers::none());
+        cx.simulate_keystrokes("down down down enter");
+        cx.read(|cx| assert!(!view.read(cx).preferences.word_highlights));
+    }
+
+    #[gpui::test]
+    fn empty_states_clear_filters_and_recover_resolved_conversations(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        let filter = cx.debug_bounds("navigation-filter").unwrap().center();
+        cx.simulate_click(filter, Modifiers::none());
+        cx.simulate_input("no-such-file");
+        let target = cx.debug_bounds("empty-files-clear").unwrap().center();
+        cx.simulate_click(target, Modifiers::none());
+        cx.read(|cx| {
+            assert!(view.read(cx).navigation_filter.is_empty());
+            assert!(view.read(cx).editors.filter.read(cx).value().is_empty());
+            assert_eq!(view.read(cx).file_tree.len(), 1);
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                saved_thread(view, 2, None);
+                view.resolve_thread(0, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.read(|cx| assert!(view.read(cx).thread_entries().is_empty()));
+        let target = cx.debug_bounds("empty-threads-action").unwrap().center();
+        cx.simulate_click(target, Modifiers::none());
+        cx.read(|cx| {
+            assert!(view.read(cx).show_resolved_threads);
+            assert_eq!(view.read(cx).thread_entries().len(), 1);
+            assert!(view.read(cx).thread_resolved(0));
+        });
+    }
 
     #[gpui::test]
     fn messages_and_typing_update_before_background_saves_complete(cx: &mut TestAppContext) {

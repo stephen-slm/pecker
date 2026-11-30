@@ -46,6 +46,29 @@ pub enum ColorTheme {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneLayout {
+    #[default]
+    Both,
+    Navigation,
+    Code,
+    Top,
+}
+
+impl PaneLayout {
+    pub const ALL: [Self; 4] = [Self::Both, Self::Navigation, Self::Code, Self::Top];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Navigation and code",
+            Self::Navigation => "Navigation only",
+            Self::Code => "Code only",
+            Self::Top => "Navigation on top",
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -59,6 +82,8 @@ pub struct Preferences {
     pub sidebar_width: f32,
     pub files_width: f32,
     pub navigation_height: f32,
+    pub pane_layout: PaneLayout,
+    pub top_navigation_height: f32,
 }
 
 impl Default for Preferences {
@@ -73,6 +98,8 @@ impl Default for Preferences {
             sidebar_width: 340.,
             files_width: 300.,
             navigation_height: 360.,
+            pane_layout: PaneLayout::Both,
+            top_navigation_height: 220.,
         }
     }
 }
@@ -350,7 +377,10 @@ pub fn prepare_files(files: Vec<FileDiffResponse>) -> Vec<FileView> {
                 scope.spawn(|| {
                     let mut out = Vec::new();
                     loop {
-                        let next = queue.lock().expect("diff preparation queue poisoned").next();
+                        let next = queue
+                            .lock()
+                            .expect("diff preparation queue poisoned")
+                            .next();
                         match next {
                             Some((index, file)) => out.push((index, FileView::new(file))),
                             None => break,
