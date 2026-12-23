@@ -35,3 +35,7 @@ pecker --skills --install
 ```
 
 The [agent skill](skills/pecker/SKILL.md) covers handing off feedback and continuing a review after fixes. See [DESIGN.md](DESIGN.md) for the review result and round protocols.
+
+## License
+
+Pecker is licensed under the [MIT License](LICENSE). Bundled third-party code and fonts retain their own licenses: [Taffy](vendor/taffy/LICENSE.md), [JetBrains Mono](native/assets/fonts/OFL-JetBrainsMono.txt), and [Inter](native/assets/fonts/OFL-Inter.txt).

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{Decision, Finding, FindingIntent, ObjectId, RepositorySnapshot, ReviewResult};
+use crate::private_storage;
 use crate::vcs::Snapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -324,23 +325,22 @@ impl RoundPlan {
                 .snapshot
                 .repository
                 .worktree,
-        );
-        fs::create_dir_all(
-            self.path
-                .parent()
-                .ok_or_else(|| invalid("journal needs a parent directory"))?,
-        )?;
-        self.path = self
+        )
+        .canonicalize()?;
+        let parent = self
             .path
             .parent()
-            .unwrap()
-            .canonicalize()?
-            .join(self.path.file_name().unwrap());
-        if self.path.starts_with(repository.canonicalize()?) {
-            return Err(invalid(
-                "session journals must be stored outside the source repository",
-            ));
+            .ok_or_else(|| invalid("journal needs a parent directory"))?;
+        let prospective_parent = canonical_for_creation(parent)?;
+        check_journal_directory(&prospective_parent, &repository)?;
+        if let Some(directory) = managed_session_directory(parent, &prospective_parent) {
+            private_storage::prepare_directory(directory.parent().unwrap(), &directory, true)?;
+        } else {
+            fs::create_dir_all(&prospective_parent)?;
         }
+        let parent = parent.canonicalize()?;
+        check_journal_directory(&parent, &repository)?;
+        self.path = parent.join(self.path.file_name().unwrap());
         self.journal.revision = self.expected_revision.unwrap_or(0) + 1;
         persist(&self.path, &self.journal, self.expected_revision)?;
         Ok(RoundHandle {
@@ -349,6 +349,43 @@ impl RoundPlan {
             journal: self.journal,
         })
     }
+}
+
+fn canonical_for_creation(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (parent, name) = path.parent().zip(path.file_name()).ok_or(error)?;
+            Ok(canonical_for_creation(parent)?.join(name))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_journal_directory(directory: &Path, repository: &Path) -> io::Result<()> {
+    if directory.starts_with(repository) {
+        return Err(invalid(
+            "session journals must be stored outside the source repository",
+        ));
+    }
+    Ok(())
+}
+
+fn managed_session_directory(parent: &Path, canonical: &Path) -> Option<PathBuf> {
+    let default = std::path::absolute(default_session_directory().ok()?).ok()?;
+    if parent == default {
+        return Some(default);
+    }
+    // An alias to the real default directory is still managed; symlinks at
+    // `pecker` or `sessions` do not make their targets Pecker-owned.
+    let base = default.parent()?.parent()?;
+    let suffix = default.strip_prefix(base).ok()?;
+    if canonical.ends_with(suffix)
+        && canonical_for_creation(base).is_ok_and(|base| canonical == base.join(suffix))
+    {
+        return Some(default);
+    }
+    None
 }
 
 impl RoundHandle {
@@ -646,12 +683,7 @@ fn persist(
     journal: &SessionJournal,
     expected_revision: Option<u64>,
 ) -> io::Result<()> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock = private_storage::open_lock(&path.with_extension("lock"))?;
     lock.try_lock_exclusive().map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -677,16 +709,16 @@ pub fn write_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let temporary = parent.join(format!(".pecker-{}.tmp", Uuid::now_v7()));
+    let mut file = private_storage::private_file_options()
+        .create_new(true)
+        .open(&temporary)?;
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
         serde_json::to_writer_pretty(&mut file, value).map_err(invalid)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)?;
+        #[cfg(unix)]
         File::open(parent)?.sync_all()?;
         Ok(())
     })();

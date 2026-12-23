@@ -25,9 +25,14 @@ wait-timeout = "=0.2.0"
 tempfile = "3.20"
 
 [workspace]
-members = ["native", "src-tauri"]
-default-members = [".", "native"]
+members = ["native"]
+exclude = ["vendor/taffy"]
 resolver = "2"
+
+[patch.crates-io]
+# GPUI 0.2.2 requires Taffy 0.9.0 exactly. Backport the grid requirement
+# from Taffy #864 without changing layout code; remove this with that GPUI pin.
+taffy = { path = "vendor/taffy" }
 
 # Keep the native frame and highlighting paths fast in local builds, as GitButler does.
 [profile.dev.package]

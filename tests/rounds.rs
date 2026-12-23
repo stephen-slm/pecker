@@ -15,7 +15,10 @@ struct Session {
 
 impl Session {
     fn new() -> Self {
-        let storage = tempfile::tempdir().unwrap();
+        Self::with_storage(tempfile::tempdir().unwrap())
+    }
+
+    fn with_storage(storage: tempfile::TempDir) -> Self {
         let repository = tempfile::tempdir().unwrap();
         let mut first: ReviewResult =
             serde_json::from_str(include_str!("fixtures/review-result-v1.json")).unwrap();
@@ -416,8 +419,9 @@ fn journal_lock_is_released_after_a_crash_or_dropped_handle() {
 #[test]
 fn journals_inside_source_repository_are_rejected() {
     let session = Session::new();
+    let in_worktree = session.repository.path().join("uncreated/sessions");
     assert!(plan_round(
-        session.repository.path(),
+        &in_worktree,
         session.snapshot('d'),
         "gitbutler:feature/retry-policy".into(),
         None,
@@ -429,6 +433,162 @@ fn journals_inside_source_repository_are_rejected() {
     .unwrap()
     .to_string()
     .contains("outside"));
+    assert!(!in_worktree.parent().unwrap().exists());
+}
+
+#[cfg(unix)]
+mod private_storage {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn journal_and_result_stay_private_in_an_explicit_public_parent() {
+        let storage = tempfile::tempdir().unwrap();
+        set_mode(storage.path(), 0o755);
+        let session = Session::with_storage(storage);
+        let journal = &session.round.path;
+        let lock = journal.with_extension("lock");
+        assert_eq!(mode(journal), 0o600);
+        assert_eq!(mode(&lock), 0o600);
+        assert_eq!(mode(session.storage.path()), 0o755);
+
+        set_mode(journal, 0o644);
+        set_mode(&lock, 0o644);
+        let lock_inode = fs::metadata(&lock).unwrap().ino();
+        let continued = session.continue_plan('d', None).unwrap().begin().unwrap();
+        assert_eq!(continued.info().number, 2);
+        assert_eq!(mode(journal), 0o600);
+        assert_eq!(mode(&lock), 0o600);
+        assert_eq!(fs::metadata(&lock).unwrap().ino(), lock_inode);
+
+        let export = session.storage.path().join("result.json");
+        fs::write(&export, b"previous export").unwrap();
+        set_mode(&export, 0o644);
+        let mut previous = fs::File::open(&export).unwrap();
+        pecker::session::write_result(&export, &session.first).unwrap();
+        let result: ReviewResult = serde_json::from_slice(&fs::read(&export).unwrap()).unwrap();
+        assert_eq!(result, session.first);
+        assert_eq!(mode(&export), 0o600);
+        assert_eq!(mode(session.storage.path()), 0o755);
+        let mut text = String::new();
+        previous.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "previous export");
+    }
+
+    #[test]
+    fn continuing_repairs_legacy_default_state_only_when_started() {
+        const TEST_STATE_HOME: &str = "PECKER_TEST_LEGACY_STATE_HOME";
+        let Some(state_home) = std::env::var_os(TEST_STATE_HOME).map(PathBuf::from) else {
+            // Give the child a permissive umask and isolated XDG configuration.
+            let state_home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", "umask 000; exec \"$@\"", "pecker-test"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "private_storage::continuing_repairs_legacy_default_state_only_when_started",
+                ])
+                .env(TEST_STATE_HOME, state_home.path())
+                .env("XDG_STATE_HOME", state_home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(mode(&state_home.path().join("pecker")), 0o700);
+            return;
+        };
+        let sessions = default_session_directory().unwrap();
+        let root = state_home.join("pecker");
+        assert_eq!(sessions, root.join("sessions"));
+        fs::create_dir_all(&sessions).unwrap();
+        for path in [&state_home, &root, &sessions] {
+            set_mode(path, 0o755);
+        }
+
+        let session = Session::new();
+        let journal = sessions.join(session.round.path.file_name().unwrap());
+        fs::copy(&session.round.path, &journal).unwrap();
+        set_mode(&journal, 0o644);
+
+        let plan = plan_round(
+            &sessions,
+            session.snapshot('d'),
+            "gitbutler:feature/retry-policy".into(),
+            Some(&journal),
+            None,
+        )
+        .unwrap();
+        assert_eq!(mode(&root), 0o755);
+        assert_eq!(mode(&journal), 0o644);
+        assert!(!journal.with_extension("lock").exists());
+        let round = plan.begin().unwrap();
+        assert_eq!(round.info().number, 2);
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&sessions), 0o700);
+        assert_eq!(mode(&journal), 0o600);
+        assert_eq!(mode(&journal.with_extension("lock")), 0o600);
+        assert_eq!(mode(&state_home), 0o755);
+    }
+
+    #[test]
+    fn journal_lock_migration_only_tightens_empty_unaliased_files() {
+        let session = Session::new();
+        let lock = session.round.path.with_extension("lock");
+        let other = session.storage.path().join("unrelated");
+        fs::write(&other, b"unrelated file").unwrap();
+        set_mode(&other, 0o644);
+
+        fs::remove_file(&lock).unwrap();
+        symlink(&other, &lock).unwrap();
+        assert!(session.continue_plan('d', None).unwrap().begin().is_err());
+        assert_eq!(mode(&other), 0o644);
+
+        fs::remove_file(&lock).unwrap();
+        fs::hard_link(&other, &lock).unwrap();
+        assert!(session.continue_plan('d', None).unwrap().begin().is_err());
+        assert_eq!(mode(&other), 0o644);
+        assert_eq!(fs::read(&other).unwrap().as_slice(), b"unrelated file");
+
+        fs::remove_file(&lock).unwrap();
+        fs::rename(&other, &lock).unwrap();
+        assert!(session.continue_plan('d', None).unwrap().begin().is_err());
+        assert_eq!(mode(&lock), 0o644);
+        assert_eq!(fs::read(&lock).unwrap().as_slice(), b"unrelated file");
+    }
+
+    #[test]
+    fn journal_creation_rejects_a_symlink_into_the_worktree() {
+        let session = Session::new();
+        let alias = session.storage.path().join("alias");
+        symlink(session.repository.path(), &alias).unwrap();
+        assert!(plan_round(
+            &alias.join("sessions"),
+            session.snapshot('d'),
+            "gitbutler:feature/retry-policy".into(),
+            None,
+            None,
+        )
+        .unwrap()
+        .begin()
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("outside"));
+        assert!(!session.repository.path().join("sessions").exists());
+    }
 }
 
 #[test]
