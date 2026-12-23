@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pecker::diff::{PatchLine, PatchLineKind};
 use pecker::domain::{CoverageFile, ReviewContext, ReviewCoverage};
-use pecker::rounds;
 use pecker::session::{ChangedFileResponse, DraftAnchor, DraftFinding, FileDiffResponse};
 use pecker::vcs::Snapshot;
+use pecker::{private_storage, rounds};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -143,6 +143,7 @@ pub struct Draft {
 
 #[derive(Clone)]
 pub struct Store {
+    root: PathBuf,
     directory: PathBuf,
     review_key: String,
     branch_key: String,
@@ -152,14 +153,20 @@ impl Store {
     pub fn new(snapshot: &Snapshot) -> anyhow::Result<Self> {
         let sessions = rounds::default_session_directory()?;
         let branch = pecker::vcs::git::GitBackend.review_branch_identity(snapshot)?;
-        Ok(Self::at(
+        Ok(Self::in_tree(
+            sessions.parent().unwrap().to_owned(),
             sessions.with_file_name("native"),
             snapshot,
             &branch,
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn at(directory: PathBuf, snapshot: &Snapshot, branch: &str) -> Self {
+        Self::in_tree(directory.clone(), directory, snapshot, branch)
+    }
+
+    fn in_tree(root: PathBuf, directory: PathBuf, snapshot: &Snapshot, branch: &str) -> Self {
         let branch_key = digest(&(snapshot.repository.worktree.as_str(), branch));
         let review_key = digest(&(
             &branch_key,
@@ -167,6 +174,7 @@ impl Store {
             &snapshot.range.tip_oid,
         ));
         Self {
+            root,
             directory,
             review_key,
             branch_key,
@@ -194,6 +202,9 @@ impl Store {
 
     pub fn threads(&self) -> anyhow::Result<Vec<crate::threads::Thread>> {
         let directory = self.directory.join("threads").join(&self.branch_key);
+        if !private_storage::prepare_directory(&self.root, &directory, false)? {
+            return Ok(vec![]);
+        }
         let files = match std::fs::read_dir(directory) {
             Ok(files) => files,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -217,17 +228,13 @@ impl Store {
         &self,
         thread: &crate::threads::Thread,
     ) -> anyhow::Result<crate::threads::Thread> {
-        let name = format!("threads/{}/{}.json", self.branch_key, thread.id);
-        let path = self.directory.join(&name);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path.with_extension("lock"))?;
+        let path = self
+            .directory
+            .join(format!("threads/{}/{}.json", self.branch_key, thread.id));
+        private_storage::prepare_directory(&self.root, path.parent().unwrap(), true)?;
+        let lock = private_storage::open_lock(&path.with_extension("lock"))?;
         fs2::FileExt::lock_exclusive(&lock)?;
-        let existing = self.read::<crate::threads::Thread>(&name)?;
+        let existing = Self::read_file::<crate::threads::Thread>(&path)?;
         let previous_messages = existing.as_ref().map(|saved| saved.messages.clone());
         let mut merged = existing.unwrap_or_else(|| thread.clone());
         if merged.resolved() {
@@ -251,7 +258,7 @@ impl Store {
         }
         merged.merge(thread);
         if previous_messages.as_ref() != Some(&merged.messages) {
-            self.write(&name, &merged)?;
+            rounds::write_atomic(&path, &merged)?;
         }
         Ok(merged)
     }
@@ -265,10 +272,13 @@ impl Store {
     }
 
     pub fn clear_draft(&self) -> anyhow::Result<()> {
-        match std::fs::remove_file(
-            self.directory
-                .join(format!("drafts/{}.json", self.review_key)),
-        ) {
+        let path = self
+            .directory
+            .join(format!("drafts/{}.json", self.review_key));
+        if !private_storage::prepare_directory(&self.root, path.parent().unwrap(), false)? {
+            return Ok(());
+        }
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -308,7 +318,15 @@ impl Store {
     }
 
     fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> anyhow::Result<Option<T>> {
-        match std::fs::read(self.directory.join(name)) {
+        let path = self.directory.join(name);
+        if !private_storage::prepare_directory(&self.root, path.parent().unwrap(), false)? {
+            return Ok(None);
+        }
+        Self::read_file(&path)
+    }
+
+    fn read_file<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
+        match std::fs::read(path) {
             Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -317,7 +335,7 @@ impl Store {
 
     fn write(&self, name: &str, value: &impl Serialize) -> anyhow::Result<()> {
         let path = self.directory.join(name);
-        std::fs::create_dir_all(path.parent().unwrap())?;
+        private_storage::prepare_directory(&self.root, path.parent().unwrap(), true)?;
         rounds::write_atomic(&path, value)?;
         Ok(())
     }
@@ -847,6 +865,111 @@ mod tests {
             rows(&[file], false).as_slice(),
             [DiffRow::File(0)]
         ));
+    }
+
+    #[cfg(unix)]
+    mod private_storage_tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        fn fixture() -> (Snapshot, pecker::domain::ReviewResult) {
+            let result: pecker::domain::ReviewResult =
+                serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
+                    .unwrap();
+            (
+                Snapshot {
+                    repository: result.repository.clone(),
+                    vcs: result.vcs.clone(),
+                    range: result.range.clone(),
+                    commits: vec![],
+                    warnings: vec![],
+                },
+                result,
+            )
+        }
+
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn native_state_files_and_legacy_directories_are_private() {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("pecker");
+            let directory = root.join("native");
+            fs::create_dir_all(&directory).unwrap();
+            for path in [parent.path(), &root, &directory] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let preferences = directory.join("preferences.json");
+            fs::write(&preferences, br#"{"sidebar_width":350.0}"#).unwrap();
+            fs::set_permissions(&preferences, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let (snapshot, result) = fixture();
+            let store = Store::in_tree(root.clone(), directory.clone(), &snapshot, "feature");
+            let mut saved = store.preferences().unwrap();
+            assert_eq!(saved.sidebar_width, 350.);
+            assert_eq!(mode(&root), 0o700);
+            assert_eq!(mode(&directory), 0o700);
+            saved.sidebar_width = 400.;
+            store.save_preferences(&saved).unwrap();
+            assert_eq!(mode(&preferences), 0o600);
+            assert_eq!(store.preferences().unwrap().sidebar_width, 400.);
+
+            store
+                .save_draft(&Draft {
+                    summary: "Keep this private".into(),
+                    ..Draft::default()
+                })
+                .unwrap();
+            let drafts = directory.join("drafts");
+            assert_eq!(mode(&drafts), 0o700);
+            assert_eq!(
+                mode(&drafts.join(format!("{}.json", store.review_key))),
+                0o600
+            );
+
+            let file = file().diff.file;
+            store.mark_reviewed(&file, None, true).unwrap();
+            let marks = directory.join("reviewed");
+            let mark = marks.join(format!("{}.json", store.mark_key(&file, None)));
+            assert_eq!(mode(&marks), 0o700);
+            assert_eq!(mode(&mark), 0o600);
+
+            let thread = crate::threads::Thread::from_result(
+                &result.findings[0],
+                result.range.tip_oid.as_str().into(),
+            );
+            store.save_thread(&thread).unwrap();
+            let threads = directory.join("threads");
+            let branch = threads.join(&store.branch_key);
+            let thread = branch.join(format!("{}.json", thread.id));
+            assert_eq!(mode(&threads), 0o700);
+            assert_eq!(mode(&branch), 0o700);
+            assert_eq!(mode(&thread), 0o600);
+            assert_eq!(mode(&thread.with_extension("lock")), 0o600);
+            assert_eq!(mode(parent.path()), 0o755);
+        }
+
+        #[test]
+        fn native_state_does_not_follow_symlinked_private_directories() {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("pecker");
+            let directory = root.join("native");
+            fs::create_dir_all(&directory).unwrap();
+            let external = parent.path().join("external");
+            fs::create_dir(&external).unwrap();
+            fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+            symlink(&external, directory.join("drafts")).unwrap();
+
+            let (snapshot, _) = fixture();
+            let store = Store::in_tree(root, directory, &snapshot, "feature");
+            assert!(store.save_draft(&Draft::default()).is_err());
+            assert!(store.draft().is_err());
+            assert_eq!(mode(&external), 0o755);
+            assert!(fs::read_dir(external).unwrap().next().is_none());
+        }
     }
 
     #[test]

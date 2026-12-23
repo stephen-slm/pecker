@@ -7,7 +7,7 @@ Pecker is a local, keyboard-first code review surface for engineers working with
 The core loop is:
 
 1. An agent launches Pecker for a repository and revision range.
-2. Pecker snapshots the requested Git objects and opens a local Tauri review window.
+2. Pecker snapshots the requested Git objects and opens a native review window.
 3. The engineer reviews the branch as an ordered series of commits or a selected subset.
 4. The engineer leaves general, file, line, or range findings.
 5. Pecker validates and emits one versioned payload with precise anchors and explicit requested outcomes.
@@ -32,11 +32,11 @@ Pecker is not a Git host, branch editor, or general IDE. The first version is re
 - Collaborative or remote review sessions.
 - Syntax-aware semantic diffs.
 - Reviewing uncommitted working-tree changes.
-- Executing agent actions from the browser.
+- Executing agent actions from the review window.
 
-## 2. Recommended shape
+## 2. Native architecture
 
-Ship one Tauri desktop executable with prebuilt React assets embedded in it.
+The `pecker` executable renders its review window directly with GPUI. The UI and review engine run in one process.
 
 ```text
 agent / terminal
@@ -51,10 +51,7 @@ agent / terminal
 │              │                                           │
 │              ├── Diff cache                              │
 │              ├── Comment store                           │
-│              └── Tauri command boundary                  │
-│                         │                                │
-│                         ▼                                │
-│                 embedded React UI                        │
+│              └── Native GPUI review window               │
 └──────────────────────────────────────────────────────────┘
       │ final JSON on stdout or --output path
       ▼
@@ -63,42 +60,21 @@ invoking coding agent
 
 Use a `VcsBackend` abstraction with Git and GitButler implementations. Both resolve review content to immutable Git object IDs; Git still provides object reads and patch generation. The GitButler backend additionally reads workspace, stack, branch, stable change-ID, dependency, and applied-state metadata from `but status --json`. Invoke `git` and `but` directly with argument arrays—never through a shell—and keep both adapters read-only.
 
-The UI uses React + Vite + shadcn/ui inside a Tauri 2 native window. Runtime remains a single Rust process with frontend assets embedded by Tauri. The mockups in `mockups/` are dependency-free design artifacts; production components map to shadcn primitives.
+The mockups in `mockups/` are dependency-free design artifacts, not part of the application build.
 
 ## 3. Repository layout
 
-Start with one crate. Split crates only when the protocol needs independent publication or another client appears.
+The root crate owns the review engine and protocol. The `native` crate owns the desktop interface.
 
 ```text
 pecker/
 ├── Cargo.toml
-├── build.rs                    # builds/embeds web assets in releases
-├── src/
-│   ├── main.rs                 # process lifecycle and exit codes
-│   ├── cli.rs                  # clap arguments
-│   ├── domain.rs               # commits, files, anchors, findings
-│   ├── vcs/
-│   │   ├── mod.rs              # VcsBackend trait and auto-detection
-│   │   ├── git.rs              # immutable object and patch reads
-│   │   └── gitbutler.rs        # `but status --json` stack metadata
-│   ├── diff.rs                 # patch parsing and limits
-│   ├── session.rs              # authoritative review state
-│   ├── payload.rs              # v1 payload construction/validation
-│   ├── server.rs               # Axum routes and security middleware
-│   └── error.rs                # typed user-facing errors
-├── web/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── features/review/
-│   │   ├── features/feedback/
-│   │   └── protocol.generated.ts
-│   └── package.json
-├── schema/
-│   └── review-result-v1.schema.json
-├── tests/
-│   ├── fixtures/               # deterministic patch fixtures
-│   └── repository.rs           # temporary real Git repositories
-└── mockups/
+├── src/                        # CLI, Git and GitButler, review state and protocol
+├── native/                     # GPUI application and bundled assets
+├── schema/                     # versioned review, journal, and receipt schemas
+├── skills/                     # embedded agent workflow
+├── tests/                      # repository and protocol integration tests
+└── mockups/                    # static design references
 ```
 
 ### Rust dependencies
@@ -108,14 +84,14 @@ Keep the initial set conventional and small:
 - `clap`: CLI parsing.
 - `serde`, `serde_json`: API and result contract.
 - `schemars`: checked-in JSON Schema generation.
-- `tauri`, `tauri-build`: native window, command boundary, lifecycle, and embedded frontend assets.
+- `gpui`, `gpui-component`: native window, rendering, and controls.
 - `thiserror`: typed errors.
 - `tracing`, `tracing-subscriber`: diagnostics to stderr.
 - `uuid`: session and finding IDs.
 - `sha2`: context fingerprints.
 - `tempfile`: integration tests only.
 
-Generate TypeScript protocol types from the Rust source during a checked build step. Rust structs remain canonical; CI fails if generated schema/types drift.
+Rust structs are canonical. Integration tests check the generated JSON schemas.
 
 ## 4. CLI and caller contract
 
@@ -154,8 +130,8 @@ Lifecycle:
 3. For GitButler, resolve the requested full branch from `but status --json`—never treat the synthetic `gitbutler/workspace` merge as the review branch.
 4. Resolve the branch's exact parent boundary and tip once to immutable commit OIDs; also snapshot GitButler change IDs and stack placement.
 5. Validate that the selected history contains no commits from parallel applied stacks.
-6. Read commit metadata and start the Tauri desktop runtime.
-7. Open the embedded review UI in a native window.
+6. Read commit metadata and start GPUI.
+7. Open the native review window.
 8. Wait for submit, cancel, signal, or timeout.
 9. Write exactly one result payload to `--output`.
 10. Shut down and remove in-memory session data.
@@ -167,7 +143,7 @@ Diagnostics always go to stderr. Suggested exits:
 - `3`: incomplete due to timeout/signal; recoverable comments are included.
 - `1`: startup or unrecoverable runtime error.
 
-Writing to an explicit file is safer for agent integrations because browser-launch diagnostics cannot corrupt stdout. Writes should be atomic: temporary file, `fsync`, rename.
+An explicit result file gives agent integrations a dedicated handoff path. Writes are atomic: temporary file, `fsync`, rename.
 
 ## 5. VCS and revision model
 
@@ -201,7 +177,7 @@ Pecker never runs GitButler mutations such as `commit`, `amend`, `move`, `apply`
 
 ### Git object snapshot
 
-Resolve names to OIDs before opening the browser:
+Resolve names to OIDs before opening the review window:
 
 ```text
 base_oid       = rev-parse <base>^{commit}
@@ -491,52 +467,16 @@ Before enabling **Send to Agent**, validate:
 
 Questions are still actionable: `requested_change` should state what decision or explanation the agent must return.
 
-## 8. Tauri command boundary
+## 8. Review state boundary
 
-Use typed Tauri commands. A localhost REST server, SSE, and WebSockets add lifecycle and security complexity without helping the v1 single-window flow.
-
-```text
-get_session
-get_commit_diff
-get_net_diff
-update_scope
-create_finding
-update_finding
-delete_finding
-update_file_progress
-preview_result
-finalize_review
-cancel_review
-```
-
-Rust is authoritative. It validates all OIDs, file IDs, line numbers, and anchors rather than trusting webview data.
-
-Mutations include `session_revision` for optimistic concurrency and an idempotency key. A stale command receives a typed conflict error with the current revision.
-
-Example finalize request:
-
-```json
-{
-  "session_revision": 19,
-  "idempotency_key": "0198d506-4489-72b0-b290-bf8902b7a809"
-}
-```
-
-Finalize is idempotent. Once accepted, no more mutations are allowed and repeated requests return the same result.
+The GPUI workspace calls the Rust review engine in-process. The engine validates commits, paths, line numbers, and anchors against the immutable snapshot. The native workspace owns editable draft state until it submits or cancels the round.
 
 ## 9. Desktop security
 
-Tauri removes the localhost listener but the embedded webview still needs a narrow trust boundary.
-
-- Bundle all scripts, styles, and fonts; make no remote content requests.
-- Use a strict CSP and disable remote navigation.
-- Expose only allowlisted typed Tauri commands to the `main` window.
-- Do not enable shell, filesystem, HTTP, opener, or arbitrary command plugins.
-- Escape all branch names, paths, author fields, commit text, and source lines.
-- Validate every command argument in Rust and never accept arbitrary filesystem reads from the frontend.
-- Cap command payload size, response patch size, line length, file count, and concurrent Git processes.
 - Keep Git and GitButler subprocesses read-only, bounded, and shell-free.
-- Keep persisted drafts opt-in, mode `0600`, and clearly show their location.
+- Render repository content as data. Do not execute repository scripts or review evidence commands.
+- Keep draft recovery opt-in and journals outside the source repository.
+- On Unix, new review data files use mode `0600`, and Pecker-owned state directories are restricted to `0700` when accessed. Explicit export directories are not changed. On Windows, files inherit filesystem ACLs.
 
 ## 10. UI design
 
@@ -614,12 +554,12 @@ Do not capture unmodified shortcuts while a form control is active. Use roving f
 
 ### Visual system
 
-Production implementation should use shadcn/ui primitives: Sidebar, ScrollArea, Tabs, Checkbox, Switch, Button, Badge, Textarea, Select, Alert, Dialog, Sheet, DropdownMenu, Tooltip, Separator, Skeleton, and Sonner.
+The native application uses GPUI Components for controls, dialogs, and text input.
 
 - Compact 32–36 px desktop controls; 44 px minimum on touch.
-- Geist Sans for interface and Geist Mono for source, SHAs, and line numbers.
-- Ship exactly 2 themes initially: **Nord** (default dark) and **Light**. Persist the choice locally and set native `color-scheme` plus matching browser theme color.
-- Define both themes through the same semantic OKLCH tokens; never branch component styles by theme.
+- Inter for interface text and JetBrains Mono for source, SHAs, and line numbers.
+- Persist the choice of **Nord**, **Ayu**, **Light**, or **System** appearance locally.
+- Keep component styles independent of the selected palette.
 - Use consistent Nord green addition and red deletion indicators across themes while tuning their background tints for contrast.
 - Use one cool-blue interaction accent; GitButler identity remains a compact metadata treatment rather than a competing accent.
 - Borders rather than excess cards or shadows.
@@ -657,9 +597,9 @@ Techniques:
 - Cache by `(parent_oid, commit_oid, diff_options, file_identity)`.
 - Bound Git subprocess concurrency with a small semaphore.
 - Cancel obsolete diff requests when navigation changes.
-- Virtualize long patches and use `content-visibility` for collapsed groups.
+- Virtualize long patches and omit collapsed groups from layout.
 - Return metadata before patch bodies.
-- Enforce explicit limits rather than letting the browser stall.
+- Enforce explicit limits rather than blocking the UI.
 - Profile before adding `git cat-file --batch`; simplicity wins until measured otherwise.
 
 ## 12. Test strategy
@@ -690,9 +630,9 @@ Create temporary repositories covering:
 - Backend auto-detection, explicit-backend errors, and ordinary Git fallback when `but` is absent.
 - SHA-1 and SHA-256 object formats where installed Git supports both.
 
-### Command/security
+### Protocol and storage security
 
-- Unregistered Tauri command and malformed command-argument rejection.
+- Malformed CLI argument and receipt rejection.
 - Invalid OID/path/anchor rejection.
 - Body/patch limit behavior.
 - Optimistic concurrency conflict.
@@ -732,7 +672,7 @@ Exit: stable golden payloads and explicit Git edge-case decisions.
 - Combined all-commit diff with Nord red/green highlighting and exact revision anchors.
 - General, file, line, and range findings.
 - Payload preview, validation, and atomic output.
-- Tauri capability allowlist and CSP.
+- Keep native rendering and Git reads local.
 
 Exit: an agent can launch Pecker for an ordinary Git branch or one GitButler stack, and the agent receives valid v1 JSON with exact commit provenance.
 
@@ -775,7 +715,7 @@ These are product tests, not reasons to block Phase 0:
 - Finding re-anchor success after one agent edit cycle.
 - Payload validation failure rate.
 - Review completion time by branch size.
-- Zero repository mutations and zero content transfer outside the local Tauri process.
+- Zero repository mutations and no automatic transfer of repository content.
 
 
 ## 16. Core review workflow
