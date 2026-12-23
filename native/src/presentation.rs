@@ -3,7 +3,7 @@ use crate::{
     syntax::{Highlights, Span},
 };
 use gpui::{HighlightStyle, SharedString, combine_highlights, rgb};
-use peeker::diff::{FilePatch, PatchLine};
+use pecker::diff::{FilePatch, PatchLine};
 use std::{collections::BTreeMap, ops::Range};
 
 pub const DARK_ADDED: u32 = crate::nord::ADDED;
@@ -204,7 +204,7 @@ fn prepare_line(content: &str, spans: &[Span], change: &[Range<usize>], old: boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::{diff::parse_unified_patch, domain::DiffSide};
+    use pecker::{diff::parse_unified_patch, domain::DiffSide};
 
     #[test]
     fn disabling_word_highlights_preserves_syntax_and_cached_styles_in_all_themes() {

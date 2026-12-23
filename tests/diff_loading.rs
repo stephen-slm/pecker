@@ -4,10 +4,10 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use peeker::diff::PatchLineKind;
-use peeker::session::{self, AppState, DiffScopeRequest, FileDiffRequest};
-use peeker::vcs::git::GitBackend;
-use peeker::vcs::{ReviewRequest, VcsBackend};
+use pecker::diff::PatchLineKind;
+use pecker::session::{self, AppState, DiffScopeRequest, FileDiffRequest};
+use pecker::vcs::git::GitBackend;
+use pecker::vcs::{ReviewRequest, VcsBackend};
 
 #[test]
 fn bulk_diff_preserves_paths_blobs_and_patches_from_the_pinned_range() {
@@ -98,8 +98,8 @@ fn bulk_diff_preserves_paths_blobs_and_patches_from_the_pinned_range() {
         .iter()
         .any(|line| line.kind == PatchLineKind::Deletion && line.content == "three"));
     for (side, target) in [
-        (peeker::domain::DiffSide::Old, "three"),
-        (peeker::domain::DiffSide::New, "changed"),
+        (pecker::domain::DiffSide::Old, "three"),
+        (pecker::domain::DiffSide::New, "changed"),
     ] {
         let anchor = session::build_anchor(
             &state,
@@ -237,10 +237,10 @@ fn state(repository: &Path) -> AppState {
 fn repository() -> tempfile::TempDir {
     let repository = tempfile::tempdir().unwrap();
     git(repository.path(), &["init", "-b", "main"]);
-    git(repository.path(), &["config", "user.name", "Peeker Test"]);
+    git(repository.path(), &["config", "user.name", "Pecker Test"]);
     git(
         repository.path(),
-        &["config", "user.email", "peeker@example.test"],
+        &["config", "user.email", "pecker@example.test"],
     );
     repository
 }

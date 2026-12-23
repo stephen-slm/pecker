@@ -14,7 +14,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Peeker frontend failed to render", error, info)
+    console.error("Pecker frontend failed to render", error, info)
   }
 
   render() {
@@ -22,7 +22,7 @@ class ErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryStat
       return (
         <main className="grid min-h-dvh place-items-center bg-background p-6 text-foreground">
           <section className="w-full max-w-xl rounded-lg border border-destructive bg-card p-4" role="alert">
-            <h1 className="text-lg font-semibold">Peeker Failed to Start</h1>
+            <h1 className="text-lg font-semibold">Pecker Failed to Start</h1>
             <p className="mt-2 text-sm text-muted-foreground">The review UI encountered an unexpected frontend error.</p>
             <pre className="mt-3 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 font-mono text-xs">{this.state.error.message}</pre>
           </section>
@@ -40,7 +40,7 @@ const themeColor = document.querySelector<HTMLMetaElement>('meta[name="theme-col
 if (themeColor) themeColor.content = theme === "dark" ? "#2d2a2e" : "#eceff4"
 
 const root = document.getElementById("root")
-if (!root) throw new Error("Peeker could not find its root element.")
+if (!root) throw new Error("Pecker could not find its root element.")
 
 createRoot(root).render(
   <StrictMode>

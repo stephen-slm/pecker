@@ -1,13 +1,13 @@
 [package]
-name = "peeker-app"
+name = "pecker-app"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Peeker desktop review application"
+description = "Pecker desktop review application"
 license = "MIT"
 
 [[bin]]
-name = "peeker-web"
+name = "pecker-web"
 path = "src/main.rs"
 
 [build-dependencies]
@@ -19,7 +19,7 @@ custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 clap = { version = "=4.5.4", features = ["derive"] }
-peeker = { path = ".." }
+pecker = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

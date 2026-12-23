@@ -3,7 +3,7 @@
   "review_id": "0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2",
   "decision": "submit",
   "repository": {
-    "worktree": "/repo/peeker",
+    "worktree": "/repo/pecker",
     "object_format": "sha1"
   },
   "vcs": {

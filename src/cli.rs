@@ -6,20 +6,20 @@ use crate::skills::SkillAgent;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "peeker",
+    name = "pecker",
     version,
     about = "Open a blocking one-shot code review and return structured feedback",
     long_about = "Open a blocking one-shot code review and write structured feedback to a JSON file or stdout.",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true,
-    after_help = "Examples:\n  peeker . --but my-feature --output /tmp/review.json\n  peeker ../repo --base main --head HEAD --output /tmp/review.json\n  peeker . --but my-feature --dry-run\n  peeker --skills --install\n  peeker --skills --install --agent codex --agent claude-code"
+    after_help = "Examples:\n  pecker . --but my-feature --output /tmp/review.json\n  pecker ../repo --base main --head HEAD --output /tmp/review.json\n  pecker . --but my-feature --dry-run\n  pecker --skills --install\n  pecker --skills --install --agent codex --agent claude-code"
 )]
 pub struct Cli {
     /// Repository or worktree to review.
     #[arg(value_name = "REPOSITORY", default_value = ".")]
     pub repository: PathBuf,
 
-    /// Manage Peeker's coding-agent skill.
+    /// Manage Pecker's coding-agent skill.
     #[arg(long, requires = "install")]
     pub skills: bool,
 
@@ -125,7 +125,7 @@ mod tests {
     #[test]
     fn parses_continuation_and_requires_it_for_receipts() {
         let cli = Cli::try_parse_from([
-            "peeker",
+            "pecker",
             ".",
             "--base",
             "main",
@@ -137,9 +137,9 @@ mod tests {
         .unwrap();
         assert_eq!(cli.continue_review, Some(PathBuf::from("review.json")));
         assert_eq!(cli.resolutions, Some(PathBuf::from("receipts.json")));
-        assert!(Cli::try_parse_from(["peeker", "--resolutions", "receipts.json"]).is_err());
+        assert!(Cli::try_parse_from(["pecker", "--resolutions", "receipts.json"]).is_err());
         assert!(matches!(
-            Cli::try_parse_from(["peeker", "round-schemas"])
+            Cli::try_parse_from(["pecker", "round-schemas"])
                 .unwrap()
                 .command,
             Some(Command::RoundSchemas { .. })
@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn direct_invocation_defaults_to_one_shot_review() {
         let cli =
-            Cli::try_parse_from(["peeker", ".", "--but", "els-source-timestamp-drift"]).unwrap();
+            Cli::try_parse_from(["pecker", ".", "--but", "els-source-timestamp-drift"]).unwrap();
 
         assert_eq!(cli.repository, PathBuf::from("."));
         assert_eq!(
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn accepts_task_context_and_opt_in_draft_recovery() {
         let cli = Cli::try_parse_from([
-            "peeker",
+            "pecker",
             ".",
             "--base",
             "main",
@@ -175,20 +175,20 @@ mod tests {
         .unwrap();
         assert_eq!(cli.context, Some(PathBuf::from("task.md")));
         assert!(cli.persist_drafts);
-        let default = Cli::try_parse_from(["peeker", ".", "--base", "main"]).unwrap();
+        let default = Cli::try_parse_from(["pecker", ".", "--base", "main"]).unwrap();
         assert!(!default.persist_drafts);
     }
 
     #[test]
     fn keeps_schema_subcommand_compatible() {
-        let cli = Cli::try_parse_from(["peeker", "schema", "--output", "schema.json"]).unwrap();
+        let cli = Cli::try_parse_from(["pecker", "schema", "--output", "schema.json"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Schema { .. })));
     }
 
     #[test]
     fn parses_skill_install_for_selected_agents() {
         let cli = Cli::try_parse_from([
-            "peeker",
+            "pecker",
             "--skills",
             "--install",
             "--agent",
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn skill_flags_require_the_exact_install_pair() {
-        assert!(Cli::try_parse_from(["peeker", "--skills"]).is_err());
-        assert!(Cli::try_parse_from(["peeker", "--install"]).is_err());
+        assert!(Cli::try_parse_from(["pecker", "--skills"]).is_err());
+        assert!(Cli::try_parse_from(["pecker", "--install"]).is_err());
     }
 }

@@ -1,6 +1,6 @@
 use std::{ops::Range, path::Path};
 
-use peeker::{
+use pecker::{
     domain::VcsSnapshot,
     vcs::{CommitSummary, Snapshot},
 };
@@ -184,7 +184,7 @@ pub fn breadcrumbs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::domain::{ObjectId, ReviewResult};
+    use pecker::domain::{ObjectId, ReviewResult};
 
     fn commit() -> CommitSummary {
         CommitSummary {
@@ -260,7 +260,7 @@ mod tests {
                 .map(|crumb| crumb.label.as_str())
                 .collect::<Vec<_>>(),
             [
-                "peeker",
+                "pecker",
                 "Main worktree",
                 "feature/retry-policy",
                 "health_test.go"

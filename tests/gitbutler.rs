@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use peeker::domain::VcsSnapshot;
-use peeker::error::PeekerError;
-use peeker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
+use pecker::domain::VcsSnapshot;
+use pecker::error::PeckerError;
+use pecker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
 use tempfile::TempDir;
 
 #[test]
@@ -103,7 +103,7 @@ fn rejects_gaps_duplicates_and_parallel_commits_after_bulk_history_loading() {
             )
             .unwrap_err();
         assert!(
-            matches!(error, PeekerError::GitButlerHistoryMismatch(_)),
+            matches!(error, PeckerError::GitButlerHistoryMismatch(_)),
             "{name}: {error}"
         );
     }
@@ -133,8 +133,8 @@ fn large_branch_startup_uses_constant_git_processes() {
         .find(|path| path.is_file())
         .unwrap();
     for (name, script) in [
-        ("but", "#!/bin/sh\ncat \"$PEEKER_BUT_STATUS_FIXTURE\"\n"),
-        ("git", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PEEKER_GIT_CALLS\"\nexec \"$PEEKER_REAL_GIT\" \"$@\"\n"),
+        ("but", "#!/bin/sh\ncat \"$PECKER_BUT_STATUS_FIXTURE\"\n"),
+        ("git", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PECKER_GIT_CALLS\"\nexec \"$PECKER_REAL_GIT\" \"$@\"\n"),
     ] {
         let path = scripts.path().join(name);
         fs::write(&path, script).unwrap();
@@ -144,13 +144,13 @@ fn large_branch_startup_uses_constant_git_processes() {
         std::iter::once(scripts.path().to_path_buf()).chain(std::env::split_paths(&original_path)),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_peeker-core"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pecker-core"))
         .arg(fixture.directory.path())
         .args(["--but", "els-source-timestamp-drift", "--dry-run"])
         .env("PATH", path)
-        .env("PEEKER_BUT_STATUS_FIXTURE", status_path)
-        .env("PEEKER_REAL_GIT", real_git)
-        .env("PEEKER_GIT_CALLS", &calls_path)
+        .env("PECKER_BUT_STATUS_FIXTURE", status_path)
+        .env("PECKER_REAL_GIT", real_git)
+        .env("PECKER_GIT_CALLS", &calls_path)
         .output()
         .unwrap();
     assert!(
@@ -188,7 +188,7 @@ fn long_history(fixture: &Fixture, count: usize) -> Vec<String> {
         } else {
             format!(":{index}")
         };
-        input.push_str(&format!("commit refs/heads/long-review\nmark :{}\ncommitter Peeker Test <peeker@example.test> 1700000000 +0000\ndata {}\n{message}from {parent}\n\n", index + 1, message.len()));
+        input.push_str(&format!("commit refs/heads/long-review\nmark :{}\ncommitter Pecker Test <pecker@example.test> 1700000000 +0000\ndata {}\n{message}from {parent}\n\n", index + 1, message.len()));
     }
     let mut child = Command::new("git")
         .arg("-C")
@@ -243,10 +243,10 @@ struct Fixture {
 fn fixture_repository() -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     git(directory.path(), ["init", "-b", "main"]);
-    git(directory.path(), ["config", "user.name", "Peeker Test"]);
+    git(directory.path(), ["config", "user.name", "Pecker Test"]);
     git(
         directory.path(),
-        ["config", "user.email", "peeker@example.test"],
+        ["config", "user.email", "pecker@example.test"],
     );
 
     fs::write(directory.path().join("base.txt"), "base\n").unwrap();

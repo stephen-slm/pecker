@@ -68,7 +68,7 @@ pub(crate) fn estimated_bytes(files: &[FileView]) -> usize {
                 .iter()
                 .flat_map(|hunk| &hunk.lines)
                 .chain(file.context.values().flat_map(|chunk| &chunk.lines))
-                .map(|line| size_of::<peeker::diff::PatchLine>() + line.content.capacity())
+                .map(|line| size_of::<pecker::diff::PatchLine>() + line.content.capacity())
                 .sum::<usize>();
             let syntax = file
                 .highlights
@@ -95,7 +95,7 @@ pub(crate) fn estimated_bytes(files: &[FileView]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::{
+    use pecker::{
         diff::{ChangeStatus, ChangedFile, parse_unified_patch},
         domain::ObjectId,
         session::{ChangedFileResponse, FileDiffResponse},

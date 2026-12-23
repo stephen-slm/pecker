@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">Pecker woodpecker icon</title>
+  <defs>
+    <linearGradient id="forest" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#285454"/>
+      <stop offset="1" stop-color="#102c33"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="448" height="448" rx="108" fill="url(#forest)"/>
+  <path d="M410 113c-22 54-33 111-33 169v111" fill="none" stroke="#72aca1" stroke-width="24" stroke-linecap="round"/>
+  <path d="m376 319-40-28" fill="none" stroke="#72aca1" stroke-width="18" stroke-linecap="round"/>
+  <path d="M238 286 111 390a8 8 0 0 0 8 14l99-38 49-64Z" fill="#111e2b"/>
+  <path d="M251 359c-23 25-50 30-75 15-27-16-35-49-17-75l70-101c24-35 68-58 107-39 39 19 43 63 10 91l-47 41Z" fill="#fbefd7"/>
+  <path d="M225 251c28-21 64-26 96-14-17 17-39 31-55 51l-39 47c-17 22-42 30-66 24-13-23-12-43 2-62Z" fill="#111e2b"/>
+  <path d="M310 146c-27-29-63-41-100-38 12 12 22 27 28 45-17-5-35-5-52-2 18 15 28 34 32 55 24-32 57-47 92-60Z" fill="#fa644e"/>
+  <path d="M212 216c19-49 57-76 99-71 25 3 44 18 53 40l39 10a6 6 0 0 1 0 12l-48 10c-16 2-30-4-46-8-28-7-50 2-72 29-8 10-23 0-25-22Z" fill="#111e2b"/>
+  <circle cx="330" cy="181" r="11" fill="#fbefd7"/>
+  <path d="m177 329 49-29m-30 43 31-17" fill="none" stroke="#a7d2c0" stroke-width="10" stroke-linecap="round"/>
+</svg>

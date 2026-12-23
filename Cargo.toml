@@ -1,5 +1,5 @@
 [package]
-name = "peeker"
+name = "pecker"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
@@ -7,7 +7,7 @@ description = "Local, commit-aware code review for coding-agent feedback"
 license = "MIT"
 
 [[bin]]
-name = "peeker-core"
+name = "pecker-core"
 path = "src/main.rs"
 
 [dependencies]

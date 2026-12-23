@@ -356,7 +356,7 @@ function Header({ theme, onTheme, snapshot }: { theme: Theme; onTheme: () => voi
   const repository = snapshot?.repository.worktree.split("/").filter(Boolean).at(-1) ?? "Loading…"
   const branch = snapshot?.vcs.backend === "gitbutler" ? snapshot.vcs.branch_name : snapshot?.range.head_ref
   return <header className="topbar">
-    <div className="brand" aria-label="Peeker"><span className="brand-mark" aria-hidden="true">P</span><span>Peeker</span></div>
+    <div className="brand" aria-label="Pecker"><span className="brand-mark" aria-hidden="true">P</span><span>Pecker</span></div>
     <span className="muted">/</span><div className="topbar-path"><span className="repo-name">{repository}</span><span className="muted">/</span>{branch && <Badge className="badge-blue"><GitBranch className="icon-sm" /><span className="mono truncate">{branch}</span></Badge>} {snapshot && <Badge variant="outline" className="mono">{snapshot.range.base_ref}…{shortOid(snapshot.range.tip_oid)}</Badge>}</div>
     <div className="topbar-actions">
       {snapshot?.vcs.backend === "gitbutler" && <Badge className="badge-gitbutler"><span className="gb-mark">GB</span>{snapshot.vcs.stack_name} · {snapshot.commits.length} commits</Badge>}

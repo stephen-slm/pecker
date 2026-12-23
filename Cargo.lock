@@ -5482,7 +5482,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "peeker"
+name = "pecker"
 version = "0.1.0"
 dependencies = [
  "clap",
@@ -5498,11 +5498,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "peeker-app"
+name = "pecker-app"
 version = "0.1.0"
 dependencies = [
  "clap",
- "peeker",
+ "pecker",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5513,17 +5513,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "peeker-native"
+name = "pecker-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "embed-resource",
  "fs2",
  "gpui",
  "gpui-component",
  "gpui-component-assets",
- "peeker",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "pecker",
  "serde",
  "serde_json",
  "sha2 0.10.9",

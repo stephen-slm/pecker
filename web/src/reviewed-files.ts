@@ -3,7 +3,7 @@ import { coverageKey, type CoverageFile, type ReviewCoverage } from "./review.ts
 type ReviewIdentity = { repository: { worktree: string }; vcs: { backend: string; branch_name?: string }; range: { head_ref: string } }
 type ReviewedFile = { path: string; previous_path: string | null; status: string; revision_oid: string }
 
-const storageKey = (snapshot: ReviewIdentity, file: ReviewedFile, commitOid: string | null) => `peeker-reviewed-file:v1:${JSON.stringify([snapshot.repository.worktree, snapshot.vcs.backend, snapshot.vcs.branch_name ?? snapshot.range.head_ref, commitOid, file.path])}`
+const storageKey = (snapshot: ReviewIdentity, file: ReviewedFile, commitOid: string | null) => `pecker-reviewed-file:v1:${JSON.stringify([snapshot.repository.worktree, snapshot.vcs.backend, snapshot.vcs.branch_name ?? snapshot.range.head_ref, commitOid, file.path])}`
 const fingerprint = (file: ReviewedFile) => JSON.stringify([file.revision_oid, file.status, file.previous_path])
 
 export function saveReviewedFile(snapshot: ReviewIdentity, file: ReviewedFile, commitOid: string | null, reviewed: boolean): string | null {

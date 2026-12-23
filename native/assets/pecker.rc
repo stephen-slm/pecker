@@ -1,0 +1,2 @@
+// GPUI loads icon resource ID 1 from the executable.
+1 ICON "assets/pecker.ico"

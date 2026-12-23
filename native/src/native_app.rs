@@ -16,12 +16,12 @@ use gpui_component::{
     scroll::Scrollbar,
     tooltip::Tooltip,
 };
-use peeker::diff::{ChangeStatus, PatchLine, PatchLineKind};
-use peeker::domain::{
+use pecker::diff::{ChangeStatus, PatchLine, PatchLineKind};
+use pecker::domain::{
     Decision, DiffSide, FindingCategory, FindingConfidence, FindingEvidence, FindingIntent,
     ReviewContext, VcsSnapshot,
 };
-use peeker::session::{
+use pecker::session::{
     self, AppState, ContextDirection, DiffScopeRequest, DraftAnchor, DraftFinding,
     FileContextRequest, FinalizeRequest,
 };
@@ -53,6 +53,19 @@ static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
     font.features = FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]));
     font
 });
+
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let main = MainThreadMarker::new().expect("GPUI launches on the main thread");
+    let data = NSData::with_bytes(include_bytes!("../assets/pecker.png"));
+    let icon = NSImage::initWithData(NSImage::alloc(), &data).expect("bundled app icon is valid");
+    // AppKit requires a non-null image.
+    unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+}
 
 fn initialize_ui(cx: &mut App) {
     gpui_component::init(cx);
@@ -86,10 +99,12 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(move |cx| {
+            #[cfg(target_os = "macos")]
+            set_dock_icon();
             initialize_ui(cx);
             cx.set_menus(vec![
                 Menu {
-                    name: "Peeker".into(),
+                    name: "Pecker".into(),
                     items: vec![MenuItem::action("Cancel Review and Quit", Quit)],
                 },
                 Menu {
@@ -144,11 +159,11 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(1000.), px(640.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Peeker".into()),
+                        title: Some("Pecker".into()),
                         appears_transparent: true,
                         traffic_light_position: Some(point(px(14.), px(16.))),
                     }),
-                    app_id: Some("dev.peeker.app".into()),
+                    app_id: Some("dev.pecker.app".into()),
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -168,7 +183,7 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                 },
             );
             if let Err(error) = opened {
-                eprintln!("peeker: could not open native window: {error}");
+                eprintln!("pecker: could not open native window: {error}");
                 exit_code.store(1, Ordering::SeqCst);
                 cx.quit();
             }
@@ -2298,7 +2313,7 @@ impl Review {
                         && let Some(store) = store
                         && let Err(error) = store.clear_draft()
                     {
-                        eprintln!("peeker: could not clear submitted draft: {error}");
+                        eprintln!("pecker: could not clear submitted draft: {error}");
                     }
                     Ok(())
                 })
@@ -3164,7 +3179,7 @@ impl Review {
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
         let mut panel = div()
-            .key_context("PeekerDiff")
+            .key_context("PeckerDiff")
             .track_focus(&self.focus)
             .flex()
             .flex_col()
@@ -3535,7 +3550,7 @@ impl Review {
                     card = card.child(div().text_size(px(11.)).text_color(p.muted).child(format!(
                         "{}:{}–{}",
                         match anchor.file.new_path.or(anchor.file.old_path) {
-                            Some(peeker::domain::GitPath::Utf8(path)) => path,
+                            Some(pecker::domain::GitPath::Utf8(path)) => path,
                             _ => "file".into(),
                         },
                         anchor.start_line,
@@ -3765,7 +3780,7 @@ impl Review {
         };
         let mut form = div()
             .debug_selector(|| "inline-feedback-prompt".into())
-            .key_context("PeekerComposer")
+            .key_context("PeckerComposer")
             .flex()
             .flex_col()
             .gap_3()
@@ -3970,9 +3985,9 @@ impl Review {
                 }
                 for message in &conversation.messages {
                     let author = match message.author {
-                        peeker::domain::ThreadAuthor::Reviewer => "You",
-                        peeker::domain::ThreadAuthor::Agent => "AI",
-                        peeker::domain::ThreadAuthor::System => "Status",
+                        pecker::domain::ThreadAuthor::Reviewer => "You",
+                        pecker::domain::ThreadAuthor::Agent => "AI",
+                        pecker::domain::ThreadAuthor::System => "Status",
                     };
                     thread = thread.child(
                         div()
@@ -4443,7 +4458,7 @@ impl Review {
             .then(|| self.thread_cursor.min(count.saturating_sub(1)));
         div()
             .id("threads-navigation")
-            .key_context("PeekerThreads")
+            .key_context("PeckerThreads")
             .track_focus(&self.threads_focus)
             .debug_selector(|| "threads-pane".into())
             .size_full()
@@ -4648,7 +4663,7 @@ impl Review {
             .to_owned();
         let mut history = div()
             .id("commit-navigation")
-            .key_context("PeekerCommits")
+            .key_context("PeckerCommits")
             .track_focus(&self.commits_focus)
             .track_scroll(&self.commits_scroll)
             .flex_1()
@@ -5327,7 +5342,7 @@ impl Review {
 
         div()
             .track_focus(&self.files_focus)
-            .key_context("PeekerFiles")
+            .key_context("PeckerFiles")
             .debug_selector(|| "files-pane".into())
             .size_full()
             .bg(p.panel)
@@ -5676,7 +5691,7 @@ impl Review {
             _ => self.render_review_summary(cx),
         };
         let mut dialog = div()
-            .key_context("PeekerDialog")
+            .key_context("PeckerDialog")
             .track_focus(&self.dialog_focus)
             .w(px(760.))
             .h(px(620.))
@@ -5997,7 +6012,7 @@ impl Render for Review {
             .text_color(p.text)
             .text_size(px(13.))
             .font_family(UI_FONT_FAMILY)
-            .key_context("Peeker")
+            .key_context("Pecker")
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((origin, width)) = this.sidebar_resize {
                     let max = (f32::from(window.viewport_size().width) - 640.).clamp(220., 500.);
@@ -6094,7 +6109,7 @@ impl Render for Review {
         }
         if self.confirm_cancel {
             root = root.child(div().id("cancel-backdrop").absolute().inset_0().flex().items_center().justify_center().bg(rgba(0x00000088)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
-                div().key_context("PeekerConfirm").track_focus(&self.confirm_focus).w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
+                div().key_context("PeckerConfirm").track_focus(&self.confirm_focus).w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
                     .child("Cancel this review?  (y / n)")
                     .child(div().text_color(p.muted).child(if self.preferences.persist_drafts || self.session.persist_drafts { "A cancellation result will be written. Your local draft will be retained." } else { "A cancellation result will be written. Draft recovery is disabled, so unsent feedback will be lost." }))
                     .child(div().flex().justify_end().gap_2()
@@ -6191,14 +6206,14 @@ mod interaction_tests {
     };
 
     use gpui::{AppContext, Focusable, Modifiers, TestAppContext};
-    use peeker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
-    use peeker::domain::{ObjectId, ReviewResult};
-    use peeker::session::{AppState, ChangedFileResponse, FileDiffResponse};
-    use peeker::vcs::Snapshot;
+    use pecker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
+    use pecker::domain::{ObjectId, ReviewResult};
+    use pecker::session::{AppState, ChangedFileResponse, FileDiffResponse};
+    use pecker::vcs::Snapshot;
 
     use super::Review;
     use crate::model::{DiffRow, FileView};
-    use peeker::domain::DiffSide;
+    use pecker::domain::DiffSide;
 
     fn review_window<'a>(
         cx: &'a mut TestAppContext,
@@ -7120,10 +7135,10 @@ mod interaction_tests {
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.general_prompt(window, cx);
-                view.draft.anchor = Some(peeker::session::DraftAnchor {
+                view.draft.anchor = Some(pecker::session::DraftAnchor {
                     path: "missing.rs".into(),
                     commit_oid: None,
-                    side: peeker::domain::DiffSide::New,
+                    side: pecker::domain::DiffSide::New,
                     start_line: 1,
                     end_line: 1,
                     hunk_header: "@@ -1 +1 @@".into(),
@@ -7206,7 +7221,7 @@ mod interaction_tests {
         cx.simulate_click(button, Modifiers::none());
         assert_eq!(
             cx.opened_url().as_deref(),
-            Some("zed://file/repo/peeker/src/caf%C3%A9%20%231%3F.rs")
+            Some("zed://file/repo/pecker/src/caf%C3%A9%20%231%3F.rs")
         );
         cx.read(|cx| {
             let view = view.read(cx);
@@ -8113,7 +8128,7 @@ mod interaction_tests {
                 snapshot.commits = ["First change", "Second change"]
                     .into_iter()
                     .enumerate()
-                    .map(|(index, subject)| peeker::vcs::CommitSummary {
+                    .map(|(index, subject)| pecker::vcs::CommitSummary {
                         oid: ObjectId::parse(if index == 0 { "a" } else { "b" }.repeat(40))
                             .unwrap(),
                         gitbutler_change_id: None,
@@ -8381,18 +8396,18 @@ mod interaction_tests {
 
     fn saved_thread(view: &mut Review, line: u32, commit_oid: Option<String>) -> uuid::Uuid {
         let id = uuid::Uuid::now_v7();
-        view.draft.findings.push(peeker::session::DraftFinding {
+        view.draft.findings.push(pecker::session::DraftFinding {
             id: Some(id),
             thread_id: None,
             conversation: vec![],
-            intent: peeker::domain::FindingIntent::Feedback,
-            category: peeker::domain::FindingCategory::Other,
+            intent: pecker::domain::FindingIntent::Feedback,
+            category: pecker::domain::FindingCategory::Other,
             title: "Thread".into(),
             observation: "Why does this change?".into(),
             requested_change: "Why does this change?".into(),
-            anchor: Some(peeker::session::DraftAnchor {
+            anchor: Some(pecker::session::DraftAnchor {
                 path: "demo.rs".into(),
-                side: peeker::domain::DiffSide::New,
+                side: pecker::domain::DiffSide::New,
                 start_line: line,
                 end_line: line,
                 hunk_header: view.files[0].diff.patch.hunks[0].header.clone(),
@@ -8569,7 +8584,7 @@ mod interaction_tests {
         cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::none());
         cx.read(|cx| {
             let anchor = view.read(cx).draft.anchor.as_ref().unwrap();
-            assert_eq!(anchor.side, peeker::domain::DiffSide::Old);
+            assert_eq!(anchor.side, pecker::domain::DiffSide::Old);
             assert_eq!((anchor.start_line, anchor.end_line), (1, 5));
         });
     }
@@ -8585,7 +8600,7 @@ mod interaction_tests {
             assert_eq!(view.draft.findings.len(), 1, "{:?}", view.error);
             assert_eq!(
                 view.draft.findings[0].intent,
-                peeker::domain::FindingIntent::Feedback
+                pecker::domain::FindingIntent::Feedback
             );
             assert_eq!(
                 view.draft.findings[0].observation,

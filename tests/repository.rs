@@ -2,9 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use peeker::diff::PatchLineKind;
-use peeker::vcs::git::GitBackend;
-use peeker::vcs::{ReviewRequest, VcsBackend};
+use pecker::diff::PatchLineKind;
+use pecker::vcs::git::GitBackend;
+use pecker::vcs::{ReviewRequest, VcsBackend};
 use tempfile::TempDir;
 
 #[test]
@@ -54,7 +54,7 @@ fn round_identity_survives_amends_and_detects_branch_switches_and_unrelated_hist
     git(repository.path(), ["checkout", "--orphan", "unrelated"]);
     git(repository.path(), ["commit", "-m", "new root"]);
     let unrelated_tip =
-        peeker::domain::ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"]).trim())
+        pecker::domain::ObjectId::parse(git(repository.path(), ["rev-parse", "HEAD"]).trim())
             .unwrap();
     assert!(!GitBackend
         .shares_history(repository.path(), &original.range.tip_oid, &unrelated_tip)
@@ -125,10 +125,10 @@ fn rejects_an_unknown_revision_without_mutating_the_repository() {
 fn fixture_repository() -> TempDir {
     let directory = tempfile::tempdir().unwrap();
     git(directory.path(), ["init", "-b", "main"]);
-    git(directory.path(), ["config", "user.name", "Peeker Test"]);
+    git(directory.path(), ["config", "user.name", "Pecker Test"]);
     git(
         directory.path(),
-        ["config", "user.email", "peeker@example.test"],
+        ["config", "user.email", "pecker@example.test"],
     );
 
     fs::write(directory.path().join("demo.txt"), "one\ntwo\nfour\n").unwrap();

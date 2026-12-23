@@ -1,49 +1,49 @@
 ---
-name: peeker
-description: Review Git or GitButler changes in Peeker, address structured feedback, commit completed changes, and prepare evidence for continued review rounds.
+name: pecker
+description: Review Git or GitButler changes in Pecker, address structured feedback, commit completed changes, and prepare evidence for continued review rounds.
 metadata:
   version: 0.0.0
-  author: Peeker
+  author: Pecker
 ---
 
-# Peeker review skill
+# Pecker review skill
 
-Use Peeker when a user asks to inspect changes visually, review a Git range or GitButler branch, or collect structured feedback before continuing implementation.
+Use Pecker when a user asks to inspect changes visually, review a Git range or GitButler branch, or collect structured feedback before continuing implementation.
 
 ## Default: one-shot review
 
-Use Peeker's blocking one-shot workflow.
+Use Pecker's blocking one-shot workflow.
 
-Choose a unique temporary output path before launching Peeker. Do not write the result into the repository.
+Choose a unique temporary output path before launching Pecker. Do not write the result into the repository.
 
 GitButler branch:
 
 ```bash
-peeker <repository> --but <branch> --output <result.json>
+pecker <repository> --but <branch> --output <result.json>
 ```
 
 Ordinary Git range:
 
 ```bash
-peeker <repository> --base <revision> --head <revision> --output <result.json>
+pecker <repository> --base <revision> --head <revision> --output <result.json>
 ```
 
-Peeker blocks while the review window is open. Keep the process attached and wait for the user to submit or cancel; do not impose a short timeout and do not launch it as a detached process. After Peeker exits, consume the result as described below. Before removing the temporary output file, retain its `review_id`, finding IDs, and optional `round.session_id` and `round.journal_path`. Peeker saves its durable journal before writing the result; never remove that journal as transport cleanup.
+Pecker blocks while the review window is open. Keep the process attached and wait for the user to submit or cancel; do not impose a short timeout and do not launch it as a detached process. After Pecker exits, consume the result as described below. Before removing the temporary output file, retain its `review_id`, finding IDs, and optional `round.session_id` and `round.journal_path`. Pecker saves its durable journal before writing the result; never remove that journal as transport cleanup.
 
 ## Task context, evidence, and coverage
 
 When useful task or ticket text is available, save it to a temporary UTF-8 file and pass `--context <task.md>`. Include the requested outcome and acceptance criteria. Use `--persist-drafts` when the user wants local draft recovery; submitted journals are durable regardless of that flag.
 
-Use finding `evidence`, `acceptance_criteria`, result `context`, and `coverage` to guide implementation and verification. Viewed files are not necessarily reviewed. Recorded check results are reviewer-supplied evidence; Peeker does not run commands. Investigate failure scenarios and uncertainties rather than treating review submission or a confidence label as approval.
+Use finding `evidence`, `acceptance_criteria`, result `context`, and `coverage` to guide implementation and verification. Viewed files are not necessarily reviewed. Recorded check results are reviewer-supplied evidence; Pecker does not run commands. Investigate failure scenarios and uncertainties rather than treating review submission or a confidence label as approval.
 
 ## Consume the result
 
 - Exit code `0` means the user submitted the review. Read the JSON file and action every finding.
 - Exit code `2` means the user cancelled. Do not infer approval or feedback.
-- Any other non-zero exit means Peeker failed. Report the diagnostic rather than claiming a review occurred.
+- Any other non-zero exit means Pecker failed. Report the diagnostic rather than claiming a review occurred.
 - Confirm the JSON `decision` agrees with the exit code before acting on it. Preserve a journal reported on stderr after cancellation or failure; an interrupted round can contain a snapshot and receipts without a submitted result.
 - Treat each finding's `observation` and `requested_change` as one feedback message when their text is identical.
-- Native findings may include a stable `thread_id` and a `conversation` of reviewer and agent messages. Read the whole conversation and act on the latest unanswered reviewer feedback. Finding IDs belong to a particular review round; use that current `finding_id` in resolution receipts, while `thread_id` connects the conversation across rounds. Return your direct reply through the resolution receipt’s `explanation`; Peeker shows only that text in the conversation. Keep it concise and addressed to the reviewer. Put command output in `checks`, implementation bookkeeping in the structured fields, and follow-up steps in `next_action`; those remain in Round details. A proposed fix or answer does not resolve the conversation: only the reviewer closes or reopens it.
+- Native findings may include a stable `thread_id` and a `conversation` of reviewer and agent messages. Read the whole conversation and act on the latest unanswered reviewer feedback. Finding IDs belong to a particular review round; use that current `finding_id` in resolution receipts, while `thread_id` connects the conversation across rounds. Return your direct reply through the resolution receipt’s `explanation`; Pecker shows only that text in the conversation. Keep it concise and addressed to the reviewer. Put command output in `checks`, implementation bookkeeping in the structured fields, and follow-up steps in `next_action`; those remain in Round details. A proposed fix or answer does not resolve the conversation: only the reviewer closes or reopens it.
 - Preserve anchors, file paths, line ranges, and finding IDs while implementing feedback. New native reviews use the single intent `feedback`; infer whether each message requests a change, asks a question, or does both from its text and context. Do not require the reviewer to classify it. Legacy intent and category values remain readable as context.
 - For every feedback message that asks a question, including legacy findings with intent `question`, investigate it and include a direct, clearly labeled answer in the final response. State any remaining uncertainty and the evidence needed to resolve it. Do not silently treat a question as a code-change request; only change code when the finding explicitly requests a change or the answer confirms a defect that should be fixed.
 - For feedback requesting changes, implement or otherwise action the requested change and summarize the outcome; a separate question-and-answer response is not required.
@@ -82,8 +82,8 @@ For a submitted result with `round` metadata, retain the original finding UUIDs 
 Resolve the current committed snapshot using the same repository and branch after completing the work and following the commit rules below:
 
 ```bash
-peeker <repository> --but <branch> --continue <journal-path> --dry-run
-peeker round-schemas --kind agent-resolutions
+pecker <repository> --but <branch> --continue <journal-path> --dry-run
+pecker round-schemas --kind agent-resolutions
 ```
 
 For ordinary Git, replace `--but <branch>` with the original `--base <revision> --head <revision>` arguments. The dry run validates the continuation without saving a new round. Copy its `round.proposed_snapshot` exactly. Keep the prior submitted `review_id` as the receipt's `source_review_id`; the dry run's review ID belongs to a prospective round and must not replace it.
@@ -102,10 +102,10 @@ If work remains blocked, record the reason and next action against the current c
 
 ## Continue a review when requested
 
-When the user requests a recheck or a review loop, reopen Peeker with the durable journal and prepared receipt:
+When the user requests a recheck or a review loop, reopen Pecker with the durable journal and prepared receipt:
 
 ```bash
-peeker <repository> --but <branch> --continue <journal-path> \
+pecker <repository> --but <branch> --continue <journal-path> \
   --resolutions <agent-resolutions.json> --output <next-result.json>
 ```
 
@@ -125,4 +125,4 @@ Follow the repository's version-control instructions. Use GitButler (`but`) in G
 
 Do not commit on the strength of a cancelled or failed review, or while findings or required checks remain unresolved. Report the blocker instead. In the final response, include the commit identifier and validation outcome, along with any required answers to review questions. Do not push or open a pull request unless requested.
 
-Use `peeker schema` for the result contract, `peeker round-schemas --kind agent-resolutions` or `--kind session-journal` for round contracts, and `peeker --help` for current command options.
+Use `pecker schema` for the result contract, `pecker round-schemas --kind agent-resolutions` or `--kind session-journal` for round contracts, and `pecker --help` for current command options.

@@ -1,4 +1,4 @@
-use peeker::domain::*;
+use pecker::domain::*;
 use uuid::Uuid;
 
 #[test]
@@ -43,7 +43,7 @@ fn payload_quality_gates_report_precise_paths() {
 
 #[test]
 fn checked_in_schema_matches_the_rust_contract() {
-    let generated = serde_json::to_string_pretty(&peeker::review_result_schema()).unwrap();
+    let generated = serde_json::to_string_pretty(&pecker::review_result_schema()).unwrap();
     let checked_in = include_str!("../schema/review-result-v1.schema.json").trim();
     assert_eq!(generated, checked_in);
 }
@@ -114,7 +114,7 @@ fn valid_result() -> ReviewResult {
         review_id: Uuid::parse_str("0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2").unwrap(),
         decision: Decision::Submit,
         repository: RepositorySnapshot {
-            worktree: "/repo/peeker".to_owned(),
+            worktree: "/repo/pecker".to_owned(),
             object_format: ObjectFormat::Sha1,
         },
         vcs: VcsSnapshot::GitButler {
@@ -192,13 +192,13 @@ fn oid(character: char) -> ObjectId {
 #[test]
 fn unclassified_feedback_round_trips_without_guessing_its_intent() {
     let mut result = valid_result();
-    result.findings[0].intent = peeker::domain::FindingIntent::Feedback;
+    result.findings[0].intent = pecker::domain::FindingIntent::Feedback;
     result.findings[0].observation = "Why does cancellation retry? Keep it cancellable.".into();
     result.findings[0].requested_change = result.findings[0].observation.clone();
     result.findings[0].thread_id = Some(Uuid::now_v7());
-    result.findings[0].conversation = vec![peeker::domain::ThreadMessage {
+    result.findings[0].conversation = vec![pecker::domain::ThreadMessage {
         id: Uuid::now_v7(),
-        author: peeker::domain::ThreadAuthor::Reviewer,
+        author: pecker::domain::ThreadAuthor::Reviewer,
         body: result.findings[0].observation.clone(),
         source: None,
         resolved: None,

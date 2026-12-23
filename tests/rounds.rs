@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use peeker::domain::{Decision, FindingIntent, ReviewResult};
-use peeker::rounds::*;
-use peeker::vcs::Snapshot;
+use pecker::domain::{Decision, FindingIntent, ReviewResult};
+use pecker::rounds::*;
+use pecker::vcs::Snapshot;
 use uuid::Uuid;
 
 struct Session {
@@ -56,7 +56,7 @@ impl Session {
     fn snapshot(&self, tip: char) -> Snapshot {
         let mut snapshot = self.round.journal.rounds[0].snapshot.clone();
         snapshot.range.tip_oid =
-            peeker::domain::ObjectId::parse(tip.to_string().repeat(40)).unwrap();
+            pecker::domain::ObjectId::parse(tip.to_string().repeat(40)).unwrap();
         snapshot
     }
 
@@ -119,10 +119,10 @@ fn continued_conversations_keep_a_stable_thread_without_reusing_finding_ids() {
     result.findings[0].thread_id = Some(session.first.findings[0].id);
     result.findings[0].id = Uuid::now_v7();
     result.findings[0].anchor = None;
-    result.findings[0].kind = peeker::domain::FindingKind::General;
-    result.findings[0].conversation = vec![peeker::domain::ThreadMessage {
+    result.findings[0].kind = pecker::domain::FindingKind::General;
+    result.findings[0].conversation = vec![pecker::domain::ThreadMessage {
         id: Uuid::now_v7(),
-        author: peeker::domain::ThreadAuthor::Reviewer,
+        author: pecker::domain::ThreadAuthor::Reviewer,
         body: "Please verify the closed connection case as well.".into(),
         source: None,
         resolved: None,
@@ -235,13 +235,13 @@ fn imports_reject_wrong_identity_unknown_duplicate_and_stale_evidence() {
         |receipt| receipt.findings.push(receipt.findings[0].clone()),
         |receipt| {
             receipt.findings[0].checks[0].revision_oid =
-                peeker::domain::ObjectId::parse("e".repeat(40)).unwrap()
+                pecker::domain::ObjectId::parse("e".repeat(40)).unwrap()
         },
         |receipt| receipt.findings[0].explanation.clear(),
         |receipt| receipt.findings[0].checks[0].output.clear(),
         |receipt| {
             receipt.findings[0].commit_oids =
-                vec![peeker::domain::ObjectId::parse("f".repeat(40)).unwrap()]
+                vec![pecker::domain::ObjectId::parse("f".repeat(40)).unwrap()]
         },
     ] {
         let mut receipt = original.clone();
@@ -282,7 +282,7 @@ fn continuation_checks_repository_branch_and_backend() {
     )
     .is_err());
     let mut snapshot = session.snapshot('d');
-    snapshot.vcs = peeker::domain::VcsSnapshot::Git;
+    snapshot.vcs = pecker::domain::VcsSnapshot::Git;
     assert!(plan_round(
         session.storage.path(),
         snapshot,
@@ -480,7 +480,7 @@ fn working_tree_evidence_remains_explicit_and_questions_need_an_answer() {
 
 #[test]
 fn checked_in_round_schemas_match_the_rust_contract() {
-    use peeker::cli::RoundSchema;
+    use pecker::cli::RoundSchema;
     for (kind, checked_in) in [
         (
             RoundSchema::AgentResolutions,

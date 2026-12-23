@@ -4,8 +4,8 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { collectCodeMatches } from "@/code-search"
 
-const ALL_MATCHES = "peeker-code-matches"
-const ACTIVE_MATCH = "peeker-code-active"
+const ALL_MATCHES = "pecker-code-matches"
+const ACTIVE_MATCH = "pecker-code-active"
 // Vite's CSS optimizer does not yet recognize the standard ::highlight selector.
 const HIGHLIGHT_STYLES = `
   ::highlight(${ALL_MATCHES}) { color: var(--foreground); background: color-mix(in srgb, var(--accent-emphasis) 35%, var(--background)); }

@@ -166,11 +166,11 @@ pub fn default_session_directory() -> io::Result<PathBuf> {
     if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         let state = PathBuf::from(state);
         if state.is_absolute() {
-            return Ok(state.join("peeker/sessions"));
+            return Ok(state.join("pecker/sessions"));
         }
     }
     std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/state/peeker/sessions"))
+        .map(|home| PathBuf::from(home).join(".local/state/pecker/sessions"))
         .ok_or_else(|| invalid("set HOME or XDG_STATE_HOME to store review sessions"))
 }
 
@@ -676,7 +676,7 @@ pub fn write_atomic(path: &Path, value: &impl Serialize) -> io::Result<()> {
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let temporary = parent.join(format!(".peeker-{}.tmp", Uuid::now_v7()));
+    let temporary = parent.join(format!(".pecker-{}.tmp", Uuid::now_v7()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .create_new(true)
