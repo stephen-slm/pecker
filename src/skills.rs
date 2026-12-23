@@ -88,7 +88,10 @@ fn install_skills_in(
     env_var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> io::Result<Vec<SkillInstallation>> {
     let agents = if requested.is_empty() {
-        vec![detect_agent(&env_var).unwrap_or(SkillAgent::AgentSkills)]
+        vec![
+            detect_agent(&env_var).unwrap_or(SkillAgent::AgentSkills),
+            SkillAgent::ClaudeCode,
+        ]
     } else {
         requested.to_vec()
     };
@@ -204,9 +207,11 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(installations.len(), 1);
+        assert_eq!(installations.len(), 2);
         assert_eq!(installations[0].agent, SkillAgent::Codex);
         assert!(installations[0].path.ends_with(".codex/skills/peeker"));
+        assert_eq!(installations[1].agent, SkillAgent::ClaudeCode);
+        assert!(installations[1].path.ends_with(".claude/skills/peeker"));
     }
 
     #[test]
@@ -216,5 +221,22 @@ mod tests {
 
         assert_eq!(installations[0].agent, SkillAgent::AgentSkills);
         assert!(installations[0].path.ends_with(".agents/skills/peeker"));
+        assert_eq!(installations.len(), 2);
+        assert_eq!(installations[1].agent, SkillAgent::ClaudeCode);
+    }
+
+    #[test]
+    fn detected_claude_installs_once_and_explicit_agents_stay_selective() {
+        let home = tempfile::tempdir().unwrap();
+        let detected = install_skills_in(home.path(), &[], |name| {
+            (name == "CLAUDE_CODE").then(|| OsString::from("1"))
+        })
+        .unwrap();
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].agent, SkillAgent::ClaudeCode);
+        assert!(detected[0].path.join("SKILL.md").exists());
+        let explicit = install_skills_in(home.path(), &[SkillAgent::Codex], |_| None).unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].agent, SkillAgent::Codex);
     }
 }

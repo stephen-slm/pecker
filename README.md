@@ -161,10 +161,13 @@ Install Peeker's embedded, versioned skill using the shared Agent Skills format:
 peeker --skills --install
 ```
 
-When Peeker detects the invoking agent, it installs directly into that agent's global skills directory. Otherwise, it uses `~/.agents/skills/peeker`. Select one or more agents explicitly with repeatable flags:
+The default install sets up both the detected agent and global Claude Code (`~/.claude/skills/peeker/SKILL.md`). If no agent is detected, it installs the shared Agent Skills format in `~/.agents/skills/peeker` alongside Claude. Running from Claude installs its skill once. Select only the agents you want explicitly with repeatable flags:
 
 ```bash
 peeker --skills --install --agent codex --agent claude-code
+
+# Only install the global Claude skill
+peeker --skills --install --agent claude
 ```
 
 Run `peeker --help` for the complete list of supported agent names. The command safely refreshes an existing Peeker skill and prints the `SKILL.md` path that the current session can read immediately. Native reviews use a single Feedback type. The skill requires agents to infer questions and change requests from the feedback text, investigate questions, and answer them directly. Legacy typed findings remain readable.

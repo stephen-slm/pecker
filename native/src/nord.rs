@@ -12,8 +12,11 @@ pub const BORDER_SUBTLE: u32 = 0x4d535e;
 pub const ACCENT: u32 = 0x88c0d0;
 pub const ADDED: u32 = 0xa3be8c;
 pub const REMOVED: u32 = 0xbf616a;
-pub const ADDED_BG: u32 = 0x434d4e;
-pub const REMOVED_BG: u32 = 0x483c48;
+// Equal-lightness soft fills from GitButler's palette_colors at 69dbd9342ad0.
+pub const ADDED_BG: u32 = 0x454e50;
+pub const REMOVED_BG: u32 = 0x4f4753;
+pub const ADDED_ON_SOFT: u32 = 0xaec49f;
+pub const REMOVED_ON_SOFT: u32 = 0xcfb2bd;
 pub const KEYWORD: u32 = 0xb692b0;
 pub const FUNCTION: u32 = 0x81a1c1;
 pub const TYPE: u32 = 0xebcb8b;

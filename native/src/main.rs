@@ -1,10 +1,18 @@
+#![deny(clippy::disallowed_methods)]
+
+mod activity;
+mod ayu;
+mod context;
 mod file_icons;
 mod light;
 mod model;
 mod native_app;
 mod navigation;
 mod nord;
+mod persistence;
 mod presentation;
+mod scope_cache;
+mod search;
 mod syntax;
 mod threads;
 mod ui;

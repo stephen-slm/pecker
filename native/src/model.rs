@@ -15,7 +15,9 @@ pub enum Appearance {
     #[default]
     System,
     Light,
-    Dark,
+    #[serde(alias = "dark")]
+    Nord,
+    Ayu,
 }
 
 impl Appearance {
@@ -23,7 +25,46 @@ impl Appearance {
         match self {
             Self::System => system_light,
             Self::Light => true,
-            Self::Dark => false,
+            Self::Nord | Self::Ayu => false,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Nord => "Nord",
+            Self::Ayu => "Ayu",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorTheme {
+    Nord,
+    Ayu,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneLayout {
+    #[default]
+    Both,
+    Navigation,
+    Code,
+    Top,
+}
+
+impl PaneLayout {
+    pub const ALL: [Self; 4] = [Self::Both, Self::Navigation, Self::Code, Self::Top];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Navigation and code",
+            Self::Navigation => "Navigation only",
+            Self::Code => "Code only",
+            Self::Top => "Navigation on top",
         }
     }
 }
@@ -36,10 +77,13 @@ pub struct Preferences {
     pub appearance: Option<Appearance>,
     pub split: bool,
     pub wrap: bool,
+    pub word_highlights: bool,
     pub persist_drafts: bool,
     pub sidebar_width: f32,
     pub files_width: f32,
     pub navigation_height: f32,
+    pub pane_layout: PaneLayout,
+    pub top_navigation_height: f32,
 }
 
 impl Default for Preferences {
@@ -49,10 +93,13 @@ impl Default for Preferences {
             appearance: Some(Appearance::System),
             split: false,
             wrap: true,
+            word_highlights: true,
             persist_drafts: false,
             sidebar_width: 340.,
             files_width: 300.,
             navigation_height: 360.,
+            pane_layout: PaneLayout::Both,
+            top_navigation_height: 220.,
         }
     }
 }
@@ -62,8 +109,18 @@ impl Preferences {
         self.appearance.unwrap_or(if self.light {
             Appearance::Light
         } else {
-            Appearance::Dark
+            Appearance::Nord
         })
+    }
+
+    pub fn color_theme(&self) -> ColorTheme {
+        match self.appearance() {
+            Appearance::Light => ColorTheme::Light,
+            Appearance::Nord => ColorTheme::Nord,
+            Appearance::Ayu => ColorTheme::Ayu,
+            Appearance::System if self.light => ColorTheme::Light,
+            Appearance::System => ColorTheme::Nord,
+        }
     }
 }
 
@@ -84,6 +141,7 @@ pub struct Draft {
     pub confidence: usize,
 }
 
+#[derive(Clone)]
 pub struct Store {
     directory: PathBuf,
     review_key: String,
@@ -169,28 +227,32 @@ impl Store {
             .truncate(false)
             .open(path.with_extension("lock"))?;
         fs2::FileExt::lock_exclusive(&lock)?;
-        let mut merged = self
-            .read::<crate::threads::Thread>(&name)?
-            .unwrap_or_else(|| thread.clone());
-        let new_messages: Vec<_> = thread
-            .messages
-            .iter()
-            .filter(|message| !merged.messages.iter().any(|saved| saved.id == message.id))
-            .collect();
-        if merged.resolved()
-            && new_messages
+        let existing = self.read::<crate::threads::Thread>(&name)?;
+        let previous_messages = existing.as_ref().map(|saved| saved.messages.clone());
+        let mut merged = existing.unwrap_or_else(|| thread.clone());
+        if merged.resolved() {
+            let known: std::collections::HashSet<_> =
+                merged.messages.iter().map(|message| message.id).collect();
+            let mut reviewer_reply = false;
+            let mut reopened = false;
+            for message in thread
+                .messages
                 .iter()
-                .any(|message| message.author == peeker::domain::ThreadAuthor::Reviewer)
-            && !new_messages
-                .iter()
-                .any(|message| message.resolved == Some(false))
-        {
-            anyhow::bail!(
-                "This thread was resolved in another session. Reopen it before replying."
-            );
+                .filter(|message| !known.contains(&message.id))
+            {
+                reviewer_reply |= message.author == peeker::domain::ThreadAuthor::Reviewer;
+                reopened |= message.resolved == Some(false);
+            }
+            if reviewer_reply && !reopened {
+                anyhow::bail!(
+                    "This thread was resolved in another session. Reopen it before replying."
+                );
+            }
         }
         merged.merge(thread);
-        self.write(&name, &merged)?;
+        if previous_messages.as_ref() != Some(&merged.messages) {
+            self.write(&name, &merged)?;
+        }
         Ok(merged)
     }
 
@@ -305,20 +367,36 @@ pub fn prepare_files(files: Vec<FileDiffResponse>) -> Vec<FileView> {
     if workers <= 1 {
         return files.into_iter().map(FileView::new).collect();
     }
-    let chunk_size = files.len().div_ceil(workers);
-    let mut remaining = files.into_iter();
-    std::thread::scope(|scope| {
+    // Hand out files one at a time instead of fixed chunks: highlighting cost
+    // scales with file size, so static chunking lets one large file strand its
+    // worker while others idle. The lock is held only to pop the next index.
+    let queue = std::sync::Mutex::new(files.into_iter().enumerate());
+    let mut prepared: Vec<(usize, FileView)> = std::thread::scope(|scope| {
         let tasks = (0..workers)
             .map(|_| {
-                let chunk: Vec<_> = remaining.by_ref().take(chunk_size).collect();
-                scope.spawn(move || chunk.into_iter().map(FileView::new).collect::<Vec<_>>())
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let next = queue
+                            .lock()
+                            .expect("diff preparation queue poisoned")
+                            .next();
+                        match next {
+                            Some((index, file)) => out.push((index, FileView::new(file))),
+                            None => break,
+                        }
+                    }
+                    out
+                })
             })
             .collect::<Vec<_>>();
         tasks
             .into_iter()
             .flat_map(|task| task.join().expect("diff preparation worker panicked"))
             .collect()
-    })
+    });
+    prepared.sort_by_key(|(index, _)| *index);
+    prepared.into_iter().map(|(_, file)| file).collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -665,6 +743,68 @@ mod tests {
         assert_eq!(restored.appearance(), Appearance::System);
         assert!(restored.appearance().is_light(true));
         assert!(!restored.appearance().is_light(false));
+    }
+
+    #[test]
+    fn word_highlights_default_on_for_existing_preferences_and_round_trip_disabled() {
+        let existing: Preferences = serde_json::from_str(r#"{"wrap":false}"#).unwrap();
+        assert!(existing.word_highlights);
+        assert!(!existing.wrap);
+        let disabled = Preferences {
+            word_highlights: false,
+            ..Default::default()
+        };
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.word_highlights);
+    }
+
+    #[test]
+    fn legacy_dark_appearance_maps_to_nord() {
+        let preferences: Preferences =
+            serde_json::from_str(r#"{"appearance":"dark","light":false}"#).unwrap();
+        assert_eq!(preferences.appearance(), Appearance::Nord);
+        assert_eq!(preferences.color_theme(), ColorTheme::Nord);
+    }
+
+    #[test]
+    fn named_themes_survive_reopening_the_preferences_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let result: peeker::domain::ReviewResult =
+            serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
+                .unwrap();
+        let snapshot = Snapshot {
+            repository: result.repository,
+            vcs: result.vcs,
+            range: result.range,
+            commits: vec![],
+            warnings: vec![],
+        };
+        for (appearance, theme) in [
+            (Appearance::Nord, ColorTheme::Nord),
+            (Appearance::Ayu, ColorTheme::Ayu),
+            (Appearance::Light, ColorTheme::Light),
+        ] {
+            let store = Store::at(directory.path().into(), &snapshot, "feature");
+            store
+                .save_preferences(&Preferences {
+                    appearance: Some(appearance),
+                    ..Default::default()
+                })
+                .unwrap();
+            let reopened = Store::at(directory.path().into(), &snapshot, "other-branch");
+            let restored = reopened.preferences().unwrap();
+            assert_eq!(restored.appearance(), appearance);
+            assert_eq!(restored.color_theme(), theme);
+            assert_eq!(
+                restored.appearance().is_light(true),
+                theme == ColorTheme::Light
+            );
+            assert_eq!(
+                restored.appearance().is_light(false),
+                theme == ColorTheme::Light
+            );
+        }
     }
 
     #[test]
@@ -1151,64 +1291,13 @@ pub fn word_change(
     side: peeker::domain::DiffSide,
     number: u32,
 ) -> Option<std::ops::Range<usize>> {
-    let mut index = 0;
-    while index < hunk.lines.len() {
-        if !matches!(
-            hunk.lines[index].kind,
-            PatchLineKind::Addition | PatchLineKind::Deletion
-        ) {
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < hunk.lines.len()
-            && matches!(
-                hunk.lines[index].kind,
-                PatchLineKind::Addition | PatchLineKind::Deletion
-            )
-        {
-            index += 1;
-        }
-        let old: Vec<_> = hunk.lines[start..index]
-            .iter()
-            .filter(|line| line.kind == PatchLineKind::Deletion)
-            .collect();
-        let new: Vec<_> = hunk.lines[start..index]
-            .iter()
-            .filter(|line| line.kind == PatchLineKind::Addition)
-            .collect();
-        let position = match side {
-            peeker::domain::DiffSide::Old => {
-                old.iter().position(|line| line.old_line == Some(number))
-            }
-            peeker::domain::DiffSide::New => {
-                new.iter().position(|line| line.new_line == Some(number))
-            }
-        };
-        if let Some(position) = position {
-            let old = &old.get(position)?.content;
-            let new = &new.get(position)?.content;
-            let prefix: usize = old
-                .chars()
-                .zip(new.chars())
-                .take_while(|(old, new)| old == new)
-                .map(|(ch, _)| ch.len_utf8())
-                .sum();
-            let suffix: usize = old[prefix..]
-                .chars()
-                .rev()
-                .zip(new[prefix..].chars().rev())
-                .take_while(|(old, new)| old == new)
-                .map(|(ch, _)| ch.len_utf8())
-                .sum();
-            let end = match side {
-                peeker::domain::DiffSide::Old => old.len(),
-                peeker::domain::DiffSide::New => new.len(),
-            } - suffix;
-            return (prefix < end).then_some(prefix..end);
-        }
-    }
-    None
+    let patch = peeker::diff::FilePatch {
+        binary: false,
+        hunks: vec![hunk.clone()],
+    };
+    let changes = word_changes(&patch);
+    let ranges = changes.get(&(side == peeker::domain::DiffSide::Old, number))?;
+    Some(ranges.first()?.start..ranges.last()?.end)
 }
 
 #[cfg(test)]
@@ -1233,7 +1322,7 @@ mod presentation_tests {
     }
 
     #[test]
-    fn parallel_preparation_keeps_file_order_and_both_themes_identical() {
+    fn parallel_preparation_keeps_file_order_and_all_themes_identical() {
         let files: Vec<_> = (0..19).map(|index| {
             file(&format!("src/file-{index}.rs"), &format!(
                 "@@ -1,3 +1,3 @@\n /* comment\n  * continued */\n-let café = {index};\n+let coffee = {};\n", index + 1
@@ -1256,6 +1345,7 @@ mod presentation_tests {
                 let parallel = &parallel.presentation.lines[key];
                 assert_eq!(serial.text, parallel.text);
                 assert_eq!(serial.dark, parallel.dark);
+                assert_eq!(serial.ayu, parallel.ayu);
                 assert_eq!(serial.light, parallel.light);
             }
         }
@@ -1358,8 +1448,8 @@ mod presentation_tests {
         let patch = parse_unified_patch("@@ -1 +1 @@\n-let café = 1;\n+let coffee = 1;\n").unwrap();
         let old = word_change(&patch.hunks[0], DiffSide::Old, 1).unwrap();
         let new = word_change(&patch.hunks[0], DiffSide::New, 1).unwrap();
-        assert_eq!(&patch.hunks[0].lines[0].content[old], "afé");
-        assert_eq!(&patch.hunks[0].lines[1].content[new], "offee");
+        assert_eq!(&patch.hunks[0].lines[0].content[old], "café");
+        assert_eq!(&patch.hunks[0].lines[1].content[new], "coffee");
     }
 }
 
@@ -1419,7 +1509,21 @@ mod scroll_profile {
             "{} files: Git {git:?}; serial preparation {before:?}; parallel preparation {after:?}",
             serial.len()
         );
-        black_box(parallel);
+        let mut cache = crate::scope_cache::ScopeCache::default();
+        eprintln!(
+            "estimated scope cache weight: {} KiB",
+            crate::scope_cache::estimated_bytes(&parallel) / 1024
+        );
+        cache.insert(None, parallel);
+        let started = Instant::now();
+        let restored = cache.take(None);
+        let elapsed = started.elapsed();
+        if restored.is_some() {
+            eprintln!("cached scope restoration {elapsed:?} (before UI row rebuilding)");
+        } else {
+            eprintln!("scope exceeds the cache budget");
+        }
+        black_box(restored);
     }
 
     #[test]
@@ -1481,62 +1585,227 @@ mod scroll_profile {
     }
 }
 
-pub fn word_changes(
-    patch: &peeker::diff::FilePatch,
-) -> BTreeMap<(bool, u32), std::ops::Range<usize>> {
-    let mut result = BTreeMap::new();
-    for hunk in &patch.hunks {
-        let mut index = 0;
-        while index < hunk.lines.len() {
-            if !matches!(
-                hunk.lines[index].kind,
-                PatchLineKind::Addition | PatchLineKind::Deletion
-            ) {
-                index += 1;
+struct WordToken<'a> {
+    text: &'a str,
+    line: u32,
+    range: std::ops::Range<usize>,
+}
+
+fn word_tokens<'a>(lines: &[&'a peeker::diff::PatchLine], old: bool) -> Vec<WordToken<'a>> {
+    let mut tokens = Vec::new();
+    for line in lines {
+        if line.kind
+            != if old {
+                PatchLineKind::Deletion
+            } else {
+                PatchLineKind::Addition
+            }
+        {
+            continue;
+        }
+        let Some(number) = (if old { line.old_line } else { line.new_line }) else {
+            continue;
+        };
+        let mut chars = line.content.char_indices().peekable();
+        while let Some((start, ch)) = chars.next() {
+            if ch.is_whitespace() {
                 continue;
             }
-            let start = index;
-            while index < hunk.lines.len()
-                && matches!(
-                    hunk.lines[index].kind,
-                    PatchLineKind::Addition | PatchLineKind::Deletion
-                )
-            {
-                index += 1;
+            let mut end = start + ch.len_utf8();
+            if ch.is_alphanumeric() || ch == '_' {
+                while let Some(&(index, next)) = chars.peek() {
+                    if !next.is_alphanumeric() && next != '_' {
+                        break;
+                    }
+                    end = index + next.len_utf8();
+                    chars.next();
+                }
             }
-            let old = hunk.lines[start..index]
+            tokens.push(WordToken {
+                text: &line.content[start..end],
+                line: number,
+                range: start..end,
+            });
+        }
+    }
+    tokens
+}
+
+// Align whole change blocks so reflow and inserted lines don't shift subsequent matches.
+// Ignore whitespace for alignment; line backgrounds still show whitespace-only edits.
+pub fn word_changes(
+    patch: &peeker::diff::FilePatch,
+) -> BTreeMap<(bool, u32), Vec<std::ops::Range<usize>>> {
+    const MAX_ALIGNMENT_CELLS: usize = 250_000;
+    let mut result: BTreeMap<_, Vec<std::ops::Range<usize>>> = BTreeMap::new();
+    for hunk in &patch.hunks {
+        let lines: Vec<_> = hunk
+            .lines
+            .iter()
+            .filter(|line| line.kind != PatchLineKind::NoNewlineMarker)
+            .collect();
+        for block in lines
+            .split(|line| !matches!(line.kind, PatchLineKind::Addition | PatchLineKind::Deletion))
+        {
+            let old = word_tokens(block, true);
+            let new = word_tokens(block, false);
+            let prefix = old
                 .iter()
-                .filter(|line| line.kind == PatchLineKind::Deletion);
-            let new = hunk.lines[start..index]
+                .zip(&new)
+                .take_while(|(a, b)| a.text == b.text)
+                .count();
+            let suffix = old[prefix..]
                 .iter()
-                .filter(|line| line.kind == PatchLineKind::Addition);
-            for (old, new) in old.zip(new) {
-                let prefix: usize = old
-                    .content
-                    .chars()
-                    .zip(new.content.chars())
-                    .take_while(|(old, new)| old == new)
-                    .map(|(ch, _)| ch.len_utf8())
-                    .sum();
-                let suffix: usize = old.content[prefix..]
-                    .chars()
-                    .rev()
-                    .zip(new.content[prefix..].chars().rev())
-                    .take_while(|(old, new)| old == new)
-                    .map(|(ch, _)| ch.len_utf8())
-                    .sum();
-                for (is_old, line, number) in
-                    [(true, old, old.old_line), (false, new, new.new_line)]
-                {
-                    let end = line.content.len() - suffix;
-                    if prefix < end
-                        && let Some(number) = number
+                .rev()
+                .zip(new[prefix..].iter().rev())
+                .take_while(|(a, b)| a.text == b.text)
+                .count();
+            let old = &old[prefix..old.len() - suffix];
+            let new = &new[prefix..new.len() - suffix];
+            let mut old_changed = vec![true; old.len()];
+            let mut new_changed = vec![true; new.len()];
+            let width = new.len() + 1;
+            // Bound quadratic work on generated/minified files, retaining prefix/suffix matches.
+            if (old.len() + 1).saturating_mul(width) <= MAX_ALIGNMENT_CELLS {
+                let mut lengths = vec![0u32; (old.len() + 1) * width];
+                for i in (0..old.len()).rev() {
+                    for j in (0..new.len()).rev() {
+                        lengths[i * width + j] = if old[i].text == new[j].text {
+                            1 + lengths[(i + 1) * width + j + 1]
+                        } else {
+                            lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+                        };
+                    }
+                }
+                let (mut i, mut j) = (0, 0);
+                while i < old.len() && j < new.len() {
+                    if old[i].text == new[j].text {
+                        old_changed[i] = false;
+                        new_changed[j] = false;
+                        i += 1;
+                        j += 1;
+                    } else if lengths[(i + 1) * width + j] >= lengths[i * width + j + 1] {
+                        i += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            for (is_old, tokens, changed) in [(true, old, old_changed), (false, new, new_changed)] {
+                for (token, changed) in tokens.iter().zip(changed) {
+                    if !changed {
+                        continue;
+                    }
+                    let ranges = result.entry((is_old, token.line)).or_default();
+                    if let Some(last) = ranges
+                        .last_mut()
+                        .filter(|range| range.end == token.range.start)
                     {
-                        result.insert((is_old, number), prefix..end);
+                        last.end = token.range.end;
+                    } else {
+                        ranges.push(token.range.clone());
                     }
                 }
             }
         }
     }
     result
+}
+
+#[cfg(test)]
+mod word_change_tests {
+    use super::*;
+    use peeker::diff::parse_unified_patch;
+
+    fn changed_text(patch: &peeker::diff::FilePatch, old: bool, number: u32) -> Vec<String> {
+        let changes = word_changes(patch);
+        let line = patch
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .find(|line| if old { line.old_line } else { line.new_line } == Some(number))
+            .unwrap();
+        changes
+            .get(&(old, number))
+            .into_iter()
+            .flatten()
+            .map(|range| line.content[range.clone()].to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn separates_multiple_edits_and_preserves_the_middle_of_the_line() {
+        let patch = parse_unified_patch("@@ -1 +1 @@\n-let red = keep(3);\n+let blue = keep(4);\n")
+            .unwrap();
+        assert_eq!(changed_text(&patch, true, 1), ["red", "3"]);
+        assert_eq!(changed_text(&patch, false, 1), ["blue", "4"]);
+    }
+
+    #[test]
+    fn aligns_tokens_across_joined_and_split_lines() {
+        let joined =
+            parse_unified_patch("@@ -1,2 +1 @@\n-call(alpha,\n-    beta);\n+call(alpha, gamma);\n")
+                .unwrap();
+        assert!(changed_text(&joined, true, 1).is_empty());
+        assert_eq!(changed_text(&joined, true, 2), ["beta"]);
+        assert_eq!(changed_text(&joined, false, 1), ["gamma"]);
+        let split =
+            parse_unified_patch("@@ -1 +1,2 @@\n-call(alpha, beta);\n+call(alpha,\n+    gamma);\n")
+                .unwrap();
+        assert!(changed_text(&split, false, 1).is_empty());
+        assert_eq!(changed_text(&split, false, 2), ["gamma"]);
+    }
+
+    #[test]
+    fn inserted_lines_do_not_shift_unchanged_matches() {
+        let patch = parse_unified_patch(
+            "@@ -1,2 +1,3 @@\n-first();\n-second();\n+inserted();\n+first();\n+second();\n",
+        )
+        .unwrap();
+        assert!(changed_text(&patch, true, 1).is_empty());
+        assert!(changed_text(&patch, true, 2).is_empty());
+        assert_eq!(changed_text(&patch, false, 1), ["inserted();"]);
+        assert!(changed_text(&patch, false, 2).is_empty());
+        assert!(changed_text(&patch, false, 3).is_empty());
+    }
+
+    #[test]
+    fn reflow_and_whitespace_changes_need_no_word_highlights() {
+        let patch = parse_unified_patch(
+            "@@ -1,2 +1 @@\n-call(alpha,\n-    beta);\n+  call(alpha, beta);\n",
+        )
+        .unwrap();
+        assert!(word_changes(&patch).is_empty());
+    }
+
+    #[test]
+    fn unicode_ranges_and_missing_final_newlines_keep_alignment() {
+        let patch = parse_unified_patch("@@ -1 +1 @@\n-α café keep\n\\ No newline at end of file\n+α coffee keep\n\\ No newline at end of file\n").unwrap();
+        assert_eq!(changed_text(&patch, true, 1), ["café"]);
+        assert_eq!(changed_text(&patch, false, 1), ["coffee"]);
+        let additions = parse_unified_patch("@@ -0,0 +1 @@\n+αβ();\n").unwrap();
+        assert_eq!(changed_text(&additions, false, 1), ["αβ();"]);
+        let deletions = parse_unified_patch("@@ -1 +0,0 @@\n-αβ();\n").unwrap();
+        assert_eq!(changed_text(&deletions, true, 1), ["αβ();"]);
+    }
+
+    #[test]
+    fn oversized_blocks_bound_alignment_work_but_keep_common_edges() {
+        let words = |prefix| {
+            (0..600)
+                .map(|i| format!("{prefix}{i}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let patch = parse_unified_patch(&format!(
+            "@@ -1 +1 @@\n-start {} end\n+start {} end\n",
+            words("old"),
+            words("new")
+        ))
+        .unwrap();
+        let old = changed_text(&patch, true, 1);
+        assert_eq!(old.len(), 600);
+        assert_eq!(old[0], "old0");
+        assert_eq!(old[599], "old599");
+    }
 }

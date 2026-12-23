@@ -15,7 +15,8 @@ use crate::error::{PeekerError, Result};
 use crate::vcs::git::GitBackend;
 use crate::vcs::{ReviewRequest, Snapshot, VcsBackend};
 
-const BUT_TIMEOUT: Duration = Duration::from_secs(10);
+// Workspace status can take tens of seconds in a monorepo, even for a small branch.
+const BUT_TIMEOUT: Duration = Duration::from_secs(60);
 const WORKSPACE_REF: &str = "gitbutler/workspace";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,48 +75,25 @@ impl GitButlerBackend {
                     path: request.repository.clone(),
                     source,
                 })?;
-        let mut parents = BTreeMap::new();
-        for oid in commits_by_oid.keys() {
-            parents.insert(oid.clone(), git.first_parent(&repository, oid)?);
-        }
         let selected_oids: BTreeSet<_> = commits_by_oid.keys().cloned().collect();
-        let internal_parents: BTreeSet<_> = parents
-            .values()
-            .filter_map(|parent| parent.as_ref())
-            .filter(|parent| selected_oids.contains(*parent))
-            .cloned()
-            .collect();
-        let tips: Vec<_> = selected_oids
-            .difference(&internal_parents)
-            .cloned()
-            .collect();
-        let roots: Vec<_> = parents
-            .iter()
-            .filter(|(_, parent)| {
-                parent
-                    .as_ref()
-                    .is_none_or(|parent| !selected_oids.contains(parent))
-            })
-            .collect();
-        if tips.len() != 1 || roots.len() != 1 {
-            return Err(PeekerError::GitButlerHistoryMismatch(format!(
-                "expected one linear branch tip and root, found {} tips and {} roots",
-                tips.len(),
-                roots.len()
-            )));
-        }
-
-        let tip = tips[0].clone();
+        // Status lists each branch newest first. Read only the oldest commit's parent;
+        // snapshot() loads the entire range in bulk and the exact-set check below
+        // rejects gaps, non-linear selections, and commits from parallel stacks.
+        let tip = parse_oid(&selection.branch.commits[0].commit_id)?;
+        let oldest = parse_oid(&selection.branch.commits.last().unwrap().commit_id)?;
         let status_merge_base = status
             .merge_base
             .as_ref()
             .map(|commit| parse_oid(&commit.commit_id))
             .transpose()?;
-        let inferred_base = roots[0].1.clone().or(status_merge_base).ok_or_else(|| {
-            PeekerError::GitButlerHistoryMismatch(
-                "root commit has no parent and status has no merge base".to_owned(),
-            )
-        })?;
+        let inferred_base = git
+            .first_parent(&repository, &oldest)?
+            .or(status_merge_base)
+            .ok_or_else(|| {
+                PeekerError::GitButlerHistoryMismatch(
+                    "root commit has no parent and status has no merge base".to_owned(),
+                )
+            })?;
         let base_argument = request
             .base
             .clone()
@@ -181,7 +159,7 @@ impl VcsBackend for GitButlerBackend {
     type Request = GitButlerReviewRequest;
 
     fn snapshot(&self, request: &Self::Request) -> Result<Snapshot> {
-        let status_json = run_but_status(&self.executable, &request.repository)?;
+        let status_json = run_but_status(&self.executable, &request.repository, BUT_TIMEOUT)?;
         self.snapshot_from_status_json(request, &status_json)
     }
 
@@ -251,7 +229,7 @@ fn parse_oid(value: &str) -> Result<ObjectId> {
     ObjectId::parse(value).map_err(PeekerError::InvalidObjectId)
 }
 
-fn run_but_status(executable: &OsString, repository: &Path) -> Result<String> {
+fn run_but_status(executable: &OsString, repository: &Path, timeout: Duration) -> Result<String> {
     let mut child = Command::new(executable)
         .arg("-C")
         .arg(repository)
@@ -276,16 +254,14 @@ fn run_but_status(executable: &OsString, repository: &Path) -> Result<String> {
     });
 
     let status = match child
-        .wait_timeout(BUT_TIMEOUT)
+        .wait_timeout(timeout)
         .map_err(PeekerError::GitButlerIo)?
     {
         Some(status) => status,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(PeekerError::GitButlerTimeout {
-                timeout: BUT_TIMEOUT,
-            });
+            return Err(PeekerError::GitButlerTimeout { timeout });
         }
     };
     let stdout = stdout_reader
@@ -346,4 +322,46 @@ struct StatusCommit {
 #[serde(rename_all = "camelCase")]
 struct MergeBase {
     commit_id: String,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(script: &str) -> (tempfile::TempDir, OsString) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("but");
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        (directory, path.into_os_string())
+    }
+
+    #[test]
+    fn waits_for_delayed_status_within_the_budget() {
+        let (directory, executable) = executable("sleep 0.05\nprintf '%s' '{\"stacks\":[]}'");
+        let status = run_but_status(&executable, directory.path(), Duration::from_secs(2)).unwrap();
+        assert_eq!(status, r#"{"stacks":[]}"#);
+    }
+
+    #[test]
+    fn terminates_status_when_the_budget_is_exceeded() {
+        let (directory, executable) = executable("exec sleep 2");
+        let timeout = Duration::from_millis(20);
+        let error = run_but_status(&executable, directory.path(), timeout).unwrap_err();
+        assert!(
+            matches!(error, PeekerError::GitButlerTimeout { timeout: actual } if actual == timeout)
+        );
+    }
+
+    #[test]
+    fn status_failure_preserves_the_diagnostic() {
+        let (directory, executable) = executable("printf '%s' 'workspace unavailable' >&2\nexit 7");
+        let error =
+            run_but_status(&executable, directory.path(), Duration::from_secs(2)).unwrap_err();
+        assert!(
+            matches!(error, PeekerError::GitButlerCommand { status: 7, stderr } if stderr == "workspace unavailable")
+        );
+    }
 }

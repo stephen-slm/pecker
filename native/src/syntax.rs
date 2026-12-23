@@ -12,7 +12,7 @@ use syntect::{
     parsing::{ParseState, ScopeStack, SyntaxSet},
 };
 
-use crate::{light, nord};
+use crate::{ayu, light, model::ColorTheme, nord};
 
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 static NORD: LazyLock<Theme> = LazyLock::new(|| {
@@ -44,6 +44,22 @@ static LIGHT: LazyLock<Theme> = LazyLock::new(|| {
             light::FUNCTION,
             light::TYPE,
             light::TAG,
+        ],
+    )
+});
+static AYU: LazyLock<Theme> = LazyLock::new(|| {
+    semantic_theme(
+        "Ayu",
+        ayu::FOREGROUND,
+        ayu::BACKGROUND,
+        [
+            ayu::COMMENT,
+            ayu::ADDED,
+            ayu::CONSTANT,
+            ayu::KEYWORD,
+            ayu::FUNCTION,
+            ayu::TYPE,
+            ayu::REMOVED,
         ],
     )
 });
@@ -95,7 +111,18 @@ fn color(hex: u32) -> Color {
 pub struct Span {
     pub range: Range<usize>,
     pub dark: u32,
+    pub ayu: u32,
     pub light: u32,
+}
+
+impl Span {
+    pub fn color(&self, theme: ColorTheme) -> u32 {
+        match theme {
+            ColorTheme::Nord => self.dark,
+            ColorTheme::Ayu => self.ayu,
+            ColorTheme::Light => self.light,
+        }
+    }
 }
 
 pub type Highlights = BTreeMap<(bool, u32), Vec<Span>>;
@@ -122,10 +149,12 @@ pub fn highlight_lines(path: &str, lines: &[PatchLine], output: &mut Highlights)
         })
         .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
     let dark = Highlighter::new(&NORD);
+    let ayu = Highlighter::new(&AYU);
     let light = Highlighter::new(&LIGHT);
     for old in [true, false] {
         let mut parser = ParseState::new(syntax);
         let mut dark_state = HighlightState::new(&dark, ScopeStack::new());
+        let mut ayu_state = HighlightState::new(&ayu, ScopeStack::new());
         let mut light_state = HighlightState::new(&light, ScopeStack::new());
         for line in lines {
             let number = if old { line.old_line } else { line.new_line };
@@ -143,21 +172,27 @@ pub fn highlight_lines(path: &str, lines: &[PatchLine], output: &mut Highlights)
             let Ok(ops) = parser.parse_line(&source, &SYNTAXES) else {
                 continue;
             };
-            // Both themes use the same syntax operations and token boundaries.
+            // All themes use the same syntax operations and token boundaries.
             // Parse once, then pair their colors without scanning every run again.
             let dark_runs = RangedHighlightIterator::new(&mut dark_state, &ops, &source, &dark);
             let light_runs = RangedHighlightIterator::new(&mut light_state, &ops, &source, &light);
+            let ayu_runs = RangedHighlightIterator::new(&mut ayu_state, &ops, &source, &ayu);
             let spans = dark_runs
                 .zip(light_runs)
-                .filter_map(|((dark, _, range), (light, _, light_range))| {
-                    debug_assert_eq!(range, light_range);
-                    let end = range.end.min(line.content.len());
-                    (range.start < end).then_some(Span {
-                        range: range.start..end,
-                        dark: rgb(dark.foreground),
-                        light: rgb(light.foreground),
-                    })
-                })
+                .zip(ayu_runs)
+                .filter_map(
+                    |(((dark, _, range), (light, _, light_range)), (ayu, _, ayu_range))| {
+                        debug_assert_eq!(range, light_range);
+                        debug_assert_eq!(range, ayu_range);
+                        let end = range.end.min(line.content.len());
+                        (range.start < end).then_some(Span {
+                            range: range.start..end,
+                            dark: rgb(dark.foreground),
+                            ayu: rgb(ayu.foreground),
+                            light: rgb(light.foreground),
+                        })
+                    },
+                )
                 .collect();
             output.insert((old, number), spans);
         }
@@ -168,6 +203,7 @@ fn rgb(color: syntect::highlighting::Color) -> u32 {
     ((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32
 }
 
+#[cfg(test)]
 pub fn display_offset(content: &str, offset: usize) -> usize {
     content[..offset]
         .chars()
@@ -192,7 +228,11 @@ mod tests {
                 .find_syntax_by_extension(extension)
                 .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
             for old in [true, false] {
-                for (theme, is_light) in [(&*NORD, false), (&*LIGHT, true)] {
+                for (theme, choice) in [
+                    (&*NORD, ColorTheme::Nord),
+                    (&*AYU, ColorTheme::Ayu),
+                    (&*LIGHT, ColorTheme::Light),
+                ] {
                     let mut reference = HighlightLines::new(syntax, theme);
                     for line in &patch.hunks[0].lines {
                         let Some(number) = (if old { line.old_line } else { line.new_line }) else {
@@ -210,16 +250,13 @@ mod tests {
                         let actual_colors: Vec<_> = actual[&(old, number)]
                             .iter()
                             .flat_map(|span| {
-                                std::iter::repeat_n(
-                                    if is_light { span.light } else { span.dark },
-                                    span.range.len(),
-                                )
+                                std::iter::repeat_n(span.color(choice), span.range.len())
                             })
                             .collect();
                         assert_eq!(
                             actual_colors,
                             colors[..line.content.len()],
-                            "{extension}, old={old}, light={is_light}, line={number}"
+                            "{extension}, old={old}, theme={choice:?}, line={number}"
                         );
                     }
                 }
@@ -247,22 +284,23 @@ mod tests {
     }
 
     #[test]
-    fn go_syntax_uses_gitbutler_semantic_colors_in_both_themes() {
+    fn go_syntax_uses_semantic_colors_in_all_themes() {
         let patch = parse_unified_patch(
             "@@ -0,0 +1,3 @@\n+package main\n+var message = \"hello\"\n+// note\n",
         )
         .unwrap();
         let highlighted = highlight_patch("main.go", &patch);
-        for (number, offset, dark, light) in [
-            (1, 0, nord::KEYWORD, light::KEYWORD),
-            (2, 15, nord::ADDED, light::STRING),
-            (3, 3, nord::COMMENT, light::COMMENT),
+        for (number, offset, dark, ayu, light) in [
+            (1, 0, nord::KEYWORD, ayu::KEYWORD, light::KEYWORD),
+            (2, 15, nord::ADDED, ayu::ADDED, light::STRING),
+            (3, 3, nord::COMMENT, ayu::COMMENT, light::COMMENT),
         ] {
             let span = highlighted[&(false, number)]
                 .iter()
                 .find(|span| span.range.contains(&offset))
                 .unwrap();
             assert_eq!(span.dark, dark, "dark line {number}, byte {offset}");
+            assert_eq!(span.ayu, ayu, "ayu line {number}, byte {offset}");
             assert_eq!(span.light, light, "light line {number}, byte {offset}");
         }
     }

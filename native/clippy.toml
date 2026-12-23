@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "gpui::Animation::repeat", reason = "Endless frame-rate redraws keep the window busy; use the timer-driven activity indicator." },
+    { path = "gpui_component::spinner::Spinner::new", reason = "This spinner repeats a frame-rate animation; use activity::ActivityIndicator." },
+]
