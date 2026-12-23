@@ -18,6 +18,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = { version = "=0.5.1", default-features = false }
 gpui-component-assets = "=0.5.1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 pecker = { path = ".." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

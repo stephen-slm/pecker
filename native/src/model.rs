@@ -339,6 +339,7 @@ pub struct ContextChunk {
 
 pub struct FileView {
     pub diff: FileDiffResponse,
+    pub image: Option<crate::image_preview::Sources>,
     pub highlights: crate::syntax::Highlights,
     pub presentation: crate::presentation::FilePresentation,
     pub expanded: bool,
@@ -351,6 +352,7 @@ impl FileView {
         let presentation = crate::presentation::FilePresentation::new(&diff.patch, &highlights);
         Self {
             diff,
+            image: None,
             highlights,
             presentation,
             expanded: true,
@@ -420,6 +422,7 @@ pub enum DiffRow {
         new: Option<std::sync::Arc<PatchLine>>,
         anchorable: bool,
     },
+    Image(usize),
     Message(String),
     Composer,
     Finding(usize),
@@ -432,7 +435,9 @@ pub fn rows(files: &[FileView], split: bool) -> Vec<DiffRow> {
         if !file.expanded {
             continue;
         }
-        if file.diff.patch.binary {
+        if file.image.is_some() {
+            rows.push(DiffRow::Image(file_index));
+        } else if file.diff.patch.binary {
             rows.push(DiffRow::Message(
                 "Binary file — no text diff available".into(),
             ));

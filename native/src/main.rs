@@ -4,6 +4,7 @@ mod activity;
 mod ayu;
 mod context;
 mod file_icons;
+mod image_preview;
 mod keys;
 mod light;
 mod model;

@@ -27,6 +27,7 @@ use pecker::session::{
 };
 use uuid::Uuid;
 
+use crate::image_preview;
 use crate::keys::*;
 use crate::model::{
     self, Appearance, ColorTheme, DiffRow, Draft, FileView, PaneLayout, Preferences, Store,
@@ -489,6 +490,7 @@ struct Review {
     tree_guides: Vec<Vec<navigation::Guide>>,
     subscriptions: Vec<Subscription>,
     diff_pane: Entity<DiffPane>,
+    image_previews: Entity<image_preview::Cache>,
     comparison: Option<Entity<ComparisonPane>>,
     commits_pane: Entity<NavigationPane>,
     files_pane: Entity<NavigationPane>,
@@ -543,6 +545,7 @@ enum ThreadEntry {
 struct DiffPane {
     review: WeakEntity<Review>,
     _observe: Subscription,
+    _observe_images: Subscription,
     #[cfg(test)]
     render_count: usize,
 }
@@ -560,6 +563,7 @@ impl Render for DiffPane {
 }
 
 enum ComparisonRow {
+    Image,
     Hunk(String),
     Code {
         old: bool,
@@ -572,6 +576,9 @@ enum ComparisonRow {
 struct ComparisonPane {
     review: WeakEntity<Review>,
     _observe: Subscription,
+    _observe_images: Subscription,
+    image_previews: Entity<image_preview::Cache>,
+    image: Option<image_preview::Sources>,
     path: String,
     scope: Option<String>,
     revision: String,
@@ -585,12 +592,16 @@ struct ComparisonPane {
 impl ComparisonPane {
     fn new(
         review: &Entity<Review>,
+        image_previews: &Entity<image_preview::Cache>,
         file: &FileView,
         scope: Option<String>,
         wrap: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut rows = Vec::new();
+        if file.image.is_some() {
+            rows.push(ComparisonRow::Image);
+        }
         for hunk in &file.diff.patch.hunks {
             rows.push(ComparisonRow::Hunk(hunk.header.clone()));
             for line in &hunk.lines {
@@ -614,6 +625,9 @@ impl ComparisonPane {
         Self {
             review: review.downgrade(),
             _observe: cx.observe(review, |_, _, cx| cx.notify()),
+            _observe_images: cx.observe(image_previews, |_, _, cx| cx.notify()),
+            image_previews: image_previews.clone(),
+            image: file.image.clone(),
             path: file.diff.file.file.path.clone(),
             scope,
             revision: file.diff.file.revision_oid.to_string(),
@@ -625,9 +639,24 @@ impl ComparisonPane {
         }
     }
 
-    fn render_row(&self, index: usize, theme: ColorTheme, word_highlights: bool) -> AnyElement {
+    fn render_row(
+        &self,
+        index: usize,
+        theme: ColorTheme,
+        word_highlights: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = Palette::new(theme);
         match &self.rows[index] {
+            ComparisonRow::Image => render_image_preview(
+                self.image.as_ref().expect("image comparison has sources"),
+                &self.image_previews,
+                false,
+                p,
+                window,
+                cx,
+            ),
             ComparisonRow::Hunk(header) => div()
                 .h(px(CODE_LINE_HEIGHT))
                 .px_2()
@@ -778,8 +807,8 @@ impl Render for ComparisonPane {
                             .child(
                                 list(
                                     self.list.clone(),
-                                    cx.processor(move |this, index, _, _| {
-                                        this.render_row(index, theme, word_highlights)
+                                    cx.processor(move |this, index, window, cx| {
+                                        this.render_row(index, theme, word_highlights, window, cx)
                                     }),
                                 )
                                 .size_full()
@@ -797,6 +826,62 @@ impl Render for ComparisonPane {
             )
             .into_any_element()
     }
+}
+
+fn render_image_preview(
+    sources: &image_preview::Sources,
+    cache: &Entity<image_preview::Cache>,
+    split: bool,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .when(!split, |row| row.flex_col())
+        .gap_3()
+        .p_3()
+        .children(sources.sides().map(|(label, source)| {
+            let preview = cache.update(cx, |cache, cx| cache.get(source, window, cx));
+            let mut title = div().text_size(px(11.)).text_color(p.muted).child(label);
+            let content = match preview {
+                Some(Ok(thumbnail)) => {
+                    title = title.child(format!(" · {} × {}", thumbnail.width, thumbnail.height));
+                    img(thumbnail.image)
+                        .size_full()
+                        .object_fit(ObjectFit::ScaleDown)
+                        .into_any_element()
+                }
+                status => div()
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child(match status {
+                        Some(Err(error)) => error,
+                        _ => "Loading image…".into(),
+                    })
+                    .into_any_element(),
+            };
+            div()
+                .min_w_0()
+                .when(split, |card| card.flex_1())
+                .child(title.mb_1())
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(192.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg(p.raised)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(content),
+                )
+        }))
+        .into_any_element()
 }
 
 struct NavigationPane {
@@ -989,9 +1074,12 @@ impl Review {
         let composer_details =
             !draft.criteria.is_empty() || !draft.scenario.is_empty() || !draft.sources.is_empty();
         let owner = cx.entity();
+        let image_previews =
+            cx.new(|_| image_preview::Cache::new(&session.snapshot.repository.worktree));
         let diff_pane = cx.new(|cx| DiffPane {
             review: owner.downgrade(),
             _observe: cx.observe(&owner, |_, _, cx| cx.notify()),
+            _observe_images: cx.observe(&image_previews, |_, _, cx| cx.notify()),
             #[cfg(test)]
             render_count: 0,
         });
@@ -1045,6 +1133,7 @@ impl Review {
             tree_guides: vec![],
             subscriptions: vec![],
             diff_pane,
+            image_previews,
             comparison: None,
             commits_pane,
             files_pane,
@@ -1452,7 +1541,16 @@ impl Review {
                     if cancelled.load(Ordering::Relaxed) {
                         return None;
                     }
-                    Some(files.map(model::prepare_files))
+                    Some(files.and_then(|files| {
+                        let (base, head) =
+                            session::revisions_for_scope(&session, scope.as_deref())?;
+                        let mut files = model::prepare_files(files);
+                        for file in &mut files {
+                            file.image =
+                                image_preview::Sources::new(&file.diff.file.file, &base, &head);
+                        }
+                        Ok(files)
+                    }))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -1671,7 +1769,14 @@ impl Review {
         };
         let review = cx.entity();
         self.comparison = Some(cx.new(|cx| {
-            ComparisonPane::new(&review, file, self.scope.clone(), self.preferences.wrap, cx)
+            ComparisonPane::new(
+                &review,
+                &self.image_previews,
+                file,
+                self.scope.clone(),
+                self.preferences.wrap,
+                cx,
+            )
         }));
         cx.notify();
     }
@@ -2789,7 +2894,12 @@ impl Review {
             )
     }
 
-    fn render_diff_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff_row(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(row) = self.rows.get(index).cloned() else {
             return div().into_any_element();
         };
@@ -2959,6 +3069,17 @@ impl Review {
                 }
                 thread
             }
+            DiffRow::Image(file) => render_image_preview(
+                self.files[file]
+                    .image
+                    .as_ref()
+                    .expect("image row has sources"),
+                &self.image_previews,
+                self.preferences.split,
+                p,
+                window,
+                cx,
+            ),
             DiffRow::Message(message) => div()
                 .p_4()
                 .text_color(p.muted)
@@ -3391,7 +3512,7 @@ impl Review {
                                 list(
                                     self.list.clone(),
                                     cx.processor(|this, index, window, cx| {
-                                        let row = this.render_diff_row(index, cx);
+                                        let row = this.render_diff_row(index, window, cx);
                                         this.with_diff_cursor(index, row, window)
                                     }),
                                 )

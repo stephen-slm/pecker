@@ -38,6 +38,7 @@ pub(super) fn cursor_stop(row: &DiffRow) -> bool {
 fn row_file(row: &DiffRow) -> Option<usize> {
     match row {
         DiffRow::File(file)
+        | DiffRow::Image(file)
         | DiffRow::Hunk { file, .. }
         | DiffRow::Gap { file, .. }
         | DiffRow::Code { file, .. } => Some(*file),
