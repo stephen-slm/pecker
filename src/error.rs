@@ -4,7 +4,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum PeekerError {
+pub enum PeckerError {
     #[error("cannot access repository at {path}: {source}")]
     RepositoryPath {
         path: PathBuf,
@@ -76,4 +76,4 @@ pub enum PeekerError {
     ReviewServerUnavailable,
 }
 
-pub type Result<T> = std::result::Result<T, PeekerError>;
+pub type Result<T> = std::result::Result<T, PeckerError>;

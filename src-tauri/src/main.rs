@@ -7,19 +7,19 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use clap::Parser;
-use peeker::cli::{Cli, Command};
-use peeker::domain::{Decision, ReviewContext, ReviewResult};
-use peeker::rounds;
-use peeker::session::*;
-use peeker::vcs::git::GitBackend;
-use peeker::vcs::{ReviewRequest, VcsBackend};
+use pecker::cli::{Cli, Command};
+use pecker::domain::{Decision, ReviewContext, ReviewResult};
+use pecker::rounds;
+use pecker::session::*;
+use pecker::vcs::git::GitBackend;
+use pecker::vcs::{ReviewRequest, VcsBackend};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 
 fn main() {
     let code = match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("peeker: {error}");
+            eprintln!("pecker: {error}");
             1
         }
     };
@@ -31,7 +31,7 @@ fn main() {
 fn run() -> Result<i32, Box<dyn Error>> {
     let cli = Cli::parse();
     if cli.skills {
-        print_skill_installations(&peeker::skills::install_skills(&cli.agent)?);
+        print_skill_installations(&pecker::skills::install_skills(&cli.agent)?);
         return Ok(0);
     }
     match cli.command {
@@ -66,7 +66,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             return Ok(0);
         }
         Some(Command::Schema { output }) => {
-            write_json(&output, &peeker::review_result_schema())?;
+            write_json(&output, &pecker::review_result_schema())?;
             return Ok(0);
         }
         Some(Command::RoundSchemas { kind, output }) => {
@@ -86,7 +86,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     )?;
     round_plan.validate_history()?;
     if cli.dry_run || cli.no_open {
-        write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
+        write_stdout(&SnapshotOutput::<pecker::diff::FilePatch> {
             snapshot,
             file_patch: None,
             round: Some(round_plan.info()),
@@ -173,7 +173,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                 {
                     let result = build_result(&state, Decision::Cancel, None, vec![]);
                     if let Err(error) = persist_result(&state, &result) {
-                        eprintln!("peeker: could not write cancellation result: {error}");
+                        eprintln!("pecker: could not write cancellation result: {error}");
                         window.app_handle().exit(1);
                     } else {
                         window.app_handle().exit(2);
@@ -187,7 +187,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
 
 #[tauri::command]
 fn get_session(state: State<'_, AppState>) -> SessionResponse {
-    peeker::session::get_session(&state)
+    pecker::session::get_session(&state)
 }
 
 #[tauri::command]
@@ -195,7 +195,7 @@ fn list_changed_files(
     state: State<'_, AppState>,
     request: DiffScopeRequest,
 ) -> Result<ChangedFilesResponse, String> {
-    peeker::session::list_changed_files(&state, request)
+    pecker::session::list_changed_files(&state, request)
 }
 
 #[tauri::command]
@@ -203,7 +203,7 @@ fn get_file_diff(
     state: State<'_, AppState>,
     request: FileDiffRequest,
 ) -> Result<FileDiffResponse, String> {
-    peeker::session::get_file_diff(&state, request)
+    pecker::session::get_file_diff(&state, request)
 }
 
 #[tauri::command]
@@ -211,7 +211,7 @@ fn get_file_context(
     state: State<'_, AppState>,
     request: FileContextRequest,
 ) -> Result<FileContextResponse, String> {
-    peeker::session::get_file_context(&state, request)
+    pecker::session::get_file_context(&state, request)
 }
 
 #[tauri::command]

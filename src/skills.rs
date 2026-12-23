@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 
-const SKILL_MD: &str = include_str!("../skills/peeker/SKILL.md");
+const SKILL_MD: &str = include_str!("../skills/pecker/SKILL.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum SkillAgent {
@@ -50,15 +50,15 @@ impl SkillAgent {
 
     fn install_path(self, home: &Path) -> PathBuf {
         match self {
-            Self::AgentSkills => home.join(".agents/skills/peeker"),
-            Self::ClaudeCode => home.join(".claude/skills/peeker"),
-            Self::Codex => home.join(".codex/skills/peeker"),
-            Self::Cursor => home.join(".cursor/skills/peeker"),
-            Self::GeminiCli => home.join(".gemini/skills/peeker"),
-            Self::GitHubCopilot => home.join(".copilot/skills/peeker"),
-            Self::Junie => home.join(".junie/skills/peeker"),
-            Self::Kiro => home.join(".kiro/skills/peeker"),
-            Self::OpenCode => home.join(".config/opencode/skills/peeker"),
+            Self::AgentSkills => home.join(".agents/skills/pecker"),
+            Self::ClaudeCode => home.join(".claude/skills/pecker"),
+            Self::Codex => home.join(".codex/skills/pecker"),
+            Self::Cursor => home.join(".cursor/skills/pecker"),
+            Self::GeminiCli => home.join(".gemini/skills/pecker"),
+            Self::GitHubCopilot => home.join(".copilot/skills/pecker"),
+            Self::Junie => home.join(".junie/skills/pecker"),
+            Self::Kiro => home.join(".kiro/skills/pecker"),
+            Self::OpenCode => home.join(".config/opencode/skills/pecker"),
         }
     }
 }
@@ -191,9 +191,9 @@ mod tests {
         assert_eq!(installations.len(), 2);
         for installation in installations {
             let content = fs::read_to_string(installation.path.join("SKILL.md")).unwrap();
-            assert!(content.contains("name: peeker"));
+            assert!(content.contains("name: pecker"));
             assert!(content.contains(&format!("version: {}", env!("CARGO_PKG_VERSION"))));
-            assert!(content.contains("Use Peeker's blocking one-shot workflow"));
+            assert!(content.contains("Use Pecker's blocking one-shot workflow"));
             assert!(content.contains("Exit code `0` means the user submitted the review"));
             assert!(content.contains("include a direct, clearly labeled answer"));
         }
@@ -209,9 +209,9 @@ mod tests {
 
         assert_eq!(installations.len(), 2);
         assert_eq!(installations[0].agent, SkillAgent::Codex);
-        assert!(installations[0].path.ends_with(".codex/skills/peeker"));
+        assert!(installations[0].path.ends_with(".codex/skills/pecker"));
         assert_eq!(installations[1].agent, SkillAgent::ClaudeCode);
-        assert!(installations[1].path.ends_with(".claude/skills/peeker"));
+        assert!(installations[1].path.ends_with(".claude/skills/pecker"));
     }
 
     #[test]
@@ -220,7 +220,7 @@ mod tests {
         let installations = install_skills_in(home.path(), &[], |_| None).unwrap();
 
         assert_eq!(installations[0].agent, SkillAgent::AgentSkills);
-        assert!(installations[0].path.ends_with(".agents/skills/peeker"));
+        assert!(installations[0].path.ends_with(".agents/skills/pecker"));
         assert_eq!(installations.len(), 2);
         assert_eq!(installations[1].agent, SkillAgent::ClaudeCode);
     }

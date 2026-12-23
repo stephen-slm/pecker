@@ -9,7 +9,7 @@ use wait_timeout::ChildExt;
 
 use crate::diff::{parse_unified_patch, ChangeStatus, ChangedFile, FilePatch};
 use crate::domain::{ObjectFormat, ObjectId, RepositorySnapshot, RevisionRange, VcsSnapshot};
-use crate::error::{PeekerError, Result};
+use crate::error::{PeckerError, Result};
 use crate::vcs::{CommitSummary, ReviewRequest, Snapshot, VcsBackend};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,7 +66,7 @@ impl GitBackend {
             ["merge-base", old_tip.as_str(), new_tip.as_str()],
         ) {
             Ok(_) => Ok(true),
-            Err(PeekerError::GitCommand {
+            Err(PeckerError::GitCommand {
                 status: 1, stderr, ..
             }) if stderr.trim().is_empty() => Ok(false),
             Err(error) => Err(error),
@@ -157,12 +157,12 @@ impl GitBackend {
         let mut fields = text.split_whitespace();
         let returned_oid = fields
             .next()
-            .ok_or_else(|| PeekerError::MalformedGitOutput {
+            .ok_or_else(|| PeckerError::MalformedGitOutput {
                 operation: "commit parents",
                 detail: "missing commit OID".to_owned(),
             })?;
         if returned_oid != oid.as_str() {
-            return Err(PeekerError::MalformedGitOutput {
+            return Err(PeckerError::MalformedGitOutput {
                 operation: "commit parents",
                 detail: format!("expected {}, found {returned_oid}", oid.as_str()),
             });
@@ -179,7 +179,7 @@ impl VcsBackend for GitBackend {
             request
                 .repository
                 .canonicalize()
-                .map_err(|source| PeekerError::RepositoryPath {
+                .map_err(|source| PeckerError::RepositoryPath {
                     path: request.repository.clone(),
                     source,
                 })?;
@@ -187,7 +187,7 @@ impl VcsBackend for GitBackend {
         let worktree = PathBuf::from(parse_text(&worktree_output, "repository root")?.trim());
         let worktree = worktree
             .canonicalize()
-            .map_err(|source| PeekerError::RepositoryPath {
+            .map_err(|source| PeckerError::RepositoryPath {
                 path: worktree,
                 source,
             })?;
@@ -196,7 +196,7 @@ impl VcsBackend for GitBackend {
         let object_format = match parse_text(&object_format_output, "object format")?.trim() {
             "sha1" => ObjectFormat::Sha1,
             "sha256" => ObjectFormat::Sha256,
-            value => return Err(PeekerError::UnsupportedObjectFormat(value.to_owned())),
+            value => return Err(PeckerError::UnsupportedObjectFormat(value.to_owned())),
         };
 
         let base_oid = resolve_commit(&worktree, &request.base)?;
@@ -216,7 +216,7 @@ impl VcsBackend for GitBackend {
             .map(|line| parse_oid(line.trim()))
             .collect::<Result<_>>()?;
         if merge_bases.len() != 1 {
-            return Err(PeekerError::AmbiguousMergeBase {
+            return Err(PeckerError::AmbiguousMergeBase {
                 count: merge_bases.len(),
             });
         }
@@ -325,7 +325,7 @@ fn parse_commit(record: &str) -> Result<CommitSummary> {
     let subject = required_field(&mut fields, "subject")?.to_owned();
 
     if fields.next().is_some() {
-        return Err(PeekerError::MalformedGitOutput {
+        return Err(PeckerError::MalformedGitOutput {
             operation: "commit metadata",
             detail: "unexpected extra fields".to_owned(),
         });
@@ -345,18 +345,18 @@ fn parse_commit(record: &str) -> Result<CommitSummary> {
 fn required_field<'a>(fields: &mut impl Iterator<Item = &'a str>, name: &str) -> Result<&'a str> {
     fields
         .next()
-        .ok_or_else(|| PeekerError::MalformedGitOutput {
+        .ok_or_else(|| PeckerError::MalformedGitOutput {
             operation: "commit metadata",
             detail: format!("missing {name}"),
         })
 }
 
 fn parse_oid(value: &str) -> Result<ObjectId> {
-    ObjectId::parse(value).map_err(PeekerError::InvalidObjectId)
+    ObjectId::parse(value).map_err(PeckerError::InvalidObjectId)
 }
 
 fn parse_text<'a>(output: &'a [u8], operation: &'static str) -> Result<&'a str> {
-    std::str::from_utf8(output).map_err(|_| PeekerError::InvalidUtf8 { operation })
+    std::str::from_utf8(output).map_err(|_| PeckerError::InvalidUtf8 { operation })
 }
 
 fn parse_changed_files(output: &[u8]) -> Result<Vec<ChangedFile>> {
@@ -369,7 +369,7 @@ fn parse_changed_files(output: &[u8]) -> Result<Vec<ChangedFile>> {
         }
         let status_text = parse_text(status_bytes, "changed file status")?;
         let status_code = status_text.as_bytes().first().copied().ok_or_else(|| {
-            PeekerError::MalformedGitOutput {
+            PeckerError::MalformedGitOutput {
                 operation: "changed files",
                 detail: "missing change status".to_owned(),
             }
@@ -397,7 +397,7 @@ fn parse_diff_files(output: &[u8]) -> Result<Vec<GitFileDiff>> {
     if output.is_empty() {
         return Ok(Vec::new());
     }
-    let malformed = || PeekerError::MalformedGitOutput {
+    let malformed = || PeckerError::MalformedGitOutput {
         operation: "range diff",
         detail: "raw metadata and patches do not match".to_owned(),
     };
@@ -498,12 +498,12 @@ fn change_status(code: u8) -> ChangeStatus {
 fn next_changed_path<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> Result<String> {
     let path = fields
         .next()
-        .ok_or_else(|| PeekerError::MalformedGitOutput {
+        .ok_or_else(|| PeckerError::MalformedGitOutput {
             operation: "changed files",
             detail: "missing path after change status".to_owned(),
         })?;
     if path.is_empty() {
-        return Err(PeekerError::MalformedGitOutput {
+        return Err(PeckerError::MalformedGitOutput {
             operation: "changed files",
             detail: "empty changed path".to_owned(),
         });
@@ -539,7 +539,7 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(PeekerError::GitIo)?;
+        .map_err(PeckerError::GitIo)?;
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -554,13 +554,13 @@ where
 
     let status = match child
         .wait_timeout(GIT_TIMEOUT)
-        .map_err(PeekerError::GitIo)?
+        .map_err(PeckerError::GitIo)?
     {
         Some(status) => status,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(PeekerError::GitTimeout {
+            return Err(PeckerError::GitTimeout {
                 arguments: display_arguments,
                 timeout: GIT_TIMEOUT,
             });
@@ -569,14 +569,14 @@ where
     let stdout = stdout_reader
         .join()
         .expect("git stdout reader panicked")
-        .map_err(PeekerError::GitIo)?;
+        .map_err(PeckerError::GitIo)?;
     let stderr = stderr_reader
         .join()
         .expect("git stderr reader panicked")
-        .map_err(PeekerError::GitIo)?;
+        .map_err(PeckerError::GitIo)?;
 
     if !status.success() {
-        return Err(PeekerError::GitCommand {
+        return Err(PeckerError::GitCommand {
             arguments: display_arguments,
             status: status.code().unwrap_or(-1),
             stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),

@@ -1,19 +1,19 @@
-# Peeker — Product & Technical Design
+# Pecker — Product & Technical Design
 
 ## 1. Product intent
 
-Peeker is a local, keyboard-first code review surface for engineers working with coding agents.
+Pecker is a local, keyboard-first code review surface for engineers working with coding agents.
 
 The core loop is:
 
-1. An agent launches Peeker for a repository and revision range.
-2. Peeker snapshots the requested Git objects and opens a local Tauri review window.
+1. An agent launches Pecker for a repository and revision range.
+2. Pecker snapshots the requested Git objects and opens a local Tauri review window.
 3. The engineer reviews the branch as an ordered series of commits or a selected subset.
 4. The engineer leaves general, file, line, or range findings.
-5. Peeker validates and emits one versioned payload with precise anchors and explicit requested outcomes.
+5. Pecker validates and emits one versioned payload with precise anchors and explicit requested outcomes.
 6. The invoking agent uses that payload to change the code.
 
-Peeker is not a Git host, branch editor, or general IDE. The first version is read-only with respect to Git and only produces review feedback.
+Pecker is not a Git host, branch editor, or general IDE. The first version is read-only with respect to Git and only produces review feedback.
 
 ### Product principles
 
@@ -43,7 +43,7 @@ agent / terminal
       │ spawn + wait
       ▼
 ┌──────────────────────────────────────────────────────────┐
-│ peeker process                                           │
+│ pecker process                                           │
 │                                                          │
 │ CLI ── Session ── VCS backend (read-only)                │
 │              │       ├── Git                             │
@@ -70,7 +70,7 @@ The UI uses React + Vite + shadcn/ui inside a Tauri 2 native window. Runtime rem
 Start with one crate. Split crates only when the protocol needs independent publication or another client appears.
 
 ```text
-peeker/
+pecker/
 ├── Cargo.toml
 ├── build.rs                    # builds/embeds web assets in releases
 ├── src/
@@ -125,10 +125,10 @@ The default command is review; no `review` subcommand is required.
 
 ```bash
 # GitButler branch in the current repository
-peeker . --but els-source-timestamp-drift
+pecker . --but els-source-timestamp-drift
 
 # Ordinary Git branch
-peeker /path/to/repo --base main --head feature/my-branch --output -
+pecker /path/to/repo --base main --head feature/my-branch --output -
 ```
 
 Recommended options:
@@ -145,7 +145,7 @@ Recommended options:
 --format json          reserved for future protocol formats
 ```
 
-Long-form `--backend`, `--stack`, and `--branch` options may be added later for full-stack or unusual launches. The optimized agent path stays `peeker . --but <full-branch-name>`.
+Long-form `--backend`, `--stack`, and `--branch` options may be added later for full-stack or unusual launches. The optimized agent path stays `pecker . --but <full-branch-name>`.
 
 Lifecycle:
 
@@ -197,7 +197,7 @@ GitButler is a first-class optional backend:
 7. Show uncommitted GitButler changes as a warning and exclude them from v1 committed-branch review.
 8. Re-read status at finalization only for freshness. If a stable change ID now points to a new SHA, keep the original snapshot payload and emit a `history_rewritten` warning with the replacement SHA.
 
-Peeker never runs GitButler mutations such as `commit`, `amend`, `move`, `apply`, `unapply`, `push`, or `pull`. Review remains read-only. If `but` is missing or the directory is not a managed workspace, `--backend auto` falls back to ordinary Git; explicit `--backend gitbutler` fails with a guided error.
+Pecker never runs GitButler mutations such as `commit`, `amend`, `move`, `apply`, `unapply`, `push`, or `pull`. Review remains read-only. If `but` is missing or the directory is not a managed workspace, `--backend auto` falls back to ordinary Git; explicit `--backend gitbutler` fails with a guided error.
 
 ### Git object snapshot
 
@@ -402,7 +402,7 @@ The payload is the product's most important API. Version it from day one and val
   "review_id": "0198d4f1-3c2a-7a42-98a1-a7b3909ee8a2",
   "decision": "submit",
   "repository": {
-    "worktree": "/repo/peeker",
+    "worktree": "/repo/pecker",
     "object_format": "sha1"
   },
   "vcs": {
@@ -723,7 +723,7 @@ Exit: stable golden payloads and explicit Git edge-case decisions.
 
 ### Phase 1 — useful vertical slice
 
-- `peeker review --base --head` lifecycle.
+- `pecker review --base --head` lifecycle.
 - Git and GitButler backend auto-detection with explicit override.
 - GitButler stack/branch selection, stable change-ID mapping, and parallel-stack isolation.
 - Immutable OID snapshot.
@@ -734,7 +734,7 @@ Exit: stable golden payloads and explicit Git edge-case decisions.
 - Payload preview, validation, and atomic output.
 - Tauri capability allowlist and CSP.
 
-Exit: an agent can launch Peeker for an ordinary Git branch or one GitButler stack, and the agent receives valid v1 JSON with exact commit provenance.
+Exit: an agent can launch Pecker for an ordinary Git branch or one GitButler stack, and the agent receives valid v1 JSON with exact commit provenance.
 
 ### Phase 2 — review depth
 
@@ -794,7 +794,7 @@ Quick feedback still works. Requested Outcome defaults to the feedback text unle
 
 The UI records files actually visible in the diff separately from files explicitly marked Reviewed. Coverage entries include the file's exact blob OID and optional commit scope. Marking an aggregate file reviewed does not claim that each individual commit was reviewed. A commit counts as reviewed only when all its changed files have been explicitly marked in that commit's view.
 
-The Coverage panel records checks, their passed/failed/not-run outcomes, supporting output, and remaining uncertainties. Peeker records reviewer-provided check results; it does not execute test commands. Results are attached to the immutable range in the emitted review. Rust rejects coverage paths, blob OIDs, and commit scopes that do not match the snapshot. Legacy invocations without coverage report no claimed reviewed commits.
+The Coverage panel records checks, their passed/failed/not-run outcomes, supporting output, and remaining uncertainties. Pecker records reviewer-provided check results; it does not execute test commands. Results are attached to the immutable range in the emitted review. Rust rejects coverage paths, blob OIDs, and commit scopes that do not match the snapshot. Legacy invocations without coverage report no claimed reviewed commits.
 
 ### Draft recovery
 
@@ -810,18 +810,18 @@ Increment 1 is implemented: durable session journals, immutable round snapshots/
 
 ### Round-based handoff
 
-Use Peeker's existing blocking process contract. The invoking coding agent owns implementation and test execution; Peeker owns review snapshots, finding history, and verification decisions.
+Use Pecker's existing blocking process contract. The invoking coding agent owns implementation and test execution; Pecker owns review snapshots, finding history, and verification decisions.
 
 1. The reviewer selects findings for action and submits round 1. Save an immutable result and its task context into a durable session journal before an agent skill deletes temporary transport files.
 2. The invoking agent reads those finding IDs, changes code in its existing branch/worktree, runs relevant checks, and records a resolution receipt for each selected finding.
-3. The agent launches Peeker for the new committed revision, supplying the previous review and its resolution receipts.
-4. Peeker validates the repository and branch lineage, snapshots the new objects, and opens a verification round. The reviewer sees the original finding, the agent's explanation, relevant code changes, and check evidence together.
+3. The agent launches Pecker for the new committed revision, supplying the previous review and its resolution receipts.
+4. Pecker validates the repository and branch lineage, snapshots the new objects, and opens a verification round. The reviewer sees the original finding, the agent's explanation, relevant code changes, and check evidence together.
 5. The reviewer verifies, reopens, or dismisses each finding. A new round result records the decisions and can dispatch another selected set of findings.
 
 Continue an existing review with:
 
 ```text
-peeker . --but my-feature --continue previous-review.json \
+pecker . --but my-feature --continue previous-review.json \
   --resolutions agent-resolutions.json --output verification-review.json
 ```
 
@@ -835,7 +835,7 @@ A separate live process or model-specific agent launcher is not necessary for th
 | Fix proposed | The agent reports a change or answer with supporting evidence. | Coding agent |
 | Verified | The acceptance criteria were checked at a specified new revision. | Reviewer or a configured independent verifier |
 | Dismissed | The reviewer accepts a documented reason not to make the change. | Reviewer |
-| Needs review | Code changed after the last verification, or the anchor cannot be safely relocated. | Peeker |
+| Needs review | Code changed after the last verification, or the anchor cannot be safely relocated. | Pecker |
 
 A passing test or removed target line does not automatically mark a finding Verified. Verification records the revision, verifier identity, acceptance criteria, and supporting evidence. Dismissal always records a reason. Questions receive an explicit answer; a question is never marked fixed merely because code changed. Failed checks remain visible even when the agent proposes a fix.
 
@@ -854,7 +854,7 @@ Define a separate versioned `agent-resolutions` schema. A receipt includes:
 
 Require evidence to refer to the proposed revision. Checks run against dirty files cannot establish verification of a committed snapshot; record them as working-tree evidence and rerun after committing when verification needs an exact revision. Reject duplicate IDs, unknown finding IDs, receipts for a different review or repository, and malformed revisions. A partial receipt is allowed; findings without a receipt remain Open. Store every receipt without letting it replace reviewer decisions.
 
-The implemented schemas are generated in `schema/agent-resolutions-v1.schema.json` and `schema/session-journal-v1.schema.json`, and by `peeker round-schemas --kind agent-resolutions|session-journal`. Result v1 adds only optional `round` metadata. `--dry-run` validates continuation imports without mutation and exposes `round.proposed_snapshot` for receipts. Journals default to `$XDG_STATE_HOME/peeker/sessions` or `~/.local/state/peeker/sessions`. Each launch appends a pending snapshot and optional receipt; submit/cancel fills that round's immutable result. An interrupted round remains pending, and the latest submitted review remains the source for subsequent receipts. Questions with an `answered` receipt remain Fix Proposed pending verification; `cannot_fix` and `disputed` receipts require review. Receipts at an older tip are retained as Needs Review. Missing receipts leave findings Open.
+The implemented schemas are generated in `schema/agent-resolutions-v1.schema.json` and `schema/session-journal-v1.schema.json`, and by `pecker round-schemas --kind agent-resolutions|session-journal`. Result v1 adds only optional `round` metadata. `--dry-run` validates continuation imports without mutation and exposes `round.proposed_snapshot` for receipts. Journals default to `$XDG_STATE_HOME/pecker/sessions` or `~/.local/state/pecker/sessions`. Each launch appends a pending snapshot and optional receipt; submit/cancel fills that round's immutable result. An interrupted round remains pending, and the latest submitted review remains the source for subsequent receipts. Questions with an `answered` receipt remain Fix Proposed pending verification; `cannot_fix` and `disputed` receipts require review. Receipts at an older tip are retained as Needs Review. Missing receipts leave findings Open.
 
 Repository/backend/branch identity and shared history gate continuation. Git resolves symbolic `HEAD` to its full branch ref; detached launches bind to their exact tip. GitButler uses the exact branch name and preserves both old and new snapshots across amends or rebases. Unrelated histories and imports answering superseded submitted reviews are rejected. Legacy results without a journal reference require a new initial session.
 

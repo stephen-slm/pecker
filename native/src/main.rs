@@ -26,18 +26,18 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
-use peeker::cli::{Cli, Command};
-use peeker::domain::{Decision, ReviewContext};
-use peeker::rounds;
-use peeker::session::*;
-use peeker::vcs::git::GitBackend;
-use peeker::vcs::{ReviewRequest, VcsBackend};
+use pecker::cli::{Cli, Command};
+use pecker::domain::{Decision, ReviewContext};
+use pecker::rounds;
+use pecker::session::*;
+use pecker::vcs::git::GitBackend;
+use pecker::vcs::{ReviewRequest, VcsBackend};
 
 fn main() {
     let code = match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("peeker: {error}");
+            eprintln!("pecker: {error}");
             1
         }
     };
@@ -49,7 +49,7 @@ fn main() {
 fn run() -> Result<i32, Box<dyn Error>> {
     let cli = Cli::parse();
     if cli.skills {
-        print_skill_installations(&peeker::skills::install_skills(&cli.agent)?);
+        print_skill_installations(&pecker::skills::install_skills(&cli.agent)?);
         return Ok(0);
     }
     match cli.command {
@@ -84,7 +84,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
             return Ok(0);
         }
         Some(Command::Schema { output }) => {
-            write_json(&output, &peeker::review_result_schema())?;
+            write_json(&output, &pecker::review_result_schema())?;
             return Ok(0);
         }
         Some(Command::RoundSchemas { kind, output }) => {
@@ -104,7 +104,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     )?;
     round_plan.validate_history()?;
     if cli.dry_run || cli.no_open {
-        write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
+        write_stdout(&SnapshotOutput::<pecker::diff::FilePatch> {
             snapshot,
             file_patch: None,
             round: Some(round_plan.info()),

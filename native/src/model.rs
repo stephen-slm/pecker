@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use peeker::diff::{PatchLine, PatchLineKind};
-use peeker::domain::{CoverageFile, ReviewContext, ReviewCoverage};
-use peeker::rounds;
-use peeker::session::{ChangedFileResponse, DraftAnchor, DraftFinding, FileDiffResponse};
-use peeker::vcs::Snapshot;
+use pecker::diff::{PatchLine, PatchLineKind};
+use pecker::domain::{CoverageFile, ReviewContext, ReviewCoverage};
+use pecker::rounds;
+use pecker::session::{ChangedFileResponse, DraftAnchor, DraftFinding, FileDiffResponse};
+use pecker::vcs::Snapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -151,7 +151,7 @@ pub struct Store {
 impl Store {
     pub fn new(snapshot: &Snapshot) -> anyhow::Result<Self> {
         let sessions = rounds::default_session_directory()?;
-        let branch = peeker::vcs::git::GitBackend.review_branch_identity(snapshot)?;
+        let branch = pecker::vcs::git::GitBackend.review_branch_identity(snapshot)?;
         Ok(Self::at(
             sessions.with_file_name("native"),
             snapshot,
@@ -240,7 +240,7 @@ impl Store {
                 .iter()
                 .filter(|message| !known.contains(&message.id))
             {
-                reviewer_reply |= message.author == peeker::domain::ThreadAuthor::Reviewer;
+                reviewer_reply |= message.author == pecker::domain::ThreadAuthor::Reviewer;
                 reopened |= message.resolved == Some(false);
             }
             if reviewer_reply && !reopened {
@@ -505,7 +505,7 @@ pub fn thread_file(files: &[FileView], path: &str) -> Option<usize> {
         .position(|file| file.diff.file.file.path == path)
         .or_else(|| {
             files.iter().position(|file| {
-                file.diff.file.file.status == peeker::diff::ChangeStatus::Renamed
+                file.diff.file.file.status == pecker::diff::ChangeStatus::Renamed
                     && file.diff.file.file.previous_path.as_deref() == Some(path)
             })
         })
@@ -563,10 +563,10 @@ pub fn review_rows(
                     } => {
                         *row_file == file
                             && match anchor.side {
-                                peeker::domain::DiffSide::Old => {
+                                pecker::domain::DiffSide::Old => {
                                     old.as_ref().and_then(|line| line.old_line)
                                 }
-                                peeker::domain::DiffSide::New => {
+                                pecker::domain::DiffSide::New => {
                                     new.as_ref().and_then(|line| line.new_line)
                                 }
                             } == Some(anchor.end_line)
@@ -607,10 +607,10 @@ pub fn review_rows(
                     && anchor.path == files[*file].diff.file.file.path
                     && anchor.hunk_header == files[*file].diff.patch.hunks[*hunk].header
                     && match anchor.side {
-                        peeker::domain::DiffSide::Old => {
+                        pecker::domain::DiffSide::Old => {
                             old.as_ref().and_then(|line| line.old_line)
                         }
-                        peeker::domain::DiffSide::New => {
+                        pecker::domain::DiffSide::New => {
                             new.as_ref().and_then(|line| line.new_line)
                         }
                     } == Some(anchor.end_line)
@@ -697,7 +697,7 @@ pub fn coverage_file(file: &ChangedFileResponse, scope: Option<&str>) -> Coverag
     CoverageFile {
         path: file.file.path.clone(),
         revision_oid: file.revision_oid.clone(),
-        commit_oid: scope.map(|oid| peeker::domain::ObjectId::parse(oid).expect("snapshot commit")),
+        commit_oid: scope.map(|oid| pecker::domain::ObjectId::parse(oid).expect("snapshot commit")),
     }
 }
 
@@ -711,8 +711,8 @@ pub fn set_coverage(entries: &mut Vec<CoverageFile>, file: CoverageFile, include
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
-    use peeker::domain::ObjectId;
+    use pecker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
+    use pecker::domain::ObjectId;
 
     fn file() -> FileView {
         FileView::new(FileDiffResponse {
@@ -770,7 +770,7 @@ mod tests {
     #[test]
     fn named_themes_survive_reopening_the_preferences_store() {
         let directory = tempfile::tempdir().unwrap();
-        let result: peeker::domain::ReviewResult =
+        let result: pecker::domain::ReviewResult =
             serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
                 .unwrap();
         let snapshot = Snapshot {
@@ -847,7 +847,7 @@ mod tests {
     #[test]
     fn marks_survive_unrelated_tips_but_reset_for_content_status_and_rename() {
         let temp = tempfile::tempdir().unwrap();
-        let result: peeker::domain::ReviewResult =
+        let result: pecker::domain::ReviewResult =
             serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
                 .unwrap();
         let mut snapshot = Snapshot {
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn draft_recovery_is_bound_to_both_exact_revisions() {
         let temp = tempfile::tempdir().unwrap();
-        let result: peeker::domain::ReviewResult =
+        let result: pecker::domain::ReviewResult =
             serde_json::from_str(include_str!("../../tests/fixtures/review-result-v1.json"))
                 .unwrap();
         let mut snapshot = Snapshot {
@@ -918,7 +918,7 @@ mod tests {
         assert_eq!(store.draft().unwrap().unwrap().feedback, "unsaved feedback");
     }
 
-    fn anchored_draft(side: peeker::domain::DiffSide, end_line: u32) -> Draft {
+    fn anchored_draft(side: pecker::domain::DiffSide, end_line: u32) -> Draft {
         Draft {
             anchor: Some(DraftAnchor {
                 path: "demo.rs".into(),
@@ -937,8 +937,8 @@ mod tests {
             id: Some(uuid::Uuid::now_v7()),
             thread_id: None,
             conversation: vec![],
-            intent: peeker::domain::FindingIntent::ShouldFix,
-            category: peeker::domain::FindingCategory::Other,
+            intent: pecker::domain::FindingIntent::ShouldFix,
+            category: pecker::domain::FindingCategory::Other,
             title: "Feedback".into(),
             observation: "Explain the change".into(),
             requested_change: "Explain the change".into(),
@@ -950,7 +950,7 @@ mod tests {
 
     #[test]
     fn inline_prompt_follows_the_end_of_the_selected_range() {
-        let draft = anchored_draft(peeker::domain::DiffSide::New, 3);
+        let draft = anchored_draft(pecker::domain::DiffSide::New, 3);
         let rows = review_rows(&[file()], false, &draft, true, None, &[]);
         let composer = rows
             .iter()
@@ -969,7 +969,7 @@ mod tests {
 
     #[test]
     fn split_prompt_anchors_to_the_old_side_of_a_replacement() {
-        let draft = anchored_draft(peeker::domain::DiffSide::Old, 2);
+        let draft = anchored_draft(pecker::domain::DiffSide::Old, 2);
         let rows = review_rows(&[file()], true, &draft, true, None, &[]);
         let composer = rows
             .iter()
@@ -982,7 +982,7 @@ mod tests {
 
     #[test]
     fn saved_threads_stay_with_their_commit_and_general_feedback_stays_visible() {
-        let mut draft = anchored_draft(peeker::domain::DiffSide::New, 2);
+        let mut draft = anchored_draft(pecker::domain::DiffSide::New, 2);
         draft.anchor.as_mut().unwrap().commit_oid = Some("a".repeat(40));
         draft.findings = vec![finding(draft.anchor.clone()), finding(None)];
         let files = [file()];
@@ -1002,7 +1002,7 @@ mod tests {
     #[test]
     fn restored_locations_follow_lines_even_when_the_hunk_header_changes() {
         for split in [false, true] {
-            for side in [peeker::domain::DiffSide::Old, peeker::domain::DiffSide::New] {
+            for side in [pecker::domain::DiffSide::Old, pecker::domain::DiffSide::New] {
                 let mut anchor = anchored_draft(side, 2).anchor.unwrap();
                 anchor.hunk_header = "@@ -1,3 +1,3 @@ old context".into();
                 let locations = [Some(anchor)];
@@ -1017,8 +1017,8 @@ mod tests {
                     .unwrap();
                 assert!(matches!(&rows[thread - 1], DiffRow::Code { old, new, .. }
                     if match side {
-                        peeker::domain::DiffSide::Old => old.as_ref().and_then(|line| line.old_line),
-                        peeker::domain::DiffSide::New => new.as_ref().and_then(|line| line.new_line),
+                        pecker::domain::DiffSide::Old => old.as_ref().and_then(|line| line.old_line),
+                        pecker::domain::DiffSide::New => new.as_ref().and_then(|line| line.new_line),
                     } == Some(2)));
                 assert_eq!(
                     rows.iter()
@@ -1036,7 +1036,7 @@ mod tests {
 
     #[test]
     fn missing_lines_keep_restored_threads_under_their_file_header() {
-        let locations = [anchored_draft(peeker::domain::DiffSide::New, 99).anchor];
+        let locations = [anchored_draft(pecker::domain::DiffSide::New, 99).anchor];
         let mut draft = Draft {
             findings: vec![finding(None)],
             ..Draft::default()
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[test]
     fn replying_keeps_the_original_thread_before_the_new_editor() {
-        let mut draft = anchored_draft(peeker::domain::DiffSide::New, 2);
+        let mut draft = anchored_draft(pecker::domain::DiffSide::New, 2);
         draft.findings.push(finding(draft.anchor.clone()));
         draft.replying_id = draft.findings[0].id;
         let rows = review_rows(&[file()], false, &draft, true, None, &[]);
@@ -1082,7 +1082,7 @@ mod tests {
 
     #[test]
     fn editing_replaces_a_thread_with_a_prompt_without_losing_the_original() {
-        let mut draft = anchored_draft(peeker::domain::DiffSide::New, 2);
+        let mut draft = anchored_draft(pecker::domain::DiffSide::New, 2);
         draft.findings.push(finding(draft.anchor.clone()));
         draft.editing_id = draft.findings[0].id;
         let files = [file()];
@@ -1106,7 +1106,7 @@ pub struct ChangeStats {
 }
 
 impl ChangeStats {
-    pub fn for_patch(patch: &peeker::diff::FilePatch) -> Self {
+    pub fn for_patch(patch: &pecker::diff::FilePatch) -> Self {
         let mut stats = Self::default();
         for line in patch.hunks.iter().flat_map(|hunk| &hunk.lines) {
             match line.kind {
@@ -1287,25 +1287,25 @@ pub fn gap_lines(file: &FileView, hunk: usize, above: bool) -> Option<u32> {
 
 #[cfg(test)]
 pub fn word_change(
-    hunk: &peeker::diff::Hunk,
-    side: peeker::domain::DiffSide,
+    hunk: &pecker::diff::Hunk,
+    side: pecker::domain::DiffSide,
     number: u32,
 ) -> Option<std::ops::Range<usize>> {
-    let patch = peeker::diff::FilePatch {
+    let patch = pecker::diff::FilePatch {
         binary: false,
         hunks: vec![hunk.clone()],
     };
     let changes = word_changes(&patch);
-    let ranges = changes.get(&(side == peeker::domain::DiffSide::Old, number))?;
+    let ranges = changes.get(&(side == pecker::domain::DiffSide::Old, number))?;
     Some(ranges.first()?.start..ranges.last()?.end)
 }
 
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
-    use peeker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
-    use peeker::domain::{DiffSide, ObjectId};
-    use peeker::session::{ChangedFileResponse, FileDiffResponse};
+    use pecker::diff::{ChangeStatus, ChangedFile, parse_unified_patch};
+    use pecker::domain::{DiffSide, ObjectId};
+    use pecker::session::{ChangedFileResponse, FileDiffResponse};
 
     fn file(path: &str, patch: &str) -> FileView {
         FileView::new(FileDiffResponse {
@@ -1456,24 +1456,24 @@ mod presentation_tests {
 #[cfg(test)]
 mod scroll_profile {
     use super::*;
-    use peeker::{
+    use pecker::{
         diff::{Hunk, PatchLine, PatchLineKind},
         domain::DiffSide,
     };
     use std::{hint::black_box, time::Instant};
 
     #[test]
-    #[ignore = "manual immutable diff and presentation benchmark; set PEEKER_PROFILE_REPO/BASE/HEAD"]
+    #[ignore = "manual immutable diff and presentation benchmark; set PECKER_PROFILE_REPO/BASE/HEAD"]
     fn immutable_diff_loading_workload() {
-        use peeker::vcs::{ReviewRequest, VcsBackend, git::GitBackend};
-        let repository = std::env::var_os("PEEKER_PROFILE_REPO")
+        use pecker::vcs::{ReviewRequest, VcsBackend, git::GitBackend};
+        let repository = std::env::var_os("PECKER_PROFILE_REPO")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."));
         let snapshot = GitBackend
             .snapshot(&ReviewRequest {
                 repository: repository.clone(),
-                base: std::env::var("PEEKER_PROFILE_BASE").unwrap_or_else(|_| "HEAD~1".into()),
-                head: std::env::var("PEEKER_PROFILE_HEAD").unwrap_or_else(|_| "HEAD".into()),
+                base: std::env::var("PECKER_PROFILE_BASE").unwrap_or_else(|_| "HEAD~1".into()),
+                head: std::env::var("PECKER_PROFILE_HEAD").unwrap_or_else(|_| "HEAD".into()),
             })
             .unwrap();
         let started = Instant::now();
@@ -1565,7 +1565,7 @@ mod scroll_profile {
             "highlight workload, 20 frames × 40 visible lines: {:?}",
             start.elapsed()
         );
-        let patch = peeker::diff::FilePatch {
+        let patch = pecker::diff::FilePatch {
             binary: false,
             hunks: vec![hunk],
         };
@@ -1591,7 +1591,7 @@ struct WordToken<'a> {
     range: std::ops::Range<usize>,
 }
 
-fn word_tokens<'a>(lines: &[&'a peeker::diff::PatchLine], old: bool) -> Vec<WordToken<'a>> {
+fn word_tokens<'a>(lines: &[&'a pecker::diff::PatchLine], old: bool) -> Vec<WordToken<'a>> {
     let mut tokens = Vec::new();
     for line in lines {
         if line.kind
@@ -1634,7 +1634,7 @@ fn word_tokens<'a>(lines: &[&'a peeker::diff::PatchLine], old: bool) -> Vec<Word
 // Align whole change blocks so reflow and inserted lines don't shift subsequent matches.
 // Ignore whitespace for alignment; line backgrounds still show whitespace-only edits.
 pub fn word_changes(
-    patch: &peeker::diff::FilePatch,
+    patch: &pecker::diff::FilePatch,
 ) -> BTreeMap<(bool, u32), Vec<std::ops::Range<usize>>> {
     const MAX_ALIGNMENT_CELLS: usize = 250_000;
     let mut result: BTreeMap<_, Vec<std::ops::Range<usize>>> = BTreeMap::new();
@@ -1715,9 +1715,9 @@ pub fn word_changes(
 #[cfg(test)]
 mod word_change_tests {
     use super::*;
-    use peeker::diff::parse_unified_patch;
+    use pecker::diff::parse_unified_patch;
 
-    fn changed_text(patch: &peeker::diff::FilePatch, old: bool, number: u32) -> Vec<String> {
+    fn changed_text(patch: &pecker::diff::FilePatch, old: bool, number: u32) -> Vec<String> {
         let changes = word_changes(patch);
         let line = patch
             .hunks

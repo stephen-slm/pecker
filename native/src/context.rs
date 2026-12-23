@@ -1,4 +1,4 @@
-use peeker::{
+use pecker::{
     diff::ChangedFile,
     domain::ObjectId,
     session::{
@@ -116,7 +116,7 @@ impl ContextCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::{
+    use pecker::{
         session::{self, AppState, ContextDirection, DiffScopeRequest, FileContextRequest},
         vcs::{ReviewRequest, VcsBackend, git::GitBackend},
     };
@@ -129,7 +129,7 @@ mod tests {
             ChangedFile {
                 path: "file.rs".into(),
                 previous_path: None,
-                status: peeker::diff::ChangeStatus::Modified,
+                status: pecker::diff::ChangeStatus::Modified,
             },
         )
     }
@@ -203,15 +203,15 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "manual context expansion benchmark; set PEEKER_PROFILE_REPO/BASE/HEAD"]
+    #[ignore = "manual context expansion benchmark; set PECKER_PROFILE_REPO/BASE/HEAD"]
     fn context_expansion_round_two_workload() {
         let repository =
-            PathBuf::from(std::env::var_os("PEEKER_PROFILE_REPO").expect("profile repository"));
+            PathBuf::from(std::env::var_os("PECKER_PROFILE_REPO").expect("profile repository"));
         let snapshot = GitBackend
             .snapshot(&ReviewRequest {
                 repository,
-                base: std::env::var("PEEKER_PROFILE_BASE").unwrap(),
-                head: std::env::var("PEEKER_PROFILE_HEAD").unwrap(),
+                base: std::env::var("PECKER_PROFILE_BASE").unwrap(),
+                head: std::env::var("PECKER_PROFILE_HEAD").unwrap(),
             })
             .unwrap();
         let state = AppState {

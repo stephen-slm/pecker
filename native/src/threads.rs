@@ -1,6 +1,6 @@
-use peeker::domain::{Finding, GitPath, ThreadAuthor, ThreadMessage};
-use peeker::rounds::{AgentResolutions, FindingResolution};
-use peeker::session::{DraftAnchor, DraftFinding};
+use pecker::domain::{Finding, GitPath, ThreadAuthor, ThreadMessage};
+use pecker::rounds::{AgentResolutions, FindingResolution};
+use pecker::session::{DraftAnchor, DraftFinding};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,7 +16,7 @@ pub struct Thread {
 
 pub fn import_journal(
     threads: &mut BTreeMap<Uuid, Thread>,
-    journal: &peeker::rounds::SessionJournal,
+    journal: &pecker::rounds::SessionJournal,
 ) {
     let mut finding_threads = BTreeMap::new();
     for round in &journal.rounds {
@@ -33,7 +33,7 @@ pub fn import_journal(
         if let Some(result) = round
             .result
             .as_ref()
-            .filter(|result| result.decision == peeker::domain::Decision::Submit)
+            .filter(|result| result.decision == pecker::domain::Decision::Submit)
         {
             for finding in &result.findings {
                 let thread = Thread::from_result(finding, result.range.tip_oid.as_str().into());
@@ -307,9 +307,9 @@ impl Thread {
 mod tests {
     use super::*;
     use crate::model::Store;
-    use peeker::domain::{ObjectId, ReviewResult};
-    use peeker::rounds::{ProposedSnapshot, ResolutionDisposition, ReviewRound, SessionJournal};
-    use peeker::vcs::Snapshot;
+    use pecker::domain::{ObjectId, ReviewResult};
+    use pecker::rounds::{ProposedSnapshot, ResolutionDisposition, ReviewRound, SessionJournal};
+    use pecker::vcs::Snapshot;
 
     fn fixture() -> (Snapshot, ReviewResult) {
         let result: ReviewResult =

@@ -7,7 +7,7 @@
 use gpui::{App, KeyBinding, actions};
 
 actions!(
-    peeker,
+    pecker,
     [
         Quit,
         Submit,
@@ -81,10 +81,10 @@ actions!(
     ]
 );
 
-const NORMAL: &str = "Peeker && !Input";
-const DIFF: &str = "PeekerDiff && !Input";
-const DIALOG: &str = "PeekerDialog && !Input";
-const LISTS: [&str; 3] = ["PeekerFiles", "PeekerCommits", "PeekerThreads"];
+const NORMAL: &str = "Pecker && !Input";
+const DIFF: &str = "PeckerDiff && !Input";
+const DIALOG: &str = "PeckerDialog && !Input";
+const LISTS: [&str; 3] = ["PeckerFiles", "PeckerCommits", "PeckerThreads"];
 
 pub fn bind(cx: &mut App) {
     let modifier = if cfg!(target_os = "macos") {
@@ -105,10 +105,10 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(&m("shift-g"), PreviousMatch, None),
         KeyBinding::new(&m("b"), ToggleNavigation, None),
         KeyBinding::new(&m("alt-b"), TogglePreview, None),
-        KeyBinding::new("escape", Escape, Some("Peeker")),
+        KeyBinding::new("escape", Escape, Some("Pecker")),
         // Moving between composer fields without leaving the keyboard.
-        KeyBinding::new("ctrl-n", NextField, Some("PeekerComposer > Input")),
-        KeyBinding::new("ctrl-p", PreviousField, Some("PeekerComposer > Input")),
+        KeyBinding::new("ctrl-n", NextField, Some("PeckerComposer > Input")),
+        KeyBinding::new("ctrl-p", PreviousField, Some("PeckerComposer > Input")),
     ]);
 
     // Anywhere outside a text field.
@@ -176,12 +176,12 @@ pub fn bind(cx: &mut App) {
         ]);
     }
     cx.bind_keys([
-        KeyBinding::new("p", PinFile, Some("PeekerFiles")),
-        KeyBinding::new("y", CopyPath, Some("PeekerFiles")),
-        KeyBinding::new("r", Reply, Some("PeekerThreads")),
-        KeyBinding::new("x", ToggleResolved, Some("PeekerThreads")),
-        KeyBinding::new("c", GeneralFeedback, Some("PeekerThreads")),
-        KeyBinding::new("shift-r", ToggleShowResolved, Some("PeekerThreads")),
+        KeyBinding::new("p", PinFile, Some("PeckerFiles")),
+        KeyBinding::new("y", CopyPath, Some("PeckerFiles")),
+        KeyBinding::new("r", Reply, Some("PeckerThreads")),
+        KeyBinding::new("x", ToggleResolved, Some("PeckerThreads")),
+        KeyBinding::new("c", GeneralFeedback, Some("PeckerThreads")),
+        KeyBinding::new("shift-r", ToggleShowResolved, Some("PeckerThreads")),
     ]);
 
     // The diff: a line cursor with vim motions.
@@ -253,9 +253,9 @@ pub fn bind(cx: &mut App) {
 
     // Confirmation prompt for cancelling a review.
     cx.bind_keys([
-        KeyBinding::new("y", ConfirmCancel, Some("PeekerConfirm")),
-        KeyBinding::new("enter", ConfirmCancel, Some("PeekerConfirm")),
-        KeyBinding::new("n", Escape, Some("PeekerConfirm")),
+        KeyBinding::new("y", ConfirmCancel, Some("PeckerConfirm")),
+        KeyBinding::new("enter", ConfirmCancel, Some("PeckerConfirm")),
+        KeyBinding::new("n", Escape, Some("PeckerConfirm")),
     ]);
 }
 

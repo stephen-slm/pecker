@@ -2,8 +2,8 @@ import { CATEGORIES, INTENTS, CONFIDENCES, CHECK_OUTCOMES, type ReviewDraft } fr
 
 type ReviewIdentity = { repository: { worktree: string }; range: { head_ref: string; merge_base_oid: string; tip_oid: string }; vcs: { backend: string; branch_name?: string } }
 const scopeKey = (snapshot: ReviewIdentity) => JSON.stringify([snapshot.repository.worktree, snapshot.vcs.backend, snapshot.vcs.branch_name ?? snapshot.range.head_ref, snapshot.range.merge_base_oid])
-export const reviewDraftKey = (snapshot: ReviewIdentity) => `peeker-review-draft:${scopeKey(snapshot)}:${snapshot.range.tip_oid}`
-const latestKey = (snapshot: ReviewIdentity) => `peeker-review-latest:${scopeKey(snapshot)}`
+export const reviewDraftKey = (snapshot: ReviewIdentity) => `pecker-review-draft:${scopeKey(snapshot)}:${snapshot.range.tip_oid}`
+const latestKey = (snapshot: ReviewIdentity) => `pecker-review-latest:${scopeKey(snapshot)}`
 const record = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string")
 const member = (value: unknown, values: readonly string[]) => typeof value === "string" && values.includes(value)

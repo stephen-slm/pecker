@@ -11,7 +11,7 @@ use wait_timeout::ChildExt;
 
 use crate::diff::{ChangedFile, FilePatch};
 use crate::domain::{ObjectId, VcsSnapshot, Warning};
-use crate::error::{PeekerError, Result};
+use crate::error::{PeckerError, Result};
 use crate::vcs::git::GitBackend;
 use crate::vcs::{ReviewRequest, Snapshot, VcsBackend};
 
@@ -46,7 +46,7 @@ impl GitButlerBackend {
         status_json: &str,
     ) -> Result<Snapshot> {
         let status: Status =
-            serde_json::from_str(status_json).map_err(PeekerError::GitButlerJson)?;
+            serde_json::from_str(status_json).map_err(PeckerError::GitButlerJson)?;
         let selection = select_branch(&status, &request.branch)?;
         let git = GitBackend;
 
@@ -57,21 +57,21 @@ impl GitButlerBackend {
                 .insert(oid, commit.change_id.clone())
                 .is_some()
             {
-                return Err(PeekerError::GitButlerHistoryMismatch(format!(
+                return Err(PeckerError::GitButlerHistoryMismatch(format!(
                     "duplicate commit {} in status",
                     commit.commit_id
                 )));
             }
         }
         if commits_by_oid.is_empty() {
-            return Err(PeekerError::EmptyGitButlerBranch(request.branch.clone()));
+            return Err(PeckerError::EmptyGitButlerBranch(request.branch.clone()));
         }
 
         let repository =
             request
                 .repository
                 .canonicalize()
-                .map_err(|source| PeekerError::RepositoryPath {
+                .map_err(|source| PeckerError::RepositoryPath {
                     path: request.repository.clone(),
                     source,
                 })?;
@@ -90,7 +90,7 @@ impl GitButlerBackend {
             .first_parent(&repository, &oldest)?
             .or(status_merge_base)
             .ok_or_else(|| {
-                PeekerError::GitButlerHistoryMismatch(
+                PeckerError::GitButlerHistoryMismatch(
                     "root commit has no parent and status has no merge base".to_owned(),
                 )
             })?;
@@ -118,7 +118,7 @@ impl GitButlerBackend {
                 .difference(&actual_oids)
                 .map(ToString::to_string)
                 .collect();
-            return Err(PeekerError::GitButlerHistoryMismatch(format!(
+            return Err(PeckerError::GitButlerHistoryMismatch(format!(
                 "selected branch would include unexpected commits {unexpected:?} or omit {missing:?}"
             )));
         }
@@ -210,7 +210,7 @@ fn select_branch<'a>(status: &'a Status, branch_name: &str) -> Result<Selection<
                 .map(|branch| branch.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            Err(PeekerError::GitButlerBranchNotFound {
+            Err(PeckerError::GitButlerBranchNotFound {
                 branch: branch_name.to_owned(),
                 available: if available.is_empty() {
                     "none".to_owned()
@@ -219,14 +219,14 @@ fn select_branch<'a>(status: &'a Status, branch_name: &str) -> Result<Selection<
                 },
             })
         }
-        _ => Err(PeekerError::AmbiguousGitButlerBranch(
+        _ => Err(PeckerError::AmbiguousGitButlerBranch(
             branch_name.to_owned(),
         )),
     }
 }
 
 fn parse_oid(value: &str) -> Result<ObjectId> {
-    ObjectId::parse(value).map_err(PeekerError::InvalidObjectId)
+    ObjectId::parse(value).map_err(PeckerError::InvalidObjectId)
 }
 
 fn run_but_status(executable: &OsString, repository: &Path, timeout: Duration) -> Result<String> {
@@ -240,7 +240,7 @@ fn run_but_status(executable: &OsString, repository: &Path, timeout: Duration) -
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(PeekerError::GitButlerIo)?;
+        .map_err(PeckerError::GitButlerIo)?;
 
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -255,30 +255,30 @@ fn run_but_status(executable: &OsString, repository: &Path, timeout: Duration) -
 
     let status = match child
         .wait_timeout(timeout)
-        .map_err(PeekerError::GitButlerIo)?
+        .map_err(PeckerError::GitButlerIo)?
     {
         Some(status) => status,
         None => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(PeekerError::GitButlerTimeout { timeout });
+            return Err(PeckerError::GitButlerTimeout { timeout });
         }
     };
     let stdout = stdout_reader
         .join()
         .expect("GitButler stdout reader panicked")
-        .map_err(PeekerError::GitButlerIo)?;
+        .map_err(PeckerError::GitButlerIo)?;
     let stderr = stderr_reader
         .join()
         .expect("GitButler stderr reader panicked")
-        .map_err(PeekerError::GitButlerIo)?;
+        .map_err(PeckerError::GitButlerIo)?;
     if !status.success() {
-        return Err(PeekerError::GitButlerCommand {
+        return Err(PeckerError::GitButlerCommand {
             status: status.code().unwrap_or(-1),
             stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
         });
     }
-    String::from_utf8(stdout).map_err(|_| PeekerError::InvalidUtf8 {
+    String::from_utf8(stdout).map_err(|_| PeckerError::InvalidUtf8 {
         operation: "GitButler status",
     })
 }
@@ -351,7 +351,7 @@ mod tests {
         let timeout = Duration::from_millis(20);
         let error = run_but_status(&executable, directory.path(), timeout).unwrap_err();
         assert!(
-            matches!(error, PeekerError::GitButlerTimeout { timeout: actual } if actual == timeout)
+            matches!(error, PeckerError::GitButlerTimeout { timeout: actual } if actual == timeout)
         );
     }
 
@@ -361,7 +361,7 @@ mod tests {
         let error =
             run_but_status(&executable, directory.path(), Duration::from_secs(2)).unwrap_err();
         assert!(
-            matches!(error, PeekerError::GitButlerCommand { status: 7, stderr } if stderr == "workspace unavailable")
+            matches!(error, PeckerError::GitButlerCommand { status: 7, stderr } if stderr == "workspace unavailable")
         );
     }
 }

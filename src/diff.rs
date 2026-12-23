@@ -1,7 +1,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{PeekerError, Result};
+use crate::error::{PeckerError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -157,7 +157,7 @@ impl HunkBuilder {
                 (PatchLineKind::NoNewlineMarker, None, None, line)
             }
             _ => {
-                return Err(PeekerError::MalformedGitOutput {
+                return Err(PeckerError::MalformedGitOutput {
                     operation: "unified patch",
                     detail: format!("unexpected hunk line: {line:?}"),
                 })
@@ -175,7 +175,7 @@ impl HunkBuilder {
 
     fn finish(self) -> Result<Hunk> {
         if self.seen_old != self.hunk.old_lines || self.seen_new != self.hunk.new_lines {
-            return Err(PeekerError::MalformedGitOutput {
+            return Err(PeckerError::MalformedGitOutput {
                 operation: "unified patch",
                 detail: format!(
                     "hunk count mismatch in {:?}: expected -{},+{}; read -{},+{}",
@@ -201,8 +201,8 @@ fn parse_range(value: &str, header: &str) -> Result<(u32, u32)> {
     Ok((start, lines))
 }
 
-fn malformed(header: &str) -> PeekerError {
-    PeekerError::MalformedGitOutput {
+fn malformed(header: &str) -> PeckerError {
+    PeckerError::MalformedGitOutput {
         operation: "unified patch",
         detail: format!("invalid hunk header: {header:?}"),
     }

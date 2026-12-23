@@ -14,7 +14,7 @@ use crate::domain::{
     FindingCategory, FindingEvidence, FindingIntent, FindingKind, GitPath, ObjectId, ReviewContext,
     ReviewCoverage, ReviewResult, ReviewScope, ReviewStats,
 };
-use crate::error::PeekerError;
+use crate::error::PeckerError;
 use crate::rounds::{self, RoundHandle, RoundInfo};
 use crate::vcs::git::GitBackend;
 use crate::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
@@ -141,7 +141,7 @@ pub struct AppState {
     pub round: Option<Mutex<RoundHandle>>,
 }
 
-pub fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeekerError> {
+pub fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeckerError> {
     match &cli.gitbutler_branch {
         Some(branch) => GitButlerBackend::default().snapshot(&GitButlerReviewRequest {
             repository: cli.repository.clone(),
@@ -150,7 +150,7 @@ pub fn resolve_snapshot(cli: &Cli) -> Result<Snapshot, PeekerError> {
         }),
         None => GitBackend.snapshot(&ReviewRequest {
             repository: cli.repository.clone(),
-            base: cli.base.clone().ok_or(PeekerError::MissingGitBase)?,
+            base: cli.base.clone().ok_or(PeckerError::MissingGitBase)?,
             head: cli.head.clone(),
         }),
     }
@@ -565,7 +565,7 @@ pub fn build_anchor(state: &AppState, draft: DraftAnchor) -> Result<Anchor, Stri
                 .map(|(_, content)| (*content).to_owned())
                 .collect::<Vec<_>>();
             let mut hasher = Sha256::new();
-            hasher.update(b"peeker-anchor-v1\0before\0");
+            hasher.update(b"pecker-anchor-v1\0before\0");
             for line in &before {
                 hasher.update(line.as_bytes());
                 hasher.update(b"\0");
@@ -827,7 +827,7 @@ pub fn write_json(output: &Path, value: &impl Serialize) -> Result<(), Box<dyn E
 }
 
 pub fn print_skill_installations(installations: &[crate::skills::SkillInstallation]) {
-    println!("Peeker skill installed successfully.");
+    println!("Pecker skill installed successfully.");
     for installation in installations {
         println!(
             "  {}: {}",
@@ -921,10 +921,10 @@ mod tests {
     fn expands_context_independently_above_and_below_a_hunk() {
         let repository = tempfile::tempdir().unwrap();
         git(repository.path(), ["init", "-b", "main"]);
-        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(repository.path(), ["config", "user.name", "Pecker Test"]);
         git(
             repository.path(),
-            ["config", "user.email", "peeker@example.test"],
+            ["config", "user.email", "pecker@example.test"],
         );
         let original = (1..=80)
             .map(|line| format!("line {line}\n"))
@@ -1048,10 +1048,10 @@ mod tests {
     fn rebuilds_a_gitbutler_line_anchor_from_the_reviewed_diff() {
         let repository = tempfile::tempdir().unwrap();
         git(repository.path(), ["init", "-b", "main"]);
-        git(repository.path(), ["config", "user.name", "Peeker Test"]);
+        git(repository.path(), ["config", "user.name", "Pecker Test"]);
         git(
             repository.path(),
-            ["config", "user.email", "peeker@example.test"],
+            ["config", "user.email", "pecker@example.test"],
         );
         fs::write(repository.path().join("demo.txt"), "one\ntwo\nthree\n").unwrap();
         git(repository.path(), ["add", "demo.txt"]);

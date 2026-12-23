@@ -9,9 +9,9 @@ export type Preferences = {
   sidebarWidth: number
 }
 
-const SETTINGS_KEY = "peeker-settings"
-const SEEN_FILES_KEY = "peeker-seen-files"
-const LEGACY_THEME_KEY = "peeker-theme"
+const SETTINGS_KEY = "pecker-settings"
+const SEEN_FILES_KEY = "pecker-seen-files"
+const LEGACY_THEME_KEY = "pecker-theme"
 
 const defaults: Preferences = {
   theme: "dark",

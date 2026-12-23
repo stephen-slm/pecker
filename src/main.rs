@@ -4,11 +4,11 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use clap::Parser;
-use peeker::cli::{Cli, Command};
-use peeker::error::PeekerError;
-use peeker::vcs::git::GitBackend;
-use peeker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
-use peeker::vcs::{ReviewRequest, Snapshot, VcsBackend};
+use pecker::cli::{Cli, Command};
+use pecker::error::PeckerError;
+use pecker::vcs::git::GitBackend;
+use pecker::vcs::gitbutler::{GitButlerBackend, GitButlerReviewRequest};
+use pecker::vcs::{ReviewRequest, Snapshot, VcsBackend};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -17,12 +17,12 @@ struct SnapshotOutput<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     file_patch: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    round: Option<peeker::rounds::RoundInfo>,
+    round: Option<pecker::rounds::RoundInfo>,
 }
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("peeker: {error}");
+        eprintln!("pecker: {error}");
         std::process::exit(1);
     }
 }
@@ -30,7 +30,7 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     if cli.skills {
-        print_skill_installations(&peeker::skills::install_skills(&cli.agent)?);
+        print_skill_installations(&pecker::skills::install_skills(&cli.agent)?);
         return Ok(());
     }
     match cli.command {
@@ -64,7 +64,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             })?;
         }
         Some(Command::Schema { output }) => {
-            let schema = peeker::review_result_schema();
+            let schema = pecker::review_result_schema();
             let json = serde_json::to_vec_pretty(&schema)?;
             if output == Path::new("-") {
                 io::stdout().write_all(&json)?;
@@ -74,11 +74,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
         Some(Command::RoundSchemas { kind, output }) => {
-            let value = peeker::rounds::schema(kind);
+            let value = pecker::rounds::schema(kind);
             if output == Path::new("-") {
                 write_stdout(&value)?;
             } else {
-                peeker::rounds::write_atomic(&output, &value)?;
+                pecker::rounds::write_atomic(&output, &value)?;
             }
         }
         None => {
@@ -90,21 +90,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                 })?,
                 None => GitBackend.snapshot(&ReviewRequest {
                     repository: cli.repository,
-                    base: cli.base.ok_or(PeekerError::MissingGitBase)?,
+                    base: cli.base.ok_or(PeckerError::MissingGitBase)?,
                     head: cli.head,
                 })?,
             };
 
             if cli.dry_run || cli.no_open {
-                let round = peeker::rounds::plan_round(
-                    &peeker::rounds::default_session_directory()?,
+                let round = pecker::rounds::plan_round(
+                    &pecker::rounds::default_session_directory()?,
                     snapshot.clone(),
                     GitBackend.review_branch_identity(&snapshot)?,
                     cli.continue_review.as_deref(),
                     cli.resolutions.as_deref(),
                 )?;
                 round.validate_history()?;
-                write_stdout(&SnapshotOutput::<peeker::diff::FilePatch> {
+                write_stdout(&SnapshotOutput::<pecker::diff::FilePatch> {
                     snapshot,
                     file_patch: None,
                     round: Some(round.info()),
@@ -115,15 +115,15 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "Resolved {} commit(s) against immutable Git objects.",
                     snapshot.commits.len()
                 );
-                return Err(PeekerError::ReviewServerUnavailable.into());
+                return Err(PeckerError::ReviewServerUnavailable.into());
             }
         }
     }
     Ok(())
 }
 
-fn print_skill_installations(installations: &[peeker::skills::SkillInstallation]) {
-    println!("Peeker skill installed successfully.");
+fn print_skill_installations(installations: &[pecker::skills::SkillInstallation]) {
+    println!("Pecker skill installed successfully.");
     for installation in installations {
         println!(
             "  {}: {}",

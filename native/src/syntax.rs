@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
-use peeker::diff::{FilePatch, PatchLine, PatchLineKind};
+use pecker::diff::{FilePatch, PatchLine, PatchLineKind};
 use syntect::{
     highlighting::{
         Color, HighlightState, Highlighter, RangedHighlightIterator, StyleModifier, Theme,
@@ -214,7 +214,7 @@ pub fn display_offset(content: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use peeker::diff::parse_unified_patch;
+    use pecker::diff::parse_unified_patch;
 
     #[test]
     fn shared_parsing_matches_independent_themes_across_multiline_changes() {

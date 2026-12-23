@@ -5,7 +5,7 @@
   const one = (selector, root = document) => root.querySelector(selector);
 
   const readTheme = () => {
-    try { return localStorage.getItem("peeker-theme") === "light" ? "light" : "nord"; }
+    try { return localStorage.getItem("pecker-theme") === "light" ? "light" : "nord"; }
     catch { return "nord"; }
   };
 
@@ -24,7 +24,7 @@
   applyTheme(readTheme());
   one("#theme-button")?.addEventListener("click", () => {
     const nextTheme = document.documentElement.dataset.theme === "light" ? "nord" : "light";
-    try { localStorage.setItem("peeker-theme", nextTheme); } catch { /* Theme still applies for this page. */ }
+    try { localStorage.setItem("pecker-theme", nextTheme); } catch { /* Theme still applies for this page. */ }
     applyTheme(nextTheme);
   });
 
