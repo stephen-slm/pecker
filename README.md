@@ -6,6 +6,8 @@ A local, keyboard-first code review tool for Git and GitButler.
 
 AI can write and review code, but automated checks can't replace understanding what you're about to ship. Review alongside your agents to see what changed, why it changed, and whether the logic and quality meet your intent. Pecker turns your feedback into structured, actionable requests your agent can use to make the next revision.
 
+![Sample Pecker review with two commits, four changed files, and inline comments on a route-cache diff](docs/review.png)
+
 ## Install
 
 ```sh
