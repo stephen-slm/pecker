@@ -108,6 +108,29 @@ impl GitBackend {
         parse_oid(parse_text(&output, "blob resolution")?.trim())
     }
 
+    /// Read a blob from a pinned revision, unless its size exceeds the caller's limit.
+    pub fn bounded_blob(
+        &self,
+        repository: &Path,
+        revision: &ObjectId,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let expression = format!("{revision}:{path}");
+        let size = run_git(repository, ["cat-file", "-s", &expression])?;
+        let size = parse_text(&size, "blob size")?
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| PeckerError::MalformedGitOutput {
+                operation: "blob size",
+                detail: "expected a byte count".to_owned(),
+            })?;
+        if size > max_bytes {
+            return Ok(None);
+        }
+        run_git(repository, ["cat-file", "blob", &expression]).map(Some)
+    }
+
     pub fn file_lines(
         &self,
         repository: &Path,

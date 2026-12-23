@@ -2,7 +2,9 @@
 
 # Pecker
 
-A local, keyboard-first code review tool for Git and GitButler. Review commits and diffs in a native window, leave inline feedback, and send a structured JSON result back to your coding agent.
+A local, keyboard-first code review tool for Git and GitButler.
+
+AI can write and review code, but automated checks can't replace understanding what you're about to ship. Review alongside your agents to see what changed, why it changed, and whether the logic and quality meet your intent. Pecker turns your feedback into structured, actionable requests your agent can use to make the next revision.
 
 ## Install
 
@@ -10,7 +12,7 @@ A local, keyboard-first code review tool for Git and GitButler. Review commits a
 cargo install --path native --locked
 ```
 
-See the [native guide](native/README.md) for build requirements and keyboard shortcuts.
+Use the Rust version pinned in [`.tool-versions`](.tool-versions) or newer. On macOS, install Apple's Command Line Tools (`xcode-select --install`).
 
 ## Review changes
 
@@ -22,7 +24,9 @@ pecker . --base main --head HEAD --output /tmp/review.json
 pecker . --but my-feature --output /tmp/review.json
 ```
 
-Pecker compares committed changes without modifying the repository. It waits for you to submit or cancel, then writes the result. Add `--dry-run` to preview the snapshot without opening a window.
+Pecker compares committed changes without modifying the repository. Expand a PNG, JPEG, ICO, GIF, WebP, BMP, or TIFF diff to preview its committed versions. Press `?` in the review window for keyboard shortcuts.
+
+Pecker waits for you to submit or cancel, then writes the result. Add `--dry-run` to preview the snapshot without opening a window.
 
 ## Connect a coding agent
 
