@@ -27,6 +27,7 @@ use peeker::session::{
 };
 use uuid::Uuid;
 
+use crate::keys::*;
 use crate::model::{
     self, Appearance, ColorTheme, DiffRow, Draft, FileView, PaneLayout, Preferences, Store,
 };
@@ -34,6 +35,8 @@ use crate::persistence::SaveJob;
 use crate::search::LiteralSearch;
 use crate::threads::Thread;
 use crate::{ayu, light, navigation, nord, presentation, syntax, ui};
+
+mod keyboard;
 
 // GitButler's native medium code size and number-cell metrics.
 const CODE_TEXT_SIZE: f32 = 12.;
@@ -53,7 +56,7 @@ static CODE_FONT: LazyLock<Font> = LazyLock::new(|| {
 
 fn initialize_ui(cx: &mut App) {
     gpui_component::init(cx);
-    bind_review_keys(cx);
+    crate::keys::bind(cx);
     cx.text_system()
         .add_fonts(vec![
             std::borrow::Cow::Borrowed(
@@ -73,75 +76,6 @@ fn initialize_ui(cx: &mut App) {
             ),
         ])
         .expect("bundled interface and code fonts are valid");
-}
-
-actions!(
-    peeker,
-    [
-        Quit,
-        Submit,
-        Find,
-        NextMatch,
-        PreviousMatch,
-        Escape,
-        ToggleTheme,
-        ToggleSplit,
-        ToggleWrap,
-        ToggleWordHighlights,
-        ToggleNavigation,
-        TogglePreview,
-        ToggleReviewed,
-        FocusFilter,
-        NextRow,
-        PreviousRow,
-        CollapseRow,
-        ExpandRow,
-        ActivateRow,
-        ToggleFold,
-        NextUnreviewed,
-        PreviousUnreviewed
-    ]
-);
-
-fn bind_review_keys(cx: &mut App) {
-    let modifier = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
-    };
-    cx.bind_keys([
-        KeyBinding::new(&format!("{modifier}-q"), Quit, None),
-        KeyBinding::new(&format!("{modifier}-w"), Quit, None),
-        KeyBinding::new(&format!("{modifier}-enter"), Submit, None),
-        KeyBinding::new(&format!("{modifier}-enter"), Submit, Some("Input")),
-        KeyBinding::new("escape", Escape, Some("Input")),
-        KeyBinding::new(&format!("{modifier}-f"), Find, None),
-        KeyBinding::new(&format!("{modifier}-shift-f"), FocusFilter, None),
-        KeyBinding::new(&format!("{modifier}-g"), NextMatch, None),
-        KeyBinding::new(&format!("{modifier}-shift-g"), PreviousMatch, None),
-        KeyBinding::new("escape", Escape, Some("Peeker")),
-        KeyBinding::new("space", NextUnreviewed, Some("Peeker && !Input")),
-        KeyBinding::new("shift-space", PreviousUnreviewed, Some("Peeker && !Input")),
-        KeyBinding::new("f8", ToggleReviewed, Some("Peeker && !Input")),
-        KeyBinding::new("z", ToggleFold, Some("PeekerDiff && !Input")),
-        KeyBinding::new(&format!("{modifier}-b"), ToggleNavigation, None),
-        KeyBinding::new(&format!("{modifier}-alt-b"), TogglePreview, None),
-    ]);
-    for context in ["PeekerFiles", "PeekerCommits"] {
-        cx.bind_keys([
-            KeyBinding::new("down", NextRow, Some(context)),
-            KeyBinding::new("j", NextRow, Some(context)),
-            KeyBinding::new("up", PreviousRow, Some(context)),
-            KeyBinding::new("k", PreviousRow, Some(context)),
-            KeyBinding::new("left", CollapseRow, Some(context)),
-            KeyBinding::new("h", CollapseRow, Some(context)),
-            KeyBinding::new("right", ExpandRow, Some(context)),
-            KeyBinding::new("l", ExpandRow, Some(context)),
-            KeyBinding::new("enter", ActivateRow, Some(context)),
-            KeyBinding::new(&format!("{modifier}-f"), FocusFilter, Some(context)),
-        ]);
-    }
-    cx.bind_keys([KeyBinding::new("enter", ToggleFold, Some("PeekerDiff"))]);
 }
 
 pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
@@ -177,6 +111,8 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                         MenuItem::action("Mark File Reviewed", ToggleReviewed),
                         MenuItem::action("Find in Diff", Find),
                         MenuItem::action("Filter Navigation", FocusFilter),
+                        MenuItem::action("General Feedback", GeneralFeedback),
+                        MenuItem::action("Next Unreviewed File", NextUnreviewed),
                     ],
                 },
                 Menu {
@@ -188,6 +124,9 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                         MenuItem::action("Toggle Word Highlights", ToggleWordHighlights),
                         MenuItem::action("Show or Hide Navigation", ToggleNavigation),
                         MenuItem::action("Show or Hide Code", TogglePreview),
+                        MenuItem::action("Cycle Pane Layout", CycleLayout),
+                        MenuItem::separator(),
+                        MenuItem::action("Keyboard Shortcuts", ToggleHelp),
                     ],
                 },
             ]);
@@ -518,7 +457,17 @@ struct Review {
     focus: FocusHandle,
     files_focus: FocusHandle,
     commits_focus: FocusHandle,
+    threads_focus: FocusHandle,
+    dialog_focus: FocusHandle,
+    confirm_focus: FocusHandle,
     files_scroll: UniformListScrollHandle,
+    threads_scroll: UniformListScrollHandle,
+    dialog_scroll: ScrollHandle,
+    thread_cursor: usize,
+    diff_cursor: Option<usize>,
+    cursor_side: DiffSide,
+    visual: bool,
+    show_help: bool,
     commits_scroll: ScrollHandle,
     tree_cursor: Option<usize>,
     commit_cursor: usize,
@@ -1064,7 +1013,17 @@ impl Review {
             focus: cx.focus_handle(),
             files_focus: cx.focus_handle(),
             commits_focus: cx.focus_handle(),
+            threads_focus: cx.focus_handle(),
+            dialog_focus: cx.focus_handle(),
+            confirm_focus: cx.focus_handle(),
             files_scroll: UniformListScrollHandle::new(),
+            threads_scroll: UniformListScrollHandle::new(),
+            dialog_scroll: ScrollHandle::new(),
+            thread_cursor: 0,
+            diff_cursor: None,
+            cursor_side: DiffSide::New,
+            visual: false,
+            show_help: false,
             commits_scroll: ScrollHandle::new(),
             tree_cursor: None,
             commit_cursor: 0,
@@ -1122,6 +1081,12 @@ impl Review {
         review
             .subscriptions
             .push(cx.on_focus(&review.files_focus, window, |_, _, cx| cx.notify()));
+        review
+            .subscriptions
+            .push(cx.on_focus(&review.threads_focus, window, |_, _, cx| cx.notify()));
+        review
+            .subscriptions
+            .push(cx.on_blur(&review.threads_focus, window, |_, _, cx| cx.notify()));
         review
             .subscriptions
             .push(cx.on_blur(&review.files_focus, window, |_, _, cx| cx.notify()));
@@ -1353,6 +1318,7 @@ impl Review {
         let locations: Vec<_> = (0..self.draft.findings.len())
             .map(|index| self.finding_location(index))
             .collect();
+        let cursor_row = self.diff_cursor.and_then(|row| self.rows.get(row).cloned());
         let rows = model::review_rows(
             &self.files,
             self.preferences.split,
@@ -1380,6 +1346,7 @@ impl Review {
             );
         }
         self.rows = rows;
+        self.restore_diff_cursor(cursor_row);
         self.file_headers = self
             .rows
             .iter()
@@ -1919,6 +1886,7 @@ impl Review {
         if self.drag_selection.take().is_none() {
             return;
         }
+        self.visual = false;
         self.composer_open = true;
         self.dialog_open = false;
         self.rebuild(cx);
@@ -2355,7 +2323,7 @@ impl Review {
         cx.notify();
     }
 
-    fn request_cancel(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn request_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -2365,6 +2333,7 @@ impl Review {
             || !self.draft.summary.trim().is_empty()
         {
             self.confirm_cancel = true;
+            self.confirm_focus.focus(window);
             cx.notify();
         } else {
             self.finish(false, cx);
@@ -2498,7 +2467,8 @@ impl Review {
     fn set_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = index;
         self.dialog_open = true;
-        if index == 4 {
+        self.dialog_focus.focus(window);
+        if index == 2 {
             let request = self.request(cx);
             let payload = match session::submission_result(&self.session, request) {
                 Ok(result) => serde_json::to_string_pretty(&result).unwrap(),
@@ -3405,8 +3375,9 @@ impl Review {
                             .child(
                                 list(
                                     self.list.clone(),
-                                    cx.processor(|this, index, _, cx| {
-                                        this.render_diff_row(index, cx)
+                                    cx.processor(|this, index, window, cx| {
+                                        let row = this.render_diff_row(index, cx);
+                                        this.with_diff_cursor(index, row, window)
                                     }),
                                 )
                                 .size_full()
@@ -3794,6 +3765,7 @@ impl Review {
         };
         let mut form = div()
             .debug_selector(|| "inline-feedback-prompt".into())
+            .key_context("PeekerComposer")
             .flex()
             .flex_col()
             .gap_3()
@@ -4356,7 +4328,12 @@ impl Review {
         entries
     }
 
-    fn render_thread_row(&self, entry: ThreadEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_thread_row(
+        &self,
+        entry: ThreadEntry,
+        cursor: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
         let (text, anchor, selected, draft, id) = match entry {
             ThreadEntry::Finding(index) => {
@@ -4412,6 +4389,7 @@ impl Review {
             .cursor_pointer()
             .when(selected, |row| row.bg(p.selected))
             .when(!selected, |row| row.hover(|style| style.bg(p.raised)))
+            .when(cursor, |row| row.border_1().border_color(p.accent))
             .flex()
             .flex_col()
             .justify_center()
@@ -4455,11 +4433,18 @@ impl Review {
             .into_any_element()
     }
 
-    fn render_threads(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_threads(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::new(self.preferences.color_theme());
         let entries = self.thread_entries();
         let count = entries.len();
+        let cursor = self
+            .threads_focus
+            .is_focused(window)
+            .then(|| self.thread_cursor.min(count.saturating_sub(1)));
         div()
+            .id("threads-navigation")
+            .key_context("PeekerThreads")
+            .track_focus(&self.threads_focus)
             .debug_selector(|| "threads-pane".into())
             .size_full()
             .min_h_0()
@@ -4573,11 +4558,14 @@ impl Review {
                     count,
                     cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                         range
-                            .filter_map(|index| entries.get(index).copied())
-                            .map(|entry| this.render_thread_row(entry, cx))
+                            .filter_map(|index| entries.get(index).map(|entry| (index, *entry)))
+                            .map(|(index, entry)| {
+                                this.render_thread_row(entry, cursor == Some(index), cx)
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(self.threads_scroll.clone())
                 .size_full()
                 .px_2(),
             )
@@ -4602,7 +4590,7 @@ impl Review {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .child(self.render_threads(cx)),
+                        .child(self.render_threads(window, cx)),
                 )
                 .into_any_element();
         }
@@ -4636,7 +4624,12 @@ impl Review {
                         }),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(self.render_threads(cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_threads(window, cx)),
+            )
             .into_any_element()
     }
 
@@ -5683,6 +5676,8 @@ impl Review {
             _ => self.render_review_summary(cx),
         };
         let mut dialog = div()
+            .key_context("PeekerDialog")
+            .track_focus(&self.dialog_focus)
             .w(px(760.))
             .h(px(620.))
             .max_h(relative(0.85))
@@ -5735,6 +5730,7 @@ impl Review {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.dialog_scroll)
                     .child(content),
             )
             .child(
@@ -5992,7 +5988,7 @@ impl Render for Review {
         self.activity.update(cx, |indicator, cx| {
             indicator.set_active(active, p.muted, cx)
         });
-        let mut root = div()
+        let mut root = keyboard::actions(div(), cx)
             .relative()
             .size_full()
             .flex()
@@ -6048,117 +6044,6 @@ impl Render for Review {
                     this.finish_line_selection(window, cx);
                 }),
             )
-            .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_cancel(window, cx)))
-            .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit_action(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleNavigation, window, cx| {
-                this.set_layout(
-                    if this.preferences.pane_layout == PaneLayout::Code {
-                        PaneLayout::Both
-                    } else {
-                        PaneLayout::Code
-                    },
-                    cx,
-                );
-                this.focus.focus(window);
-            }))
-            .on_action(cx.listener(|this, _: &TogglePreview, window, cx| {
-                this.set_layout(
-                    if this.preferences.pane_layout == PaneLayout::Navigation {
-                        PaneLayout::Both
-                    } else {
-                        PaneLayout::Navigation
-                    },
-                    cx,
-                );
-                if this.preferences.pane_layout == PaneLayout::Navigation {
-                    this.files_focus.focus(window);
-                } else {
-                    this.focus.focus(window);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Find, window, cx| {
-                this.dialog_open = false;
-                this.open_search(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
-                this.dialog_open = false;
-                this.editors
-                    .filter
-                    .update(cx, |filter, cx| filter.focus(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &NextMatch, _, cx| this.move_match(false, cx)))
-            .on_action(cx.listener(|this, _: &PreviousMatch, _, cx| this.move_match(true, cx)))
-            .on_action(
-                cx.listener(|this, _: &NextRow, window, cx| this.move_navigation(true, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &PreviousRow, window, cx| {
-                this.move_navigation(false, window, cx)
-            }))
-            .on_action(
-                cx.listener(|this, _: &ActivateRow, window, cx| {
-                    this.activate_navigation(window, cx)
-                }),
-            )
-            .on_action(cx.listener(|this, _: &ExpandRow, window, cx| {
-                this.navigate_horizontal(true, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &CollapseRow, window, cx| {
-                this.navigate_horizontal(false, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleFold, _, cx| {
-                if let Some(file) = this.selected_file {
-                    this.toggle_fold(file, cx);
-                }
-            }))
-            .on_action(
-                cx.listener(|this, _: &ToggleTheme, window, cx| this.change_theme(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ToggleSplit, _, cx| this.change_split(cx)))
-            .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| this.change_wrap(cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleWordHighlights, _, cx| {
-                    this.change_word_highlights(cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &NextUnreviewed, _, cx| this.next_unreviewed(false, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &PreviousUnreviewed, _, cx| this.next_unreviewed(true, cx)),
-            )
-            .on_action(cx.listener(|this, _: &ToggleReviewed, _, cx| {
-                if let Some(index) = this.selected_file {
-                    this.toggle_reviewed(index, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                if this.peek_open {
-                    this.peek_open = false;
-                    this.peek_trigger_hovered = false;
-                    this.peek_overlay_hovered = false;
-                    this.peek_task = None;
-                    this.focus.focus(window);
-                    cx.notify();
-                    return;
-                }
-                if this
-                    .editors
-                    .filter
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                    && !this.editors.filter.read(cx).value().is_empty()
-                {
-                    this.clear_navigation_filter(window, cx);
-                    return;
-                }
-                this.pending_finish = None;
-                this.confirm_cancel = false;
-                this.dialog_open = false;
-                this.show_search = false;
-                this.focus.focus(window);
-                cx.notify();
-            }))
             .child(self.render_topbar(cx));
         if !self.dialog_open
             && let Some(status) = self.render_save_status(cx)
@@ -6199,15 +6084,18 @@ impl Render for Review {
                 } else if self.active_save.is_some() {
                     "Saving…".to_owned()
                 } else {
-                    self.notice.clone().unwrap_or_else(|| "Click a line to add feedback · Shift-click a range · ⌘F Find · F8 Reviewed".into())
+                    self.notice.clone().unwrap_or_else(|| "j/k Move · c Comment · v Select lines · Ctrl-h/l Panes · Space Next file · ? Keys".into())
                 })));
         if self.dialog_open {
             root = root.child(self.render_details_dialog(cx));
         }
+        if self.show_help {
+            root = root.child(self.render_help());
+        }
         if self.confirm_cancel {
             root = root.child(div().id("cancel-backdrop").absolute().inset_0().flex().items_center().justify_center().bg(rgba(0x00000088)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
-                div().w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
-                    .child("Cancel this review?")
+                div().key_context("PeekerConfirm").track_focus(&self.confirm_focus).w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
+                    .child("Cancel this review?  (y / n)")
                     .child(div().text_color(p.muted).child(if self.preferences.persist_drafts || self.session.persist_drafts { "A cancellation result will be written. Your local draft will be retained." } else { "A cancellation result will be written. Draft recovery is disabled, so unsent feedback will be lost." }))
                     .child(div().flex().justify_end().gap_2()
                         .child(Button::new("keep-reviewing").small().label("Keep reviewing").on_click(cx.listener(|this, _, _, cx| { this.pending_finish = None; this.confirm_cancel = false; cx.notify(); })))
@@ -6309,7 +6197,8 @@ mod interaction_tests {
     use peeker::vcs::Snapshot;
 
     use super::Review;
-    use crate::model::FileView;
+    use crate::model::{DiffRow, FileView};
+    use peeker::domain::DiffSide;
 
     fn review_window<'a>(
         cx: &'a mut TestAppContext,
@@ -8703,6 +8592,271 @@ mod interaction_tests {
                 "Why is cancellation retried?"
             );
             assert!(!view.composer_open);
+        });
+    }
+
+    fn submit_keys() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        }
+    }
+
+    fn cursor_row(view: &gpui::Entity<Review>, cx: &mut gpui::VisualTestContext) -> DiffRow {
+        cx.read(|cx| {
+            let view = view.read(cx);
+            view.rows[view.diff_cursor.expect("the diff has a cursor")].clone()
+        })
+    }
+
+    #[gpui::test]
+    fn diff_cursor_selects_lines_and_comments_without_the_mouse(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| view.read(cx).focus.focus(window));
+        cx.simulate_keystrokes("j");
+        assert!(matches!(cursor_row(&view, cx), DiffRow::File(0)));
+        assert!(cx.debug_bounds("diff-cursor").is_some());
+        cx.simulate_keystrokes("j j");
+        assert!(matches!(
+            cursor_row(&view, cx),
+            DiffRow::Code { new: Some(line), .. } if line.new_line == Some(2)
+        ));
+        // Extending across the deleted line keeps the selection on the new side.
+        cx.simulate_keystrokes("v j j");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.visual);
+            let anchor = view.draft.anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (2, 3));
+            assert_eq!(anchor.side, DiffSide::New);
+        });
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.composer_open && !view.visual);
+            assert!(
+                view.editors
+                    .feedback
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_input("Cover the rename");
+        cx.simulate_keystrokes(submit_keys());
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.draft.findings.len(), 1, "{:?}", view.error);
+            let anchor = view.draft.findings[0].anchor.as_ref().unwrap();
+            assert_eq!((anchor.start_line, anchor.end_line), (2, 3));
+        });
+        cx.update(|window, cx| view.read(cx).focus.focus(window));
+        cx.simulate_keystrokes("g g ] t");
+        assert!(matches!(cursor_row(&view, cx), DiffRow::Finding(0)));
+        cx.simulate_keystrokes("x");
+        cx.read(|cx| assert!(view.read(cx).thread_resolved(0)));
+        cx.simulate_keystrokes("x");
+        cx.read(|cx| assert!(!view.read(cx).thread_resolved(0)));
+        cx.simulate_keystrokes("shift-g");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.diff_cursor,
+                (0..view.rows.len())
+                    .rev()
+                    .find(|&row| super::keyboard::cursor_stop(&view.rows[row]))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn escape_returns_to_the_draft_and_keys_fold_and_jump_between_files(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let mut second = view.files[0].diff.clone();
+                second.file.file.path = "other.rs".into();
+                view.files.push(FileView::new(second));
+                view.refresh_tree();
+                view.rebuild(cx);
+                view.focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("shift-j");
+        assert!(matches!(cursor_row(&view, cx), DiffRow::File(1)));
+        cx.simulate_keystrokes("[ f");
+        assert!(matches!(cursor_row(&view, cx), DiffRow::File(0)));
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| assert!(!view.read(cx).files[0].expanded));
+        cx.simulate_keystrokes("o j ] c");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.files[0].expanded);
+            assert!(matches!(
+                view.rows[view.diff_cursor.unwrap()],
+                DiffRow::Code { file: 1, .. }
+            ));
+        });
+        cx.simulate_keystrokes("i");
+        cx.run_until_parked();
+        cx.simulate_input("Draft note");
+        cx.simulate_keystrokes("escape");
+        assert!(matches!(cursor_row(&view, cx), DiffRow::Composer));
+        cx.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
+        cx.simulate_keystrokes("d");
+        cx.read(|cx| assert!(view.read(cx).composer_details));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(
+                view.editors
+                    .feedback
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("ctrl-n");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(
+                view.editors
+                    .criteria
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("escape x");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(!view.composer_open);
+            assert!(view.draft.feedback.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn ctrl_hjkl_moves_between_panes_and_reveals_hidden_ones(cx: &mut TestAppContext) {
+        use crate::model::PaneLayout;
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_layout(PaneLayout::Code, cx);
+                view.focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("ctrl-h");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.preferences.pane_layout, PaneLayout::Both);
+            assert!(view.files_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("ctrl-h");
+        cx.update(|window, cx| assert!(view.read(cx).commits_focus.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-j");
+        cx.update(|window, cx| assert!(view.read(cx).threads_focus.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-w k");
+        cx.update(|window, cx| assert!(view.read(cx).commits_focus.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-l ctrl-w l");
+        cx.update(|window, cx| assert!(view.read(cx).focus.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-w w");
+        cx.update(|window, cx| assert!(view.read(cx).commits_focus.is_focused(window)));
+        let width = cx.read(|cx| view.read(cx).preferences.sidebar_width);
+        cx.simulate_keystrokes("ctrl-w >");
+        cx.read(|cx| assert!(view.read(cx).preferences.sidebar_width > width));
+        cx.simulate_keystrokes(", l");
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).preferences.pane_layout,
+                PaneLayout::Navigation
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn threads_pane_moves_opens_and_resolves_from_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                saved_thread(view, 1, None);
+                saved_thread(view, 3, None);
+                view.rebuild(cx);
+                view.threads_focus.focus(window);
+            })
+        });
+        cx.simulate_keystrokes("j");
+        cx.read(|cx| assert_eq!(view.read(cx).thread_cursor, 1));
+        assert!(cx.debug_bounds("threads-pane").is_some());
+        cx.simulate_keystrokes("g g x");
+        cx.read(|cx| assert!(view.read(cx).thread_resolved(0)));
+        // Hidden once resolved, so the cursor now sits on the other thread.
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.focus.is_focused(window));
+            assert_eq!(view.focused_thread, view.draft.findings[1].id);
+        });
+        cx.update(|window, cx| view.read(cx).threads_focus.focus(window));
+        cx.simulate_keystrokes("shift-r");
+        cx.read(|cx| assert!(view.read(cx).show_resolved_threads));
+    }
+
+    #[gpui::test]
+    fn help_dialogs_and_cancel_confirmation_work_from_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|window, cx| view.read(cx).focus.focus(window));
+        cx.simulate_keystrokes("shift-/");
+        assert!(cx.debug_bounds("keyboard-help").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.read(|cx| assert!(!view.read(cx).show_help));
+        cx.simulate_keystrokes("shift-s");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.dialog_open && view.tab == 0);
+            assert!(view.dialog_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("3");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.tab, 2);
+            assert!(!view.editors.payload.read(cx).value().is_empty());
+        });
+        cx.simulate_keystrokes("h h i");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.tab, 0);
+            assert!(
+                view.editors
+                    .summary
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_input("Looks right");
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.dialog_open);
+            assert!(view.dialog_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.read(|cx| assert!(!view.read(cx).dialog_open));
+        cx.simulate_keystrokes("q");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.confirm_cancel);
+            assert!(view.confirm_focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("n");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(!view.confirm_cancel);
+            assert!(view.focus.is_focused(window));
         });
     }
 }
