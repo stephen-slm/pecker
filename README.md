@@ -24,7 +24,7 @@ pecker . --base main --head HEAD --output /tmp/review.json
 pecker . --but my-feature --output /tmp/review.json
 ```
 
-Pecker compares committed changes without modifying the repository. Expand a PNG, JPEG, ICO, GIF, WebP, BMP, or TIFF diff to preview its committed versions. Press `?` in the review window for keyboard shortcuts.
+Pecker compares committed changes without modifying the repository. Expand a PNG, JPEG, ICO, GIF, WebP, BMP, or TIFF diff to preview its committed versions. Press `Cmd+K` (`Ctrl+Shift+K` off macOS) to find commands and jump to files or commits. Press `?` for all shortcuts.
 
 Pecker waits for you to submit or cancel, then writes the result. Add `--dry-run` to preview the snapshot without opening a window.
 
