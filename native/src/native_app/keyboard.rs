@@ -50,6 +50,18 @@ fn row_file(row: &DiffRow) -> Option<usize> {
 pub fn actions(root: Div, cx: &mut Context<Review>) -> Div {
     root.on_action(cx.listener(|this, _: &Quit, window, cx| this.request_cancel(window, cx)))
         .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit_action(window, cx)))
+        .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
+            this.toggle_command_palette(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &NextPaletteChoice, _, cx| {
+            this.move_palette_selection(true, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PreviousPaletteChoice, _, cx| {
+            this.move_palette_selection(false, cx);
+        }))
+        .on_action(cx.listener(|this, _: &RunPaletteChoice, window, cx| {
+            this.confirm_palette_selection(window, cx);
+        }))
         .on_action(cx.listener(|this, _: &ToggleNavigation, window, cx| {
             this.set_layout(
                 if this.preferences.pane_layout == PaneLayout::Code {
@@ -92,10 +104,12 @@ pub fn actions(root: Div, cx: &mut Context<Review>) -> Div {
             }
         }))
         .on_action(cx.listener(|this, _: &Find, window, cx| {
+            this.close_command_palette(window, cx);
             this.dialog_open = false;
             this.open_search(window, cx);
         }))
         .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
+            this.close_command_palette(window, cx);
             this.dialog_open = false;
             this.editors
                 .filter
@@ -643,6 +657,10 @@ impl Review {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            self.close_command_palette(window, cx);
+            return;
+        }
         if self.show_help {
             self.show_help = false;
             cx.notify();

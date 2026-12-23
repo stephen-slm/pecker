@@ -15,6 +15,10 @@ actions!(
         NextMatch,
         PreviousMatch,
         Escape,
+        ToggleCommandPalette,
+        NextPaletteChoice,
+        PreviousPaletteChoice,
+        RunPaletteChoice,
         ToggleTheme,
         ToggleSplit,
         ToggleWrap,
@@ -84,6 +88,12 @@ actions!(
 const NORMAL: &str = "Pecker && !Input";
 const DIFF: &str = "PeckerDiff && !Input";
 const DIALOG: &str = "PeckerDialog && !Input";
+const PALETTE_INPUT: &str = "PeckerPalette > Input";
+pub const PALETTE_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-k"
+} else {
+    "ctrl-shift-k"
+};
 const LISTS: [&str; 3] = ["PeckerFiles", "PeckerCommits", "PeckerThreads"];
 
 pub fn bind(cx: &mut App) {
@@ -105,6 +115,11 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(&m("shift-g"), PreviousMatch, None),
         KeyBinding::new(&m("b"), ToggleNavigation, None),
         KeyBinding::new(&m("alt-b"), TogglePreview, None),
+        KeyBinding::new(PALETTE_KEY, ToggleCommandPalette, None),
+        KeyBinding::new("down", NextPaletteChoice, Some(PALETTE_INPUT)),
+        KeyBinding::new("up", PreviousPaletteChoice, Some(PALETTE_INPUT)),
+        KeyBinding::new("enter", RunPaletteChoice, Some(PALETTE_INPUT)),
+        KeyBinding::new("escape", Escape, Some(PALETTE_INPUT)),
         KeyBinding::new("escape", Escape, Some("Pecker")),
         // Moving between composer fields without leaving the keyboard.
         KeyBinding::new("ctrl-n", NextField, Some("PeckerComposer > Input")),
@@ -265,6 +280,14 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         "Anywhere",
         &[
             ("?", "Show or hide this help"),
+            (
+                if cfg!(target_os = "macos") {
+                    "Cmd+K"
+                } else {
+                    "Ctrl+Shift+K"
+                },
+                "Open the command palette",
+            ),
             ("Ctrl-h/j/k/l", "Move to the pane left, below, above, right"),
             ("Ctrl-w w", "Cycle panes"),
             ("Ctrl-w < / >", "Narrow or widen the sidebar"),

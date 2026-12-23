@@ -37,6 +37,7 @@ use crate::search::LiteralSearch;
 use crate::threads::Thread;
 use crate::{ayu, light, navigation, nord, presentation, syntax, ui};
 
+mod command_palette;
 mod keyboard;
 
 // GitButler's native medium code size and number-cell metrics.
@@ -142,6 +143,7 @@ pub fn launch(state: AppState) -> Result<i32, Box<dyn Error>> {
                         MenuItem::action("Show or Hide Code", TogglePreview),
                         MenuItem::action("Cycle Pane Layout", CycleLayout),
                         MenuItem::separator(),
+                        MenuItem::action("Command Palette…", ToggleCommandPalette),
                         MenuItem::action("Keyboard Shortcuts", ToggleHelp),
                     ],
                 },
@@ -484,6 +486,7 @@ struct Review {
     cursor_side: DiffSide,
     visual: bool,
     show_help: bool,
+    command_palette: Option<command_palette::CommandPalette>,
     commits_scroll: ScrollHandle,
     tree_cursor: Option<usize>,
     commit_cursor: usize,
@@ -1127,6 +1130,7 @@ impl Review {
             cursor_side: DiffSide::New,
             visual: false,
             show_help: false,
+            command_palette: None,
             commits_scroll: ScrollHandle::new(),
             tree_cursor: None,
             commit_cursor: 0,
@@ -1516,6 +1520,7 @@ impl Review {
         self.drag_selection = None;
         self.rows.clear();
         self.list.reset(0);
+        self.refresh_command_palette(cx);
         if let Some(files) = self.scope_cache.take(scope.as_deref()) {
             self.install_scope_files(files, cx);
             cx.notify();
@@ -1602,6 +1607,7 @@ impl Review {
                 self.reveal_composer();
             }
         }
+        self.refresh_command_palette(cx);
     }
 
     fn restore_marks(&mut self) {
@@ -2447,6 +2453,7 @@ impl Review {
         if self.busy {
             return;
         }
+        self.close_command_palette(window, cx);
         self.save_draft(cx);
         if !self.draft.findings.is_empty()
             || !self.draft.feedback.trim().is_empty()
@@ -3870,6 +3877,9 @@ impl Review {
     }
 
     fn submit_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command_palette.is_some() {
+            return;
+        }
         if self.dialog_open && self.tab == 0 {
             self.finish(true, cx);
         } else if self.composer_open && !self.dialog_open {
@@ -6228,6 +6238,9 @@ impl Render for Review {
         if self.show_help {
             root = root.child(self.render_help());
         }
+        if let Some(palette) = self.render_command_palette(cx) {
+            root = root.child(palette);
+        }
         if self.confirm_cancel {
             root = root.child(div().id("cancel-backdrop").absolute().inset_0().flex().items_center().justify_center().bg(rgba(0x00000088)).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                 div().key_context("PeckerConfirm").track_focus(&self.confirm_focus).w(px(440.)).p_5().rounded_lg().bg(p.panel).border_1().border_color(p.border).shadow_lg().flex().flex_col().gap_4()
@@ -6401,6 +6414,69 @@ mod interaction_tests {
         });
         let view = slot.borrow_mut().take().unwrap();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn command_palette_jumps_to_a_file_and_runs_existing_actions(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let mut diff = view.files[0].diff.clone();
+                diff.file.file.path = "nested/Extra.rs".into();
+                view.files.push(FileView::new(diff));
+                view.files[1].expanded = false;
+                view.collapsed_directories.insert("nested".into());
+                view.refresh_tree();
+                view.rebuild(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes(crate::keys::PALETTE_KEY);
+        assert!(cx.debug_bounds("command-palette").is_some());
+        cx.simulate_input("extra.RS");
+        cx.simulate_keystrokes("down enter");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.command_palette.is_none());
+            assert_eq!(view.selected_file, Some(1));
+            assert!(view.files[1].expanded);
+            assert!(!view.collapsed_directories.contains("nested"));
+        });
+
+        let split = cx.read(|cx| view.read(cx).preferences.split);
+        cx.simulate_keystrokes(crate::keys::PALETTE_KEY);
+        cx.simulate_input("split diff");
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.command_palette.is_none());
+            assert_ne!(view.preferences.split, split);
+        });
+    }
+
+    #[gpui::test]
+    fn command_palette_with_no_matches_preserves_the_previous_text_focus(cx: &mut TestAppContext) {
+        let (view, cx) = review_window(cx, RANGE_PATCH);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let filter = view.read(cx).editors.filter.clone();
+            filter.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.simulate_input("demo");
+        cx.simulate_keystrokes(crate::keys::PALETTE_KEY);
+        cx.simulate_input("not-a-valid-result");
+        cx.simulate_keystrokes("up down enter");
+        assert!(cx.debug_bounds("palette-empty").is_some());
+        cx.read(|cx| assert!(view.read(cx).command_palette.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.read(|cx| assert!(view.read(cx).command_palette.is_none()));
+        cx.simulate_input(".rs");
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).editors.filter.read(cx).value().as_str(),
+                "demo.rs"
+            )
+        });
     }
 
     #[gpui::test]
@@ -8310,6 +8386,15 @@ mod interaction_tests {
                 view.read(cx).scope.as_deref(),
                 Some("a".repeat(40).as_str())
             )
+        });
+        cx.simulate_keystrokes(crate::keys::PALETTE_KEY);
+        cx.simulate_input("second change");
+        cx.simulate_keystrokes("enter");
+        cx.read(|cx| {
+            let view = view.read(cx);
+            assert!(view.command_palette.is_none());
+            assert_eq!(view.scope.as_deref(), Some("b".repeat(40).as_str()));
+            assert!(view.navigation_filter.is_empty());
         });
     }
 
